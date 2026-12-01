@@ -136,23 +136,35 @@ Typical new upload: **~5 transactions** for small (≤ 4 KB) files using the `da
 **Swarm in the v1 Explorer:** When the router selects a MIRROR with a public
 `bzz://<64 lowercase hex>` root (optional trailing slash), the Explorer labels
 the file **Swarm** and shows a download notice instead of a preview; it never
-previews or auto-fetches Swarm bytes. Set `NEXT_PUBLIC_SWARM_GATEWAY` to a
-canonical HTTPS Bee origin at build time, with CORS GET permitted for the
-Explorer origin. There is no default. Before offering the download, the
-Explorer re-derives the router's winning lens (first attester with an active
-placement PIN) and requires that author's own active mirrors to contain the
-root; otherwise the selection is stale and nothing is offered. On click it
-requests `/bzz/<root>/` with no redirects, cookies or referrer, reads at most
-16 MiB, and checks the bytes against **that author's** `contentHash` PROPERTY
-(specs/10 base16 forms): a match is saved under the file's anchor name, a
-mismatch is refused and nothing is saved, and an absent or uncheckable claim is
-saved only from a button labelled "Download unchecked". The saved file is
-always an inert `application/octet-stream` attachment. Other Swarm mirrors in
-the all-attester Mirrors list are labelled Swarm but stay inert; this is not a
-backup-mirror picker. A Bee reference is a locator, not a hash claim or a
-retention guarantee. The Explorer refuses to write `bzz://` mirrors (no upload,
-paste-to-attest, seeded transport anchor or router priority). Encrypted and
-non-root references are unsupported and redacted in the Mirrors list.
+previews or auto-fetches Swarm bytes (a Swarm-served `README.md` gets a note in
+the Overview, not its contents). Set `NEXT_PUBLIC_SWARM_GATEWAY` at build time
+to the canonical HTTPS origin of a **Bee API** (e.g.
+`https://api.gateway.ethswarm.org`, not a gateway's landing page), with CORS GET
+permitted for the Explorer origin. There is no default.
+
+Before offering the download, the Explorer re-derives the router's winning lens
+(first attester with an active placement PIN) and requires the root to be among
+that author's active mirrors in the window the router scans (the author's
+newest 500 entries); otherwise the choice is stale and the person is offered a
+reload. It then reads **that author's** `contentHash` PROPERTY: a base16 or
+base32 claim (specs/10 §2.2) is checked; no claim offers a "Download without
+checking" button; a claim it can't read (bare `0x` digest, wrong case, unknown
+hash function) fails closed and offers no download. On click it requests
+`/bzz/<root>/` with no redirects, cookies, referrer or cache, gives up if the
+gateway sends nothing for 30 s, and reads at most 16 MiB. A match is saved
+under the file's (sanitized) anchor name; a mismatch is refused and nothing is
+saved. The save is always an inert `application/octet-stream` attachment, and a
+download in flight is cancelled when the person moves to another file. The
+request still carries the browser's `Origin`, so the gateway learns the
+reader's IP address, the root and the Explorer's origin; the notice says so.
+
+The all-attester Mirrors list labels `bzz:` rows Swarm and never links them; any
+mirror containing a 128-hex-digit run (an encrypted Swarm reference carries its
+key), however disguised, and any Swarm link that isn't a public root, is hidden
+there. The value stays public on chain and in the debug pages; this only keeps
+the file views from echoing it. A Bee reference is a locator, not a hash claim
+or a retention guarantee. The Explorer refuses to write `bzz://` mirrors (no
+upload, paste-to-attest, seeded transport anchor or router priority).
 
 ## Load-bearing invariants
 

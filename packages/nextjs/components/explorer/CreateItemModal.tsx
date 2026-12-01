@@ -1257,9 +1257,13 @@ export const CreateItemModal = ({
               />
               {pasteUri && (
                 <label className="label">
-                  <span className="label-text-alt text-base-content/50">
-                    Detected: {TRANSPORT_LABELS[detectTransport(pasteUri)]}
-                  </span>
+                  {detectTransport(pasteUri) === "swarm" ? (
+                    <span className="label-text-alt text-warning">{SWARM_WRITE_REFUSED}</span>
+                  ) : (
+                    <span className="label-text-alt text-base-content/50">
+                      Detected: {TRANSPORT_LABELS[detectTransport(pasteUri)]}
+                    </span>
+                  )}
                 </label>
               )}
             </div>
@@ -1280,19 +1284,22 @@ export const CreateItemModal = ({
                     </span>
                   )}
                 </span>
-                {pasteUri && detectTransport(pasteUri) !== "magnet" && detectTransport(pasteUri) !== "onchain" && (
-                  <button
-                    type="button"
-                    className="btn btn-xs btn-outline"
-                    onClick={e => {
-                      e.stopPropagation();
-                      handleFetchInfo();
-                    }}
-                    disabled={isFetchingInfo}
-                  >
-                    {isFetchingInfo ? "Fetching..." : "Fetch Info"}
-                  </button>
-                )}
+                {pasteUri &&
+                  isWritableTransport(detectTransport(pasteUri)) &&
+                  detectTransport(pasteUri) !== "magnet" &&
+                  detectTransport(pasteUri) !== "onchain" && (
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-outline"
+                      onClick={e => {
+                        e.stopPropagation();
+                        handleFetchInfo();
+                      }}
+                      disabled={isFetchingInfo}
+                    >
+                      {isFetchingInfo ? "Fetching..." : "Fetch Info"}
+                    </button>
+                  )}
               </button>
               {showPasteDetails && (
                 <div className="mt-2 pl-4 border-l-2 border-base-300 flex flex-col gap-2">

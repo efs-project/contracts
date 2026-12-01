@@ -10,7 +10,7 @@ import { useTargetNetwork } from "~~/hooks/scaffold-eth/useTargetNetwork";
 import { CHUNK_SIZE, MAX_CHUNKS, MAX_ONCHAIN_SIZE } from "~~/lib/efs/sstore2";
 import { EDGE_RESOLVER_ABI } from "~~/utils/efs/edgeResolver";
 import { clearFetchFileContentCache } from "~~/utils/efs/fetchFileContent";
-import { swarmMirrorDetails } from "~~/utils/efs/swarmDownload";
+import { mirrorDisplay } from "~~/utils/efs/swarmDownload";
 import {
   SWARM_WRITE_REFUSED,
   TRANSPORT_DISPLAY_ORDER,
@@ -482,14 +482,14 @@ export const MirrorsPanel = ({
             // This all-attester discovery list never offers a Swarm download: the download lives in the
             // preview, bound to the router's lens-scoped choice. A bzz:// row is labelled Swarm whatever
             // transport anchor it was filed under.
-            const swarm = swarmMirrorDetails(m.uri);
-            const label = swarm?.label ?? m.uri;
-            const gwUrl = swarm ? null : resolveGatewayUrl(m.uri);
+            const shown = mirrorDisplay(m.uri);
+            const label = shown.label;
+            const gwUrl = shown.swarm || shown.hidden ? null : resolveGatewayUrl(m.uri);
             const safeHref = gwUrl && /^https?:\/\//i.test(gwUrl) ? gwUrl : null;
             return (
               <div key={m.uid} className="flex items-center gap-1.5 text-xs group">
                 <span className="badge badge-xs badge-outline shrink-0">
-                  {swarm ? TRANSPORT_LABELS.swarm : getTransportLabel(m.transportDefinition)}
+                  {shown.swarm ? TRANSPORT_LABELS.swarm : getTransportLabel(m.transportDefinition)}
                 </span>
                 {safeHref ? (
                   <a

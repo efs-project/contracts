@@ -11,6 +11,7 @@
 import { useEffect, useState } from "react";
 import type { Abi, PublicClient } from "viem";
 import { FileNotFoundError, FileTooLargeError, fetchFileContent } from "~~/utils/efs/fetchFileContent";
+import { SwarmDownloadOnly } from "~~/utils/efs/swarmDownload";
 import { MAX_RENDER_BYTES } from "~~/utils/markdown/limits";
 import { sniffContent } from "~~/utils/markdown/sniff";
 
@@ -30,6 +31,8 @@ export type OverviewState =
       source: "onchain" | "mirror";
     }
   | { kind: "too-large"; size: number }
+  /** The README is stored on Swarm, which the Overview never fetches (download it from the file list). */
+  | { kind: "swarm" }
   | { kind: "error"; message: string };
 
 export interface UseItemOverviewArgs {
@@ -105,6 +108,10 @@ export function useItemOverview(args: UseItemOverviewArgs): OverviewState {
         if (cancelled) return;
         if (e instanceof FileNotFoundError) {
           setState({ kind: "none" });
+          return;
+        }
+        if (e instanceof SwarmDownloadOnly) {
+          setState({ kind: "swarm" });
           return;
         }
         if (e instanceof FileTooLargeError) {

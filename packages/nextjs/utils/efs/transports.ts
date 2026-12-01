@@ -89,7 +89,8 @@ export function isWritableTransport(transport: TransportType): boolean {
 }
 
 /** Shown when someone tries to add a bzz:// link: the Explorer reads Swarm files but can't record new ones. */
-export const SWARM_WRITE_REFUSED = "The Explorer can't add Swarm (bzz://) links yet; it can only download them.";
+export const SWARM_WRITE_REFUSED =
+  "The Explorer can't add Swarm (bzz://) links. It can only download Swarm files that are already published.";
 
 /** Resolve a transport URI to a fetchable gateway URL (or null if not fetchable). */
 export function resolveGatewayUrl(uri: string): string | null {

@@ -903,7 +903,7 @@ export const FileBrowser = ({
       setFileBytes(null);
       setFetchError({
         message: err.message || String(e),
-        ...(err instanceof SwarmDownloadOnly && err.publicUri
+        ...(err instanceof SwarmDownloadOnly
           ? {
               swarm: {
                 uri: err.publicUri,
@@ -1537,6 +1537,15 @@ export const FileBrowser = ({
         ),
       )
     : null;
+  // One notice per file and view: a new file never inherits the last one's check or download.
+  const swarmNoticeKey = selectedFile
+    ? JSON.stringify([targetNetwork.id, selectedFile.uid, swarmUri, lensAddresses])
+    : "";
+  const reloadSelectedFile = () => {
+    if (!selectedFile) return;
+    clearFetchFileContentCache();
+    fetchFileContent(selectedFile).catch(e => console.error("Failed to reload file", e));
+  };
 
   // Download the currently-previewed file from the raw fetched bytes — NOT from
   // the preview string, which is a lossy text/blob decode for anything binary.
@@ -2167,14 +2176,17 @@ export const FileBrowser = ({
               <h3 className="font-bold text-sm truncate">{selectedFile.name}</h3>
             </div>
             <div className="flex items-center gap-1 flex-shrink-0">
-              <button
-                className="btn btn-ghost btn-sm btn-circle"
-                onClick={handleDownload}
-                disabled={!fileBytes}
-                title="Download"
-              >
-                <ArrowDownTrayIcon className="w-4 h-4" />
-              </button>
+              {/* A Swarm file is downloaded from its notice, through the fingerprint check. */}
+              {!swarmUri && (
+                <button
+                  className="btn btn-ghost btn-sm btn-circle"
+                  onClick={handleDownload}
+                  disabled={!fileBytes}
+                  title="Download"
+                >
+                  <ArrowDownTrayIcon className="w-4 h-4" />
+                </button>
+              )}
               <button
                 className="btn btn-ghost btn-sm btn-circle"
                 onClick={() => setPreviewFullscreen(true)}
@@ -2205,10 +2217,12 @@ export const FileBrowser = ({
               </div>
             ) : swarmUri ? (
               <SwarmFileNotice
-                uri={swarmUri}
+                key={swarmNoticeKey}
+                uri={swarmUri === "unsupported" ? null : swarmUri}
                 fileAnchorUID={selectedFile.uid}
                 lensAddresses={lensAddresses}
                 fileName={selectedFile.name}
+                onReload={reloadSelectedFile}
               />
             ) : fetchError ? (
               <div className="text-center text-error">
@@ -2380,10 +2394,12 @@ export const FileBrowser = ({
                 <span className="loading loading-spinner loading-lg text-white"></span>
               ) : swarmUri ? (
                 <SwarmFileNotice
-                  uri={swarmUri}
+                  key={swarmNoticeKey}
+                  uri={swarmUri === "unsupported" ? null : swarmUri}
                   fileAnchorUID={selectedFile.uid}
                   lensAddresses={lensAddresses}
                   fileName={selectedFile.name}
+                  onReload={reloadSelectedFile}
                   dark
                 />
               ) : fetchError ? (
