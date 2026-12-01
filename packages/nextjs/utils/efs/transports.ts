@@ -91,7 +91,7 @@ export function isWritableTransport(transport: TransportType): boolean {
 
 /** Shown when a chain has no `/transports/swarm` anchor, so a bzz:// mirror can't be filed. */
 export const SWARM_TRANSPORT_MISSING =
-  "This chain has no Swarm transport (/transports/swarm) yet, so Swarm links can't be added here.";
+  "This network isn't set up for Swarm links yet (it has no /transports/swarm), so they can't be added here.";
 
 /** Resolve a transport URI to a fetchable gateway URL (or null if not fetchable). */
 export function resolveGatewayUrl(uri: string): string | null {

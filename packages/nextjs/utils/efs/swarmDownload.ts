@@ -129,8 +129,10 @@ export function mirrorDisplay(uri: string): { label: string; hidden: boolean; sw
 export function mirrorWriteProblem(uri: string): string | null {
   const plain = uri.replace(DISGUISE, "");
   if (KEY_SHAPED.test(plain))
-    return "This link contains what looks like a private Swarm key, and a link on chain is public forever.";
-  if (plain !== uri) return "This link contains hidden or quote characters.";
+    return isSwarmUri(uri)
+      ? "This link seems to contain a private Swarm key. Adding it would publish the key for good. Use the public link (bzz://…/) instead."
+      : "This link contains a long code that may be a private key. Links added here are public for good.";
+  if (plain !== uri) return "This link contains hidden or quote characters. Remove them and paste it again.";
   if (isSwarmUri(uri) && !PUBLIC_ROOT.test(uri)) return "Only plain public Swarm links (bzz://<64 hex>/) can be added.";
   return null;
 }
@@ -263,7 +265,11 @@ export class SwarmDownloadCancelled extends Error {
   }
 }
 
-/** Explicit user action only. The gateway chooses the bytes, never the filename/MIME or a redirect target. */
+/**
+ * Fetch a public root through the build's Bee gateway: when the person opens a file whose publisher
+ * recorded a fingerprint (then checked), or when they ask for an unchecked save. The gateway chooses
+ * the bytes, never the filename, the content type or a redirect target.
+ */
 export async function fetchSwarmBytes(uri: string, options: SwarmFetchOptions = {}): Promise<Uint8Array> {
   const { fetchImpl = globalThis.fetch, signal, stallMs = STALL_MS } = options;
   const ref = PUBLIC_ROOT.exec(uri)?.[1];

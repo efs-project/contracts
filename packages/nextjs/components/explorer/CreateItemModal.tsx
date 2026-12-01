@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { ethers } from "ethers";
-import { decodeEventLog, encodeAbiParameters, parseAbiItem, zeroAddress, zeroHash } from "viem";
+import { type Abi, decodeEventLog, encodeAbiParameters, parseAbiItem, zeroAddress, zeroHash } from "viem";
 import { usePublicClient, useReadContract, useWalletClient } from "wagmi";
 import { Cog6ToothIcon, StopIcon } from "@heroicons/react/24/outline";
 import { useSortDiscovery } from "~~/hooks/efs/useSortDiscovery";
@@ -16,6 +16,7 @@ import { SORT_OVERLAY_ABI } from "~~/utils/efs/sortOverlay";
 import { fetchSwarmBytes, mirrorWriteProblem } from "~~/utils/efs/swarmDownload";
 import {
   CANONICAL_CONTENT_HASH,
+  SWARM_TRANSPORT_MISSING,
   TRANSPORT_LABELS,
   computeContentHash,
   detectTransport,
@@ -259,6 +260,32 @@ export const CreateItemModal = ({
   // break cleanly on the next safe boundary (can't abort an already-broadcast tx).
   const cancelledRef = useRef(false);
   const publicClient = usePublicClient({ chainId: targetNetwork.id });
+
+  // Whether this chain can file a Swarm mirror: it needs a /transports/swarm anchor. Checked when a
+  // bzz:// link is pasted, so the person learns it before Fetch Info or Create, not after.
+  const [swarmTransportMissing, setSwarmTransportMissing] = useState(false);
+  const pastedSwarm = detectTransport(pasteUri) === "swarm";
+  useEffect(() => {
+    setSwarmTransportMissing(false);
+    if (!pastedSwarm || !publicClient || !indexer) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const read = (functionName: string, args?: readonly unknown[]) =>
+          publicClient.readContract({ address: indexer.address, abi: indexer.abi as Abi, functionName, args });
+        const root = (await read("rootAnchorUID")) as `0x${string}`;
+        const transports = (await read("resolvePath", [root, "transports"])) as `0x${string}`;
+        const swarm =
+          transports === zeroHash ? zeroHash : ((await read("resolvePath", [transports, "swarm"])) as string);
+        if (!cancelled) setSwarmTransportMissing(swarm === zeroHash);
+      } catch {
+        // Unknown: the write path checks again and says so if it's missing.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [pastedSwarm, publicClient, indexer]);
   const { data: walletClient } = useWalletClient();
 
   // Sync external `creationType` prop to internal state + dialog visibility.
@@ -1280,8 +1307,10 @@ export const CreateItemModal = ({
               />
               {pasteUri && (
                 <label className="label">
-                  {mirrorWriteProblem(pasteUri) ? (
-                    <span className="label-text-alt text-warning">{mirrorWriteProblem(pasteUri)}</span>
+                  {mirrorWriteProblem(pasteUri) || (pastedSwarm && swarmTransportMissing) ? (
+                    <span className="label-text-alt text-error">
+                      {mirrorWriteProblem(pasteUri) ?? SWARM_TRANSPORT_MISSING}
+                    </span>
                   ) : (
                     <span className="label-text-alt text-base-content/50">
                       Detected: {TRANSPORT_LABELS[detectTransport(pasteUri)]}
@@ -1310,6 +1339,7 @@ export const CreateItemModal = ({
                 {pasteUri &&
                   isWritableTransport(detectTransport(pasteUri)) &&
                   !mirrorWriteProblem(pasteUri) &&
+                  !(pastedSwarm && swarmTransportMissing) &&
                   detectTransport(pasteUri) !== "magnet" &&
                   detectTransport(pasteUri) !== "onchain" && (
                     <button

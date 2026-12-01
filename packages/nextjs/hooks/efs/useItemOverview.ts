@@ -10,8 +10,10 @@
  */
 import { useEffect, useState } from "react";
 import type { Abi, PublicClient } from "viem";
+import { useClaimReader, withTimeout } from "~~/hooks/efs/useClaimReader";
 import { FileNotFoundError, FileTooLargeError, fetchFileContent } from "~~/utils/efs/fetchFileContent";
-import { SwarmDownloadOnly } from "~~/utils/efs/swarmDownload";
+import { SwarmDownloadOnly, checkClaim, readAuthorClaim } from "~~/utils/efs/swarmDownload";
+import { resolveGatewayUrl } from "~~/utils/efs/transports";
 import { MAX_RENDER_BYTES } from "~~/utils/markdown/limits";
 import { sniffContent } from "~~/utils/markdown/sniff";
 
@@ -52,6 +54,7 @@ export interface UseItemOverviewArgs {
 
 export function useItemOverview(args: UseItemOverviewArgs): OverviewState {
   const [state, setState] = useState<OverviewState>({ kind: "none" });
+  const claimReader = useClaimReader();
   useEffect(() => {
     const ready =
       args.enabled &&
@@ -87,6 +90,30 @@ export function useItemOverview(args: UseItemOverviewArgs): OverviewState {
           maxBytes: MAX_RENDER_BYTES,
         });
         if (cancelled) return;
+        // Like the file preview: a README fetched from an external mirror is checked against its
+        // author's fingerprint, and a mismatch isn't shown. A failed lookup doesn't block it.
+        if (fetched.source === "mirror" && fetched.mirrorUri && resolveGatewayUrl(fetched.mirrorUri) && claimReader) {
+          try {
+            const reader = claimReader;
+            const fileAnchor = await reader.resolveAnchor(args.anchorUID!, OVERVIEW_NAME, reader.dataSchema);
+            const claim = await withTimeout(
+              readAuthorClaim(reader, { fileAnchor, lenses: args.lensAddresses, uri: fetched.mirrorUri }),
+              20_000,
+              "The fingerprint lookup timed out.",
+            );
+            if (cancelled) return;
+            if (checkClaim(fetched.bytes, claim) === "mismatch") {
+              setState({
+                kind: "error",
+                message: `Not shown. This copy of ${OVERVIEW_NAME} doesn't match the fingerprint its publisher recorded.`,
+              });
+              return;
+            }
+          } catch (e) {
+            console.warn("Overview fingerprint check unavailable", e);
+          }
+          if (cancelled) return;
+        }
         // Size cap (belt — the fetch already aborts past maxBytes), then sniff.
         if (fetched.bytes.length > MAX_RENDER_BYTES) {
           setState({ kind: "too-large", size: fetched.bytes.length });
@@ -137,6 +164,7 @@ export function useItemOverview(args: UseItemOverviewArgs): OverviewState {
     args.routerAddress,
     !!args.routerAbi,
     !!args.publicClient,
+    claimReader,
   ]);
   return state;
 }

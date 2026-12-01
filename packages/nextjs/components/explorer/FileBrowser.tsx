@@ -8,6 +8,7 @@ import { PdfJsFrame } from "./PdfJsFrame";
 import { PropertiesModal } from "./PropertiesModal";
 import { SwarmFileNotice } from "./SwarmFileNotice";
 import { TagModal } from "./TagModal";
+import { type Verification, VerificationBadge } from "./VerificationBadge";
 import { createPortal } from "react-dom";
 import { type Abi, zeroHash } from "viem";
 import { useAccount, usePublicClient, useReadContract } from "wagmi";
@@ -224,9 +225,11 @@ export const FileBrowser = ({
   const [fetchError, setFetchError] = useState<{
     message: string;
     swarm?: SwarmSelection & { contentType: string | null };
+    /** The fetched copy didn't match its author's fingerprint. */
+    mismatch?: boolean;
   } | null>(null);
-  // Whether the previewed external bytes matched their author's `contentHash` (null: on-chain, or not checked).
-  const [verification, setVerification] = useState<"verified" | "unverified" | null>(null);
+  // How the previewed external bytes fared against their author's `contentHash` (null: on-chain bytes).
+  const [verification, setVerification] = useState<Verification | null>(null);
   const claimReader = useClaimReader();
   // PDF preview needs real PDF bytes. Browsers with a built-in viewer get the
   // native frame; without one (e.g. Android Chrome) that frame would just
@@ -898,12 +901,13 @@ export const FileBrowser = ({
       if (fetchId !== fetchIdRef.current) return;
 
       // An external mirror's bytes are checked against the winning author's own `contentHash` before
-      // they're shown: a mismatch is refused. No claim, or one this Explorer can't read, still previews
-      // as "Unverified" (live curated files carry legacy claims, and this path never blocked them).
-      let checked: "verified" | "unverified" | null = null;
+      // they're shown: a mismatch is refused. No claim, one this Explorer can't read, or a failed lookup
+      // still previews, badged "Not checked" with the reason (live curated files carry legacy claims,
+      // and this path never blocked them).
+      let checked: Verification | null = null;
       // Only bytes actually fetched over HTTP(S) can be checked (a magnet: mirror is never fetched).
       if (source === "mirror" && mirrorUri && resolveGatewayUrl(mirrorUri)) {
-        checked = "unverified";
+        checked = "lookup-failed";
         if (claimReader) {
           try {
             const claim = await withTimeout(
@@ -911,15 +915,24 @@ export const FileBrowser = ({
               20_000,
               "The fingerprint lookup timed out.",
             );
-            const result = checkClaim(bytes, claim);
             if (fetchId !== fetchIdRef.current) return;
+            const result = checkClaim(bytes, claim);
             if (result === "mismatch") {
               setFetchError({
-                message: "Not shown. The copy from this mirror doesn't match the publisher's fingerprint.",
+                message:
+                  "This copy doesn't match the fingerprint the publisher recorded, so it may have been changed or damaged.",
+                mismatch: true,
               });
               return;
             }
-            checked = result;
+            checked =
+              result === "verified"
+                ? "verified"
+                : claim.kind === "no-claim"
+                  ? "no-claim"
+                  : claim.kind === "unsupported-claim"
+                    ? "unreadable-claim"
+                    : "lookup-failed";
           } catch (e) {
             console.warn("Fingerprint check unavailable", e);
           }
@@ -939,6 +952,7 @@ export const FileBrowser = ({
       if (!(err instanceof SwarmDownloadOnly)) console.error("Failed to fetch file content", err);
       setFileContent(null);
       setFileBytes(null);
+      setVerification(null);
       setFetchError({
         message: err.message || String(e),
         ...(err instanceof SwarmDownloadOnly
@@ -1577,13 +1591,17 @@ export const FileBrowser = ({
         ),
       )
     : null;
+  // The fetch this render's Swarm notice belongs to (read at render; checked when its bytes arrive).
+  const swarmFetchId = fetchIdRef.current;
   // One notice per file and view: a new file never inherits the last one's check or download.
   const swarmNoticeKey = selectedFile
     ? JSON.stringify([targetNetwork.id, selectedFile.uid, swarmUri, lensAddresses])
     : "";
   // Swarm bytes that matched the publisher's fingerprint preview like any verified file, through the
   // normal preview path for their type; clearing the Swarm selection swaps the notice for that preview.
-  const showVerifiedSwarm = (bytes: Uint8Array) => {
+  const showVerifiedSwarm = (bytes: Uint8Array, forFetch: number) => {
+    // Only for the fetch the notice was rendered for: never land one file's bytes under the next.
+    if (forFetch !== fetchIdRef.current) return;
     const contentType = fetchError?.swarm?.contentType ?? "application/octet-stream";
     setFetchError(null);
     setFileTransportType("swarm");
@@ -2255,22 +2273,7 @@ export const FileBrowser = ({
               <span className="badge badge-sm badge-outline">
                 {TRANSPORT_LABELS[fileTransportType as keyof typeof TRANSPORT_LABELS] || fileTransportType}
               </span>
-              {verification === "verified" && (
-                <span
-                  className="badge badge-sm badge-success"
-                  title="These bytes match the fingerprint (contentHash) the publisher recorded. That proves they're the publisher's file, not that it's safe."
-                >
-                  Verified
-                </span>
-              )}
-              {verification === "unverified" && (
-                <span
-                  className="badge badge-sm badge-ghost"
-                  title="The publisher recorded no fingerprint this Explorer can check, so nothing confirms these are the publisher's bytes."
-                >
-                  Unverified
-                </span>
-              )}
+              {verification && <VerificationBadge state={verification} />}
               <span className="text-xs text-base-content/50">{fileContentType}</span>
             </div>
           )}
@@ -2288,13 +2291,31 @@ export const FileBrowser = ({
                 lensAddresses={lensAddresses}
                 fileName={selectedFile.name}
                 onReload={reloadSelectedFile}
-                onVerified={showVerifiedSwarm}
+                onVerified={bytes => showVerifiedSwarm(bytes, swarmFetchId)}
               />
             ) : fetchError ? (
-              <div className="text-center text-error">
-                <p className="font-semibold mb-1">Failed to load file</p>
-                <p className="text-xs opacity-70 break-all">{fetchError.message}</p>
-              </div>
+              fetchError.mismatch ? (
+                <div className="mx-auto max-w-md text-left" role="alert">
+                  <h4 className="font-semibold text-error mb-1">Not shown</h4>
+                  <p className="text-sm">{fetchError.message}</p>
+                  <p className="text-sm mt-2">
+                    Try again later, or open another copy from the Mirrors list (those aren&apos;t checked).
+                  </p>
+                </div>
+              ) : fetchError.mismatch ? (
+                <div className="mx-auto max-w-md text-left" role="alert">
+                  <h4 className="font-semibold text-error mb-1">Not shown</h4>
+                  <p className="text-sm">{fetchError.message}</p>
+                  <p className="text-sm mt-2">
+                    Try again later, or open another copy from the Mirrors list (those aren&apos;t checked).
+                  </p>
+                </div>
+              ) : (
+                <div className="text-center text-error">
+                  <p className="font-semibold mb-1">Failed to load file</p>
+                  <p className="text-xs opacity-70 break-all">{fetchError.message}</p>
+                </div>
+              )
             ) : fileContent ? (
               fileContentType?.includes("image/svg") ? (
                 // Render SVG as <img> data URI to prevent XSS from untrusted content
@@ -2466,7 +2487,7 @@ export const FileBrowser = ({
                   lensAddresses={lensAddresses}
                   fileName={selectedFile.name}
                   onReload={reloadSelectedFile}
-                  onVerified={showVerifiedSwarm}
+                  onVerified={bytes => showVerifiedSwarm(bytes, swarmFetchId)}
                   dark
                 />
               ) : fetchError ? (

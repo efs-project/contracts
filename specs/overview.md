@@ -139,13 +139,16 @@ Swarm gateway), it first re-derives the router's winning lens (first attester
 with an active placement PIN) and requires the mirror among that author's active
 mirrors in the window the router scans (the author's newest 500 entries). It
 then reads **that author's** `contentHash` PROPERTY (specs/10 §2.2: base16, or
-base32 accepted on read) and checks the fetched bytes before showing them:
+base32 accepted on read) and checks the fetched bytes before showing them, in the
+file preview and in the folder Overview's `README.md`:
 
 - **match** → shown through the normal preview for the file's type, badged
-  **Verified** (it proves the bytes are the publisher's, not that they're safe);
+  **Fingerprint matches** (it proves the bytes are the publisher's, not that
+  they're safe);
 - **mismatch** → not shown;
-- no claim, or one it can't read → for `https`/`ipfs`/`ar`, shown as before but
-  badged **Unverified** (live curated files still carry legacy `0x` claims).
+- no claim, one it can't read, or a failed lookup → for `https`/`ipfs`/`ar`,
+  shown as before but badged **Not checked** with the reason (live curated files
+  still carry legacy `0x` claims).
 
 **Swarm in the v1 Explorer.** A MIRROR with a public `bzz://<64 lowercase hex>`
 root (optional trailing slash) is labelled **Swarm**. Set
@@ -166,10 +169,11 @@ isn't a bare origin is refused with a visible message. There is no default. Plai
 - **With a claim it can't read**, nothing is fetched: the author made a claim
   the Explorer can't honour (fail closed, like the SDK's `malformed-claim`).
 - A Swarm-served `README.md` gets a note in the Overview, not its contents.
+- The Mirrors list links a public root to an `https://` gateway as an unverified
+  copy, never to a plain-http (local) Bee, whose `/bzz/` shares the node's API origin.
 
 The request carries the browser's `Origin`, so the gateway learns the reader's
-IP address, the root and the Explorer's origin. The Mirrors list links a public
-Swarm root to the gateway as an explicitly *unverified* copy. Any mirror
+IP address, the root and the Explorer's origin. Any mirror
 containing a 128-hex-digit run (an encrypted Swarm reference carries its key),
 however disguised, is hidden there and kept out of error messages, as is any
 Swarm link that isn't a public root. The value stays public on chain and in the

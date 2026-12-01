@@ -493,7 +493,10 @@ export const MirrorsPanel = ({
             const shown = mirrorDisplay(m.uri);
             const label = shown.label;
             // A public Swarm root links to the build's gateway: a convenience copy, not the checked preview.
-            const swarmHref = shown.swarm && !shown.hidden ? swarmGatewayUrl(m.uri) : null;
+            // Never for a plain-http (local) Bee: /bzz/ shares the node's API origin, so a publisher's
+            // HTML opened there would run same-origin with that node's API.
+            const swarmLink = shown.swarm && !shown.hidden ? swarmGatewayUrl(m.uri) : null;
+            const swarmHref = swarmLink?.startsWith("https://") ? swarmLink : null;
             const gwUrl = shown.hidden ? null : shown.swarm ? swarmHref : resolveGatewayUrl(m.uri);
             const safeHref = gwUrl && /^https?:\/\//i.test(gwUrl) ? gwUrl : null;
             return (

@@ -599,7 +599,7 @@ export async function createExternalFileReference(
   const problem = mirrorWriteProblem(mirrorUri);
   if (problem) throw new Error(problem);
   if (detected === "unknown") {
-    throw new Error("Unsupported URI scheme. Supported: web3://, ipfs://, ar://, https://, magnet:");
+    throw new Error("Unsupported URI scheme. Supported: web3://, ipfs://, ar://, https://, bzz://, magnet:");
   }
   if (detected !== transportName) {
     throw new Error(`URI scheme does not match transport '${transportName}' (detected '${detected}').`);

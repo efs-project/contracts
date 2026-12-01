@@ -1022,7 +1022,7 @@ test("createExternalFileReference writes bzz:// only as a public root, and only 
   const root = `bzz://${"ab".repeat(32)}/`;
   await assert.rejects(
     createExternalFileReference({ ...base, mirrorUri: root, transportName: "swarm" }),
-    /no Swarm transport/,
+    /isn.t set up for Swarm/,
   );
   for (const bad of [`bzz://${"cd".repeat(64)}/`, `bzz://${"ab".repeat(32)}/page.html`, "bzz://example.eth/"])
     await assert.rejects(createExternalFileReference({ ...base, mirrorUri: bad, transportName: "swarm" }), /Swarm/);
@@ -1032,7 +1032,7 @@ test("createExternalFileReference writes bzz:// only as a public root, and only 
       mirrorUri: `https://gateway.example/bzz/${"cd".repeat(64)}/`,
       transportName: "https",
     }),
-    /private Swarm key/,
+    /may be a private key/,
   );
   assert.equal(wrote, false, "nothing may be written");
 });

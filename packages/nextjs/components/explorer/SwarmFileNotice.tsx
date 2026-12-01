@@ -59,6 +59,12 @@ export const SwarmFileNotice = ({
 }) => {
   const reader = useClaimReader();
   const gateway = swarmGatewayStatus();
+  useEffect(() => {
+    if (gateway === "invalid")
+      console.warn(
+        "NEXT_PUBLIC_SWARM_GATEWAY must be a bare https:// Bee API origin (http only for localhost with NEXT_PUBLIC_SWARM_GATEWAY_ALLOW_LOCAL_HTTP=1).",
+      );
+  }, [gateway]);
   const host = gateway === "unset" || gateway === "invalid" ? null : new URL(gateway).host;
   const [claim, setClaim] = useState<AuthorClaim | null>(null);
   const [claimFailed, setClaimFailed] = useState(false);
@@ -66,6 +72,7 @@ export const SwarmFileNotice = ({
   const [busy, setBusy] = useState(false);
   const [outcome, setOutcome] = useState<Outcome | null>(null);
   const inFlight = useRef<AbortController | null>(null);
+  const statusRef = useRef<HTMLParagraphElement>(null);
   // Held in a ref so a new callback from the parent never re-triggers the fetch below.
   const onVerifiedRef = useRef(onVerified);
   onVerifiedRef.current = onVerified;
@@ -113,7 +120,7 @@ export const SwarmFileNotice = ({
           else
             setOutcome({
               tone: "error",
-              text: `Not shown. The copy from ${host} doesn't match the publisher's fingerprint.`,
+              text: `Not shown. The copy from ${host} doesn't match the publisher's fingerprint, so it may have been changed or damaged.`,
             });
           return;
         }
@@ -160,7 +167,7 @@ export const SwarmFileNotice = ({
   } else if (!host) {
     status =
       gateway === "invalid"
-        ? "This copy of the Explorer has its Swarm download server set up wrongly (it must be an https:// Bee API address), so it can't open Swarm files."
+        ? "This copy of the Explorer can't open Swarm files because of a setup problem."
         : "This copy of the Explorer isn't set up to open Swarm files.";
   } else if (claimFailed) {
     status = "Couldn't look up the publisher's fingerprint. Check your connection and try again.";
@@ -171,16 +178,18 @@ export const SwarmFileNotice = ({
     status = "This file's storage location changed or couldn't be confirmed. Reload it to get the current version.";
     action = "reload";
   } else if (claim.kind === "claim") {
-    status = `Fetching it from ${host} and checking it against the fingerprint its publisher (${short(claim.attester)}) recorded. It's shown only if they match.`;
+    status = `The file is fetched from ${host} and checked against the fingerprint its publisher (${short(claim.attester)}) recorded. It's shown only if they match.`;
     if (failed && !busy) action = "retry-fetch";
   } else if (claim.kind === "no-claim") {
     status = `The publisher (${short(claim.attester)}) didn't record a fingerprint, so this file can't be checked and isn't shown.`;
     action = "unchecked";
   } else {
-    status = `The publisher (${short(claim.attester)}) recorded a fingerprint this Explorer can't read, so it won't open the file.`;
+    status = `The publisher (${short(claim.attester)}) recorded a fingerprint this Explorer can't read, so it won't open the file unchecked. Try another copy from the Mirrors list.`;
   }
 
   const onAction = () => {
+    // A retry removes the button it was pressed on; keep focus on the status that will say what happens.
+    if (action === "retry-lookup" || action === "retry-fetch") statusRef.current?.focus();
     if (action === "retry-lookup") setAttempt(n => n + 1);
     else if (action === "reload") onReload();
     else if (action === "retry-fetch" && claim) void run("preview", claim);
@@ -201,7 +210,7 @@ export const SwarmFileNotice = ({
         {TRANSPORT_LABELS.swarm}
       </span>
       <h4 className="font-semibold mb-1">This file is stored on Swarm</h4>
-      <p className={`text-sm mb-3 ${muted}`} role="status">
+      <p className={`text-sm mb-3 ${muted} focus:outline-none`} role="status" ref={statusRef} tabIndex={-1}>
         {status}
       </p>
       {host && action === "unchecked" && (
