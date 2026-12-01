@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { ethers } from "ethers";
-import { decodeEventLog, encodeAbiParameters, parseAbiItem, zeroAddress, zeroHash } from "viem";
+import { type Abi, decodeEventLog, encodeAbiParameters, parseAbiItem, zeroAddress, zeroHash } from "viem";
 import { usePublicClient, useReadContract, useWalletClient } from "wagmi";
 import { Cog6ToothIcon, StopIcon } from "@heroicons/react/24/outline";
 import { useSortDiscovery } from "~~/hooks/efs/useSortDiscovery";
@@ -13,11 +13,14 @@ import { useBackgroundOps } from "~~/services/store/backgroundOps";
 import { type ClassifiedContainer, childAnchorParent } from "~~/utils/efs/containers";
 import { EDGE_RESOLVER_ABI, getEdgeResolverAddress } from "~~/utils/efs/edgeResolver";
 import { SORT_OVERLAY_ABI } from "~~/utils/efs/sortOverlay";
+import { fetchSwarmBytes, mirrorWriteProblem } from "~~/utils/efs/swarmDownload";
 import {
   CANONICAL_CONTENT_HASH,
+  SWARM_TRANSPORT_MISSING,
   TRANSPORT_LABELS,
   computeContentHash,
   detectTransport,
+  isWritableTransport,
   resolveGatewayUrl,
 } from "~~/utils/efs/transports";
 import { ensureWalletChain, notification } from "~~/utils/scaffold-eth";
@@ -257,6 +260,32 @@ export const CreateItemModal = ({
   // break cleanly on the next safe boundary (can't abort an already-broadcast tx).
   const cancelledRef = useRef(false);
   const publicClient = usePublicClient({ chainId: targetNetwork.id });
+
+  // Whether this chain can file a Swarm mirror: it needs a /transports/swarm anchor. Checked when a
+  // bzz:// link is pasted, so the person learns it before Fetch Info or Create, not after.
+  const [swarmTransportMissing, setSwarmTransportMissing] = useState(false);
+  const pastedSwarm = detectTransport(pasteUri) === "swarm";
+  useEffect(() => {
+    setSwarmTransportMissing(false);
+    if (!pastedSwarm || !publicClient || !indexer) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const read = (functionName: string, args?: readonly unknown[]) =>
+          publicClient.readContract({ address: indexer.address, abi: indexer.abi as Abi, functionName, args });
+        const root = (await read("rootAnchorUID")) as `0x${string}`;
+        const transports = (await read("resolvePath", [root, "transports"])) as `0x${string}`;
+        const swarm =
+          transports === zeroHash ? zeroHash : ((await read("resolvePath", [transports, "swarm"])) as string);
+        if (!cancelled) setSwarmTransportMissing(swarm === zeroHash);
+      } catch {
+        // Unknown: the write path checks again and says so if it's missing.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [pastedSwarm, publicClient, indexer]);
   const { data: walletClient } = useWalletClient();
 
   // Sync external `creationType` prop to internal state + dialog visibility.
@@ -297,6 +326,25 @@ export const CreateItemModal = ({
   /** Fetch content info from a pasted URI via its gateway. */
   const handleFetchInfo = async () => {
     if (!pasteUri) return;
+    if (detectTransport(pasteUri) === "swarm") {
+      // Through the build's Swarm gateway, with the same bounded, no-redirect fetch the Explorer reads with.
+      // The hash is computed from the bytes; Bee's content type isn't trusted, so set that by hand.
+      const fetchedUri = pasteUri;
+      setIsFetchingInfo(true);
+      setShowPasteDetails(true);
+      try {
+        const bytes = await fetchSwarmBytes(fetchedUri);
+        if (latestPasteUriRef.current !== fetchedUri) return;
+        setPasteSize(String(bytes.length));
+        setPasteContentHash(computeContentHash(bytes));
+        notification.success("Size and fingerprint computed from the Swarm copy. Set the content type yourself.");
+      } catch (e) {
+        notification.error(e instanceof Error ? e.message : "Couldn't fetch the Swarm file.");
+      } finally {
+        setIsFetchingInfo(false);
+      }
+      return;
+    }
     const gatewayUrl = resolveGatewayUrl(pasteUri);
     if (!gatewayUrl) {
       notification.error("Cannot fetch info for this URI type. Enter values manually.");
@@ -941,13 +989,19 @@ export const CreateItemModal = ({
       // SSTORE2). Pasting a data: URI as an external "link" is nonsensical and, on a
       // deploy without /transports/data, would burn DATA/PROPERTY writes then abort on
       // the missing transport anchor. Reject before any attestation is sent.
-      if (detected === "unknown" || detected === "data") {
+      if (!isWritableTransport(detected)) {
         const msg =
           detected === "data"
             ? `Inline data: URIs aren't a paste-link target — upload the file instead.`
-            : `Unsupported URI scheme. Supported: web3://, ipfs://, ar://, https://, magnet:`;
+            : `Unsupported URI scheme. Supported: web3://, ipfs://, ar://, https://, bzz://, magnet:`;
         notification.error(msg);
         ops.fail(opId, msg);
+        return;
+      }
+      const problem = mirrorWriteProblem(pasteUri);
+      if (problem) {
+        notification.error(problem);
+        ops.fail(opId, problem);
         return;
       }
       const transportName = detected;
@@ -1253,9 +1307,15 @@ export const CreateItemModal = ({
               />
               {pasteUri && (
                 <label className="label">
-                  <span className="label-text-alt text-base-content/50">
-                    Detected: {TRANSPORT_LABELS[detectTransport(pasteUri)]}
-                  </span>
+                  {mirrorWriteProblem(pasteUri) || (pastedSwarm && swarmTransportMissing) ? (
+                    <span className="label-text-alt text-error">
+                      {mirrorWriteProblem(pasteUri) ?? SWARM_TRANSPORT_MISSING}
+                    </span>
+                  ) : (
+                    <span className="label-text-alt text-base-content/50">
+                      Detected: {TRANSPORT_LABELS[detectTransport(pasteUri)]}
+                    </span>
+                  )}
                 </label>
               )}
             </div>
@@ -1276,19 +1336,24 @@ export const CreateItemModal = ({
                     </span>
                   )}
                 </span>
-                {pasteUri && detectTransport(pasteUri) !== "magnet" && detectTransport(pasteUri) !== "onchain" && (
-                  <button
-                    type="button"
-                    className="btn btn-xs btn-outline"
-                    onClick={e => {
-                      e.stopPropagation();
-                      handleFetchInfo();
-                    }}
-                    disabled={isFetchingInfo}
-                  >
-                    {isFetchingInfo ? "Fetching..." : "Fetch Info"}
-                  </button>
-                )}
+                {pasteUri &&
+                  isWritableTransport(detectTransport(pasteUri)) &&
+                  !mirrorWriteProblem(pasteUri) &&
+                  !(pastedSwarm && swarmTransportMissing) &&
+                  detectTransport(pasteUri) !== "magnet" &&
+                  detectTransport(pasteUri) !== "onchain" && (
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-outline"
+                      onClick={e => {
+                        e.stopPropagation();
+                        handleFetchInfo();
+                      }}
+                      disabled={isFetchingInfo}
+                    >
+                      {isFetchingInfo ? "Fetching..." : "Fetch Info"}
+                    </button>
+                  )}
               </button>
               {showPasteDetails && (
                 <div className="mt-2 pl-4 border-l-2 border-base-300 flex flex-col gap-2">

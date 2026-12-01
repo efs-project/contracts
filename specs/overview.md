@@ -133,6 +133,73 @@ Typical new upload: **~5 transactions** for small (≤ 4 KB) files using the `da
    - **Other transports** → returns HTTP 200 with `Content-Type: message/external-body; access-type=URL; URL="<mirror>"; content-type="<mime>"`. EFS clients (the SDK, the explorer) follow the redirect. **Generic web3:// clients do not:** `web3protocol-js` — the client behind w3link and evm-browser — does not implement `message/external-body`, so a file whose winning mirror is off-chain renders **empty** there (issue #34). EFS treats `web3://` as its **on-chain** transport: files meant to open in any web3:// client need a `web3://` (or `data:`) mirror; off-chain mirrors are for EFS-aware clients.
    - **No DATA + schema/attestation container** → returns HTTP 200 `application/json` with the raw schema or attestation fields (useful for `web3://<router>/<schemaUID>` discovery).
 
+**Fingerprint checks in the v1 Explorer.** When the router serves a file from an
+external mirror the Explorer fetches over HTTP (`https://`, `ipfs://`, `ar://`, a
+Swarm gateway), it first re-derives the router's winning lens (first attester
+with an active placement PIN) and requires the mirror among that author's active
+mirrors in the window the router scans (the author's newest 500 entries). It
+then reads **that author's** `contentHash` PROPERTY (specs/10 §2.2: base16, or
+base32 accepted on read) and checks the fetched bytes before showing them. The
+file preview waits for the chain reader rather than show bytes it couldn't check
+yet:
+
+- **match** → shown through the normal preview for the file's type, badged
+  **Fingerprint matches** (it proves the bytes are the publisher's, not that
+  they're safe);
+- **mismatch** → not shown;
+- no claim, one it can't read, or a failed lookup → for `https`/`ipfs`/`ar`,
+  shown as before but badged **Not checked** with the reason (live curated files
+  still carry legacy `0x` claims).
+
+The folder Overview's mirror-served `README.md` gets the same check and refuses a
+mismatch; it shows no badge.
+
+**Deliberate asymmetry; don't make it consistent.** `https`/`ipfs`/`ar` *fail
+open* (anything but a mismatch is shown), because live Sepolia already holds 67
+curated files whose `contentHash` is a legacy bare-`0x` keccak claim, and such a
+claim is not evidence of tampering. Swarm *fails closed* (only a verified copy is
+shown), because there is no legacy Swarm content to break. Both go through one
+shared check (`checkMirrorBytes`) and one policy (`mirrorAction`) in
+`packages/nextjs/utils/efs/swarmDownload.ts`.
+
+**Swarm in the v1 Explorer.** A MIRROR with a public `bzz://<64 lowercase hex>`
+root (optional trailing slash) is labelled **Swarm**. Set
+`NEXT_PUBLIC_SWARM_GATEWAY` at build time to a Bee API origin (e.g.
+`https://api.gateway.ethswarm.org`, not a gateway's landing page) with CORS GET
+for the Explorer origin; it is normalised (case, default port) and anything that
+isn't a bare origin is refused with a visible message. There is no default. Plain
+`http://` is accepted only for `localhost`/`127.0.0.1`/`[::1]` and only with
+`NEXT_PUBLIC_SWARM_GATEWAY_ALLOW_LOCAL_HTTP=1` (a local Bee or test mock).
+
+- **With an author claim**, the Explorer fetches `/bzz/<root>/` (no redirects,
+  cookies, referrer or cache; gives up after 30 s without data; at most 16 MiB),
+  checks it as above and previews a match like any verified file. A mismatch is
+  refused. Moving to another file, chain or lens list cancels a fetch in flight.
+- **With no claim**, nothing is previewed. The person can save the bytes from an
+  explicit "Download without checking" button, as an inert
+  `application/octet-stream` attachment under the sanitized anchor name.
+- **With a claim it can't read**, nothing is fetched: the author made a claim
+  the Explorer can't honour (fail closed, like the SDK's `malformed-claim`).
+- A Swarm-served `README.md` gets a note in the Overview, not its contents.
+- The Mirrors list links a public root to an `https://` gateway as an unverified
+  copy, never to a plain-http (local) Bee, whose `/bzz/` shares the node's API origin.
+
+The request carries the browser's `Origin`, so the gateway learns the reader's
+IP address, the root and the Explorer's origin. Any mirror
+containing a 128-hex-digit run (an encrypted Swarm reference carries its key),
+however disguised, is hidden there and kept out of error messages, as is any
+Swarm link that isn't a public root. The value stays public on chain and in the
+debug pages; the Explorer only avoids echoing it. A Bee reference is a locator,
+not a hash claim or a retention guarantee.
+
+**Writing Swarm links.** The paste flows accept `bzz://<64 hex>/` only, and only
+where the chain has a `/transports/swarm` anchor (any attester can create one; the
+name is then permanent). No written URI may contain a key-shaped token or
+hidden/quote characters. "Fetch Info" computes the size and fingerprint from the
+gateway copy. The router ranks `bzz://` with `https://` (lowest tier, the
+author's newest such mirror wins), so adding a Swarm mirror after an HTTPS one
+makes the file Swarm-served.
+
 ## Load-bearing invariants
 
 Breaking these is painful or impossible to reverse:

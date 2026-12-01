@@ -13,6 +13,7 @@ export type TransportType =
   | "dat"
   | "rsync"
   | "bittorrent"
+  | "swarm"
   | "unknown";
 
 /**
@@ -33,6 +34,7 @@ export const TRANSPORT_DISPLAY_ORDER: TransportType[] = [
   "dat",
   "rsync",
   "bittorrent",
+  "swarm",
 ];
 
 /**
@@ -72,8 +74,24 @@ export function detectTransport(uri: string): TransportType {
   if (uri.startsWith("dat://")) return "dat";
   if (uri.startsWith("rsync://")) return "rsync";
   if (uri.startsWith("bittorrent://")) return "bittorrent";
+  // Swarm reads go through utils/efs/swarmDownload.ts (a configured Bee gateway,
+  // checked against the author's contentHash). Writing one needs a /transports/swarm
+  // anchor on the chain; the write paths say so when it's missing.
+  if (uri.startsWith("bzz://")) return "swarm";
   return "unknown";
 }
+
+/**
+ * Whether the Explorer may write a MIRROR for this transport. `data:` is minted only by the upload
+ * path. A Swarm mirror also needs the chain's `/transports/swarm` anchor (checked at write time).
+ */
+export function isWritableTransport(transport: TransportType): boolean {
+  return transport !== "unknown" && transport !== "data";
+}
+
+/** Shown when a chain has no `/transports/swarm` anchor, so a bzz:// mirror can't be filed. */
+export const SWARM_TRANSPORT_MISSING =
+  "This network isn't set up for Swarm links yet (it has no /transports/swarm), so they can't be added here.";
 
 /** Resolve a transport URI to a fetchable gateway URL (or null if not fetchable). */
 export function resolveGatewayUrl(uri: string): string | null {
@@ -147,5 +165,6 @@ export const TRANSPORT_LABELS: Record<TransportType, string> = {
   dat: "Dat",
   rsync: "rsync",
   bittorrent: "BitTorrent",
+  swarm: "Swarm",
   unknown: "Unknown",
 };

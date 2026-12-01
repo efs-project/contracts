@@ -6,7 +6,9 @@ import { ListPreviewPane } from "./ListPreviewPane";
 import { MirrorsPanel } from "./MirrorsPanel";
 import { PdfJsFrame } from "./PdfJsFrame";
 import { PropertiesModal } from "./PropertiesModal";
+import { SwarmFileNotice } from "./SwarmFileNotice";
 import { TagModal } from "./TagModal";
+import { type Verification, VerificationBadge } from "./VerificationBadge";
 import { createPortal } from "react-dom";
 import { type Abi, zeroHash } from "viem";
 import { useAccount, usePublicClient, useReadContract } from "wagmi";
@@ -26,6 +28,7 @@ import {
   XMarkIcon,
 } from "@heroicons/react/24/outline";
 import { MarkdownView } from "~~/components/markdown/MarkdownView";
+import { useClaimReader } from "~~/hooks/efs/useClaimReader";
 import { useLensesDirectoryPage } from "~~/hooks/efs/useLensesDirectoryPage";
 import { useSortedData } from "~~/hooks/efs/useSortedData";
 import {
@@ -40,7 +43,16 @@ import { isFile, isList, isTopic } from "~~/utils/efs/efsTypes";
 import { computeExcludesPending, tagsRootGateDecision } from "~~/utils/efs/excludeFilter";
 import { clearFetchFileContentCache, fetchFileContent as fetchFileContentUtil } from "~~/utils/efs/fetchFileContent";
 import { SORT_OVERLAY_ABI } from "~~/utils/efs/sortOverlay";
-import { TRANSPORT_LABELS } from "~~/utils/efs/transports";
+import {
+  SwarmDownloadOnly,
+  type SwarmSelection,
+  checkMirrorBytes,
+  currentSwarmSelection,
+  mirrorAction,
+  mirrorKind,
+  swarmReadScope,
+} from "~~/utils/efs/swarmDownload";
+import { TRANSPORT_LABELS, resolveGatewayUrl } from "~~/utils/efs/transports";
 import { safeDownloadName } from "~~/utils/markdown/downloadName";
 import { MAX_RENDER_BYTES } from "~~/utils/markdown/limits";
 import { looksLikePdf, sniffContent } from "~~/utils/markdown/sniff";
@@ -211,7 +223,19 @@ export const FileBrowser = ({
   const [fileContentType, setFileContentType] = useState<string | null>(null);
   const [fileTransportType, setFileTransportType] = useState<string>("onchain");
   const [isFileLoading, setIsFileLoading] = useState(false);
-  const [fetchError, setFetchError] = useState<string | null>(null);
+  const [fetchError, setFetchError] = useState<{
+    message: string;
+    swarm?: SwarmSelection & { contentType: string | null };
+    /** The fetched copy didn't match its author's fingerprint. */
+    mismatch?: boolean;
+  } | null>(null);
+  // How the previewed external bytes fared against their author's `contentHash` (null: on-chain bytes).
+  const [verification, setVerification] = useState<Verification | null>(null);
+  const claimReader = useClaimReader();
+  // The fetch reads the reader through a ref, so a fetch started before the contracts load waits for
+  // it instead of treating "not loaded yet" as a failed lookup (which would show unchecked bytes).
+  const claimReaderRef = useRef(claimReader);
+  claimReaderRef.current = claimReader;
   // PDF preview needs real PDF bytes. Browsers with a built-in viewer get the
   // native frame; without one (e.g. Android Chrome) that frame would just
   // download the file, so they get the sandboxed pdf.js renderer (ADR-0070).
@@ -806,6 +830,22 @@ export const FileBrowser = ({
   // pending — there's nothing to resolve, so we never deadlock there.
   const excludesPending = computeExcludesPending(drawerExcludeNamesKey, excludeResolved);
 
+  /** Show fetched bytes through the preview path for their type (blob URL for media/PDF, else text). */
+  const showFileBytes = (bytes: Uint8Array, contentTypeStr: string) => {
+    setFileContentType(contentTypeStr);
+    setFileBytes(bytes);
+    const useBlobUrl =
+      (contentTypeStr.startsWith("image/") && !contentTypeStr.includes("svg")) ||
+      contentTypeStr.startsWith("video/") ||
+      contentTypeStr.startsWith("audio/") ||
+      contentTypeStr === "application/pdf";
+    if (useBlobUrl) {
+      setFileContent(URL.createObjectURL(new Blob([bytes], { type: contentTypeStr })));
+    } else {
+      setFileContent(new TextDecoder().decode(bytes));
+    }
+  };
+
   const fetchFileContent = async (item: any) => {
     if (!efsRouter) {
       notification.error("EFSRouter not found. Please deploy.");
@@ -819,6 +859,7 @@ export const FileBrowser = ({
     setFileContentType(null);
     setFileTransportType("onchain");
     setFetchError(null);
+    setVerification(null);
     try {
       // Preview reads go straight through the same-origin wagmi transport:
       //   EFSRouter.request([...pathSegs], [{key:"lenses",value:csv}, ...]) via publicClient
@@ -849,7 +890,7 @@ export const FileBrowser = ({
       // Router-read + chunk-reassembly + external-mirror logic now lives in the
       // pure util (utils/efs/fetchFileContent.ts), shared with the Overview hook.
       // Cancellation (fetchId) and all setState stay here in the component.
-      const { bytes, contentType, transport } = await fetchFileContentUtil({
+      const { bytes, contentType, transport, source, mirrorUri } = await fetchFileContentUtil({
         chainId: targetNetwork.id,
         routerAddress: efsRouter.address as `0x${string}`,
         routerAbi: efsRouter.abi as Abi,
@@ -864,37 +905,69 @@ export const FileBrowser = ({
       // type with A's value (then bail), leaving B showing A's transport (Gemini).
       if (fetchId !== fetchIdRef.current) return;
 
+      // An external mirror's bytes are checked against the winning author's own `contentHash` before
+      // they're shown: a mismatch is refused. No claim, one this Explorer can't read, or a failed lookup
+      // still previews, badged "Not checked" with the reason (live curated files carry legacy claims,
+      // and this path never blocked them).
+      let checked: Verification | null = null;
+      // Only bytes actually fetched over HTTP(S) can be checked (a magnet: mirror is never fetched).
+      if (source === "mirror" && mirrorUri && resolveGatewayUrl(mirrorUri)) {
+        let reader = claimReaderRef.current;
+        for (let waited = 0; !reader && waited < 15_000; waited += 100) {
+          await new Promise(resolve => setTimeout(resolve, 100));
+          if (fetchId !== fetchIdRef.current) return;
+          reader = claimReaderRef.current;
+        }
+        const outcome = await checkMirrorBytes(reader, {
+          fileAnchor: item.uid,
+          lenses: lensAddresses,
+          uri: mirrorUri,
+          bytes,
+        });
+        if (fetchId !== fetchIdRef.current) return;
+        if (outcome === "mismatch" || mirrorAction(mirrorKind(mirrorUri), outcome) === "refuse") {
+          setFetchError({
+            message:
+              "This copy doesn't match the fingerprint the publisher recorded, so it may have been changed or damaged.",
+            mismatch: true,
+          });
+          return;
+        }
+        checked = outcome;
+      }
+      if (fetchId !== fetchIdRef.current) return;
+
       // External mirrors set a specific transport (ipfs/arweave/https/…); on-chain
       // bodies keep the default "onchain" set above. Matches the prior inline
       // setFileTransportType(detectTransport(externalUri)) behavior.
       if (transport !== "onchain") setFileTransportType(transport);
-
-      const contentTypeStr = contentType ?? "text/plain";
-      setFileContentType(contentTypeStr);
-      setFileBytes(bytes);
-
-      const useBlobUrl =
-        (contentTypeStr.startsWith("image/") && !contentTypeStr.includes("svg")) ||
-        contentTypeStr.startsWith("video/") ||
-        contentTypeStr.startsWith("audio/") ||
-        contentTypeStr === "application/pdf";
-
-      if (useBlobUrl) {
-        const blob = new Blob([bytes], { type: contentTypeStr });
-        const objectUrl = URL.createObjectURL(blob);
-        setFileContent(objectUrl);
-      } else {
-        // parse as utf-8 string
-        const text = new TextDecoder().decode(bytes);
-        setFileContent(text);
-      }
+      setVerification(checked);
+      showFileBytes(bytes, contentType ?? "text/plain");
     } catch (e: unknown) {
       if (fetchId !== fetchIdRef.current) return;
       const err = e as Error;
-      console.error("Failed to fetch file content", err);
+      if (!(err instanceof SwarmDownloadOnly)) console.error("Failed to fetch file content", err);
       setFileContent(null);
       setFileBytes(null);
-      setFetchError(err.message || String(e));
+      setVerification(null);
+      setFetchError({
+        message: err.message || String(e),
+        ...(err instanceof SwarmDownloadOnly
+          ? {
+              swarm: {
+                uri: err.publicUri,
+                contentType: err.contentType,
+                scope: swarmReadScope(
+                  targetNetwork.id,
+                  efsRouter.address,
+                  item.uid,
+                  [...currentPathNames, item.name],
+                  lensAddresses,
+                ),
+              },
+            }
+          : {}),
+      });
     } finally {
       // Only clear the loading flag if this fetch is still the active one —
       // a stale fetch completing should not stop the spinner for the newer request.
@@ -1497,7 +1570,45 @@ export const FileBrowser = ({
     setFileBytes(null);
     setFileContentType(null);
     setFetchError(null);
+    setVerification(null);
     setPreviewFullscreen(false);
+  };
+
+  // A router-selected public Swarm root for the file on screen, or null. The selection is
+  // scoped to the chain, router, anchor, path and ordered lenses it was read for.
+  const swarmUri = selectedFile
+    ? currentSwarmSelection(
+        fetchError?.swarm,
+        swarmReadScope(
+          targetNetwork.id,
+          efsRouter?.address,
+          selectedFile.uid,
+          [...currentPathNames, selectedFile.name],
+          lensAddresses,
+        ),
+      )
+    : null;
+  // The fetch this render's Swarm notice belongs to (read at render; checked when its bytes arrive).
+  const swarmFetchId = fetchIdRef.current;
+  // One notice per file and view: a new file never inherits the last one's check or download.
+  const swarmNoticeKey = selectedFile
+    ? JSON.stringify([targetNetwork.id, selectedFile.uid, swarmUri, lensAddresses])
+    : "";
+  // Swarm bytes that matched the publisher's fingerprint preview like any verified file, through the
+  // normal preview path for their type; clearing the Swarm selection swaps the notice for that preview.
+  const showVerifiedSwarm = (bytes: Uint8Array, forFetch: number) => {
+    // Only for the fetch the notice was rendered for: never land one file's bytes under the next.
+    if (forFetch !== fetchIdRef.current) return;
+    const contentType = fetchError?.swarm?.contentType ?? "application/octet-stream";
+    setFetchError(null);
+    setFileTransportType("swarm");
+    setVerification("verified");
+    showFileBytes(bytes, contentType);
+  };
+  const reloadSelectedFile = () => {
+    if (!selectedFile) return;
+    clearFetchFileContentCache();
+    fetchFileContent(selectedFile).catch(e => console.error("Failed to reload file", e));
   };
 
   // Download the currently-previewed file from the raw fetched bytes — NOT from
@@ -2129,14 +2240,17 @@ export const FileBrowser = ({
               <h3 className="font-bold text-sm truncate">{selectedFile.name}</h3>
             </div>
             <div className="flex items-center gap-1 flex-shrink-0">
-              <button
-                className="btn btn-ghost btn-sm btn-circle"
-                onClick={handleDownload}
-                disabled={!fileBytes}
-                title="Download"
-              >
-                <ArrowDownTrayIcon className="w-4 h-4" />
-              </button>
+              {/* A Swarm file is downloaded from its notice, through the fingerprint check. */}
+              {!swarmUri && (
+                <button
+                  className="btn btn-ghost btn-sm btn-circle"
+                  onClick={handleDownload}
+                  disabled={!fileBytes}
+                  title="Download"
+                >
+                  <ArrowDownTrayIcon className="w-4 h-4" />
+                </button>
+              )}
               <button
                 className="btn btn-ghost btn-sm btn-circle"
                 onClick={() => setPreviewFullscreen(true)}
@@ -2156,6 +2270,7 @@ export const FileBrowser = ({
               <span className="badge badge-sm badge-outline">
                 {TRANSPORT_LABELS[fileTransportType as keyof typeof TRANSPORT_LABELS] || fileTransportType}
               </span>
+              {verification && <VerificationBadge state={verification} />}
               <span className="text-xs text-base-content/50">{fileContentType}</span>
             </div>
           )}
@@ -2165,11 +2280,31 @@ export const FileBrowser = ({
               <div className="flex items-center justify-center h-32">
                 <span className="loading loading-spinner loading-lg text-primary"></span>
               </div>
+            ) : swarmUri ? (
+              <SwarmFileNotice
+                key={swarmNoticeKey}
+                uri={swarmUri === "unsupported" ? null : swarmUri}
+                fileAnchorUID={selectedFile.uid}
+                lensAddresses={lensAddresses}
+                fileName={selectedFile.name}
+                onReload={reloadSelectedFile}
+                onVerified={bytes => showVerifiedSwarm(bytes, swarmFetchId)}
+              />
             ) : fetchError ? (
-              <div className="text-center text-error">
-                <p className="font-semibold mb-1">Failed to load file</p>
-                <p className="text-xs opacity-70 break-all">{fetchError}</p>
-              </div>
+              fetchError.mismatch ? (
+                <div className="mx-auto max-w-md text-left" role="alert">
+                  <h4 className="font-semibold text-error mb-1">Not shown</h4>
+                  <p className="text-sm">{fetchError.message}</p>
+                  <p className="text-sm mt-2">
+                    Try again later, or open another copy from the Mirrors list (those aren&apos;t checked).
+                  </p>
+                </div>
+              ) : (
+                <div className="text-center text-error">
+                  <p className="font-semibold mb-1">Failed to load file</p>
+                  <p className="text-xs opacity-70 break-all">{fetchError.message}</p>
+                </div>
+              )
             ) : fileContent ? (
               fileContentType?.includes("image/svg") ? (
                 // Render SVG as <img> data URI to prevent XSS from untrusted content
@@ -2333,11 +2468,32 @@ export const FileBrowser = ({
             <div className="max-w-[90vw] max-h-[85vh] overflow-auto" onClick={e => e.stopPropagation()}>
               {isFileLoading ? (
                 <span className="loading loading-spinner loading-lg text-white"></span>
+              ) : swarmUri ? (
+                <SwarmFileNotice
+                  key={swarmNoticeKey}
+                  uri={swarmUri === "unsupported" ? null : swarmUri}
+                  fileAnchorUID={selectedFile.uid}
+                  lensAddresses={lensAddresses}
+                  fileName={selectedFile.name}
+                  onReload={reloadSelectedFile}
+                  onVerified={bytes => showVerifiedSwarm(bytes, swarmFetchId)}
+                  dark
+                />
               ) : fetchError ? (
-                <div className="text-center text-error">
-                  <p className="font-semibold mb-1">Failed to load file</p>
-                  <p className="text-xs opacity-70 break-all">{fetchError}</p>
-                </div>
+                fetchError.mismatch ? (
+                  <div className="mx-auto max-w-md text-left text-white" role="alert">
+                    <h4 className="font-semibold text-error mb-1">Not shown</h4>
+                    <p className="text-sm">{fetchError.message}</p>
+                    <p className="text-sm mt-2">
+                      Try again later, or open another copy from the Mirrors list (those aren&apos;t checked).
+                    </p>
+                  </div>
+                ) : (
+                  <div className="text-center text-error">
+                    <p className="font-semibold mb-1">Failed to load file</p>
+                    <p className="text-xs opacity-70 break-all">{fetchError.message}</p>
+                  </div>
+                )
               ) : fileContent ? (
                 fileContentType?.includes("image/svg") ? (
                   // Render SVG as <img> data URI to prevent XSS from untrusted content
