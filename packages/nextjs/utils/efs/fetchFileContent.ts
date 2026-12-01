@@ -1,6 +1,6 @@
 import { ethers } from "ethers";
 import type { Abi, PublicClient } from "viem";
-import { SwarmDownloadOnly, isSwarmUri } from "~~/utils/efs/swarmDownload";
+import { SwarmDownloadOnly, isSwarmUri, mirrorDisplay } from "~~/utils/efs/swarmDownload";
 import { type TransportType, detectTransport, resolveGatewayUrl } from "~~/utils/efs/transports";
 
 export interface FetchedFile {
@@ -223,7 +223,12 @@ export async function fetchFileContent(args: FetchFileArgs): Promise<FetchedFile
             // Fetch from gateway
             const gatewayResp = await globalThis.fetch(gatewayUrl);
             if (!gatewayResp.ok)
-              throw new Error(`Gateway ${gatewayUrl} returned HTTP ${gatewayResp.status} for mirror ${externalUri}`);
+              throw new Error(
+                // Never echo a key-shaped locator (an encrypted Swarm reference) into the UI.
+                mirrorDisplay(externalUri).hidden || mirrorDisplay(gatewayUrl).hidden
+                  ? `The mirror's server returned HTTP ${gatewayResp.status}`
+                  : `Gateway ${gatewayUrl} returned HTTP ${gatewayResp.status} for mirror ${externalUri}`,
+              );
             if (maxBytes != null) {
               // Reject a declared oversized body before reading it…
               const declared = Number(gatewayResp.headers.get("content-length"));

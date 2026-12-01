@@ -106,6 +106,34 @@ test("router-selected Swarm mirrors never auto-fetch or silently become an empty
   }
 });
 
+test("a key-shaped gateway URL is never echoed in a failed-fetch message", async () => {
+  const originalFetch = globalThis.fetch;
+  const key = "cd".repeat(64);
+  const uri = `https://gateway.example/bzz/${key}/`;
+  globalThis.fetch = async () => new Response(null, { status: 404 });
+  try {
+    const publicClient = {
+      readContract: async () => [
+        200n,
+        "0x",
+        [{ key: "Content-Type", value: `message/external-body; URL="${uri}"; content-type="text/plain"` }],
+      ],
+    };
+    await assert.rejects(
+      fetchFileContent({
+        routerAddress: `0x${"1".repeat(40)}`,
+        routerAbi: [],
+        publicClient: publicClient as any,
+        lensAddresses: [],
+        resourcePath: ["kite.txt"],
+      }),
+      (error: Error) => /HTTP 404/.test(error.message) && !error.message.includes(key.slice(0, 16)),
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test("fetchFileContent keeps external-body IPFS mirrors non-editable", async () => {
   const body = "Pinned elsewhere";
   const ipfsUri = "ipfs://bafybeigdyrzt/example";
