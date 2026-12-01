@@ -54,8 +54,12 @@ default lenses; otherwise add `?lenses=<writer>`.
 
 **Writes:** **+ Add → File → Paste Link**, then paste `bzz://<root>/`. Expect
 "Detected: Swarm", or, without `/transports/swarm` on that chain, "This network
-isn't set up for Swarm links yet". **Fetch Info** fills the size and fingerprint
-from the gateway copy; set the content type and press **Create**. A link that may
+isn't set up for Swarm links yet". Live Sepolia has no `/transports/swarm`
+(checked 2026-12-01); any attester can create it, but the name is then permanent
+and shared, so creating it there is the owner's decision, not a dev step. An
+`https://<gateway>/bzz/<root>/` mirror needs no new anchor. **Fetch Info** fills
+the size and fingerprint from the gateway copy; set the content type and press
+**Create**. A link that may
 carry a Swarm key is refused as you type. Nothing in the Explorer writes to chain
 unless a person presses Create.
 
