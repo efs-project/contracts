@@ -12,7 +12,7 @@ import { useEffect, useState } from "react";
 import type { Abi, PublicClient } from "viem";
 import { useClaimReader } from "~~/hooks/efs/useClaimReader";
 import { FileNotFoundError, FileTooLargeError, fetchFileContent } from "~~/utils/efs/fetchFileContent";
-import { SwarmDownloadOnly, checkMirrorBytes, mirrorAction } from "~~/utils/efs/swarmDownload";
+import { SwarmDownloadOnly, checkMirrorBytes, mirrorAction, mirrorKind, withTimeout } from "~~/utils/efs/swarmDownload";
 import { resolveGatewayUrl } from "~~/utils/efs/transports";
 import { MAX_RENDER_BYTES } from "~~/utils/markdown/limits";
 import { sniffContent } from "~~/utils/markdown/sniff";
@@ -93,13 +93,18 @@ export function useItemOverview(args: UseItemOverviewArgs): OverviewState {
         // Like the file preview: a README fetched from an external mirror is checked against its
         // author's fingerprint, and a mismatch isn't shown. A failed lookup doesn't block it.
         if (fetched.source === "mirror" && fetched.mirrorUri && resolveGatewayUrl(fetched.mirrorUri)) {
+          // Not loaded yet: stay "loading". This effect re-runs when the reader arrives, so mirror bytes
+          // are never shown before they could be checked.
+          if (!claimReader) return;
           let fileAnchor: string | null = null;
           try {
-            fileAnchor = claimReader
-              ? await claimReader.resolveAnchor(args.anchorUID!, OVERVIEW_NAME, claimReader.dataSchema)
-              : null;
+            fileAnchor = await withTimeout(
+              claimReader.resolveAnchor(args.anchorUID!, OVERVIEW_NAME, claimReader.dataSchema),
+              20_000,
+              "The README lookup timed out.",
+            );
           } catch {
-            // Treated as a failed lookup below: it never blocks the Overview.
+            // Treated as a failed lookup below.
           }
           const outcome = fileAnchor
             ? await checkMirrorBytes(claimReader, {
@@ -110,7 +115,7 @@ export function useItemOverview(args: UseItemOverviewArgs): OverviewState {
               })
             : "lookup-failed";
           if (cancelled) return;
-          if (mirrorAction("http", outcome) === "refuse") {
+          if (mirrorAction(mirrorKind(fetched.mirrorUri), outcome) === "refuse") {
             setState({
               kind: "error",
               message: `Not shown. This copy of ${OVERVIEW_NAME} doesn't match the fingerprint its publisher recorded.`,

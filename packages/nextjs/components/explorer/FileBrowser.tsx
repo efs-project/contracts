@@ -49,6 +49,7 @@ import {
   checkMirrorBytes,
   currentSwarmSelection,
   mirrorAction,
+  mirrorKind,
   swarmReadScope,
 } from "~~/utils/efs/swarmDownload";
 import { TRANSPORT_LABELS, resolveGatewayUrl } from "~~/utils/efs/transports";
@@ -231,6 +232,10 @@ export const FileBrowser = ({
   // How the previewed external bytes fared against their author's `contentHash` (null: on-chain bytes).
   const [verification, setVerification] = useState<Verification | null>(null);
   const claimReader = useClaimReader();
+  // The fetch reads the reader through a ref, so a fetch started before the contracts load waits for
+  // it instead of treating "not loaded yet" as a failed lookup (which would show unchecked bytes).
+  const claimReaderRef = useRef(claimReader);
+  claimReaderRef.current = claimReader;
   // PDF preview needs real PDF bytes. Browsers with a built-in viewer get the
   // native frame; without one (e.g. Android Chrome) that frame would just
   // download the file, so they get the sandboxed pdf.js renderer (ADR-0070).
@@ -907,14 +912,20 @@ export const FileBrowser = ({
       let checked: Verification | null = null;
       // Only bytes actually fetched over HTTP(S) can be checked (a magnet: mirror is never fetched).
       if (source === "mirror" && mirrorUri && resolveGatewayUrl(mirrorUri)) {
-        const outcome = await checkMirrorBytes(claimReader, {
+        let reader = claimReaderRef.current;
+        for (let waited = 0; !reader && waited < 15_000; waited += 100) {
+          await new Promise(resolve => setTimeout(resolve, 100));
+          if (fetchId !== fetchIdRef.current) return;
+          reader = claimReaderRef.current;
+        }
+        const outcome = await checkMirrorBytes(reader, {
           fileAnchor: item.uid,
           lenses: lensAddresses,
           uri: mirrorUri,
           bytes,
         });
         if (fetchId !== fetchIdRef.current) return;
-        if (outcome === "mismatch" || mirrorAction("http", outcome) === "refuse") {
+        if (outcome === "mismatch" || mirrorAction(mirrorKind(mirrorUri), outcome) === "refuse") {
           setFetchError({
             message:
               "This copy doesn't match the fingerprint the publisher recorded, so it may have been changed or damaged.",
@@ -2288,14 +2299,6 @@ export const FileBrowser = ({
                     Try again later, or open another copy from the Mirrors list (those aren&apos;t checked).
                   </p>
                 </div>
-              ) : fetchError.mismatch ? (
-                <div className="mx-auto max-w-md text-left" role="alert">
-                  <h4 className="font-semibold text-error mb-1">Not shown</h4>
-                  <p className="text-sm">{fetchError.message}</p>
-                  <p className="text-sm mt-2">
-                    Try again later, or open another copy from the Mirrors list (those aren&apos;t checked).
-                  </p>
-                </div>
               ) : (
                 <div className="text-center text-error">
                   <p className="font-semibold mb-1">Failed to load file</p>
@@ -2477,10 +2480,20 @@ export const FileBrowser = ({
                   dark
                 />
               ) : fetchError ? (
-                <div className="text-center text-error">
-                  <p className="font-semibold mb-1">Failed to load file</p>
-                  <p className="text-xs opacity-70 break-all">{fetchError.message}</p>
-                </div>
+                fetchError.mismatch ? (
+                  <div className="mx-auto max-w-md text-left text-white" role="alert">
+                    <h4 className="font-semibold text-error mb-1">Not shown</h4>
+                    <p className="text-sm">{fetchError.message}</p>
+                    <p className="text-sm mt-2">
+                      Try again later, or open another copy from the Mirrors list (those aren&apos;t checked).
+                    </p>
+                  </div>
+                ) : (
+                  <div className="text-center text-error">
+                    <p className="font-semibold mb-1">Failed to load file</p>
+                    <p className="text-xs opacity-70 break-all">{fetchError.message}</p>
+                  </div>
+                )
               ) : fileContent ? (
                 fileContentType?.includes("image/svg") ? (
                   // Render SVG as <img> data URI to prevent XSS from untrusted content

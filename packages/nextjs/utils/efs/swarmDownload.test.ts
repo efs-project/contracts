@@ -503,3 +503,9 @@ test("a missing reader or a failing lookup is 'lookup-failed', which only Swarm 
   assert.equal(mirrorAction("http", "lookup-failed"), "show");
   assert.equal(mirrorAction("swarm", "lookup-failed"), "nothing");
 });
+
+test("mirrorKind sends Swarm links (however disguised) to the fail-closed policy, everything else to http", () => {
+  for (const s of SCHEMES) assert.equal(policy.mirrorKind(s.uri), s.kind, s.name);
+  assert.equal(policy.mirrorKind(`​ BZZ://${ref}/`), "swarm");
+  assert.equal(policy.mirrorKind(`https://api.gateway.ethswarm.org/bzz/${ref}/`), "http");
+});

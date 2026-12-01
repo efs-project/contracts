@@ -139,8 +139,9 @@ Swarm gateway), it first re-derives the router's winning lens (first attester
 with an active placement PIN) and requires the mirror among that author's active
 mirrors in the window the router scans (the author's newest 500 entries). It
 then reads **that author's** `contentHash` PROPERTY (specs/10 §2.2: base16, or
-base32 accepted on read) and checks the fetched bytes before showing them, in the
-file preview and in the folder Overview's `README.md`:
+base32 accepted on read) and checks the fetched bytes before showing them. The
+file preview waits for the chain reader rather than show bytes it couldn't check
+yet:
 
 - **match** → shown through the normal preview for the file's type, badged
   **Fingerprint matches** (it proves the bytes are the publisher's, not that
@@ -149,6 +150,9 @@ file preview and in the folder Overview's `README.md`:
 - no claim, one it can't read, or a failed lookup → for `https`/`ipfs`/`ar`,
   shown as before but badged **Not checked** with the reason (live curated files
   still carry legacy `0x` claims).
+
+The folder Overview's mirror-served `README.md` gets the same check and refuses a
+mismatch; it shows no badge.
 
 **Deliberate asymmetry; don't make it consistent.** `https`/`ipfs`/`ar` *fail
 open* (anything but a mismatch is shown), because live Sepolia already holds 67

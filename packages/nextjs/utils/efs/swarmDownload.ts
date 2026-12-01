@@ -291,6 +291,11 @@ export async function checkMirrorBytes(
   }
 }
 
+/** Which policy a mirror URI falls under: Swarm (`bzz:`, however disguised) or plain HTTP fetches. */
+export function mirrorKind(uri: string): "http" | "swarm" {
+  return isSwarmUri(uri) ? "swarm" : "http";
+}
+
 /**
  * What the Explorer does with an outcome, by kind of mirror.
  *

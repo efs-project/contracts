@@ -182,9 +182,9 @@ export const SwarmFileNotice = ({
   } else if (claim.kind === "claim") {
     status = `The file is fetched from ${host} and checked against the fingerprint its publisher (${short(claim.attester)}) recorded. It's shown only if they match.`;
     if (failed && !busy) action = "retry-fetch";
-  } else if (mirrorAction("swarm", "no-claim") === "save-unchecked-only" && claim.kind === "no-claim") {
+  } else if (claim.kind === "no-claim") {
     status = `The publisher (${short(claim.attester)}) didn't record a fingerprint, so this file can't be checked and isn't shown.`;
-    action = "unchecked";
+    action = mirrorAction("swarm", "no-claim") === "save-unchecked-only" ? "unchecked" : null;
   } else {
     status = `The publisher (${short(claim.attester)}) recorded a fingerprint this Explorer can't read, so it won't open the file unchecked. Try another copy from the Mirrors list.`;
   }
