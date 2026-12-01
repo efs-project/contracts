@@ -535,3 +535,24 @@ test("clearFetchFileContentCache prevents in-flight reads from repopulating stal
     globalThis.fetch = originalFetch;
   }
 });
+
+test("an empty lens list is sent as an explicit empty `lenses`, never omitted (no system-lens fallback)", async () => {
+  const seen: unknown[] = [];
+  const publicClient = {
+    readContract: async ({ args }: { args: unknown[] }) => {
+      seen.push(args[1]);
+      return [404n, "0x", []];
+    },
+  };
+  await assert.rejects(
+    fetchFileContent({
+      routerAddress: `0x${"1".repeat(40)}`,
+      routerAbi: [],
+      publicClient: publicClient as any,
+      lensAddresses: [],
+      resourcePath: ["docs", "readme.txt"],
+    }),
+    /No file at/,
+  );
+  assert.deepEqual(seen, [[{ key: "lenses", value: "" }]]);
+});

@@ -170,10 +170,12 @@ export async function fetchFileContent(args: FetchFileArgs): Promise<FetchedFile
   let currentChunkHeader = "";
 
   while (hasMoreChunks) {
-    const queryParams: any[] = [];
-    if (lensAddresses.length > 0) {
-      queryParams.push({ key: "lenses", value: lensAddresses.join(",") });
-    }
+    // Always send `lenses`, even empty. The router treats any `lenses` key as explicit, and an
+    // explicit empty list means the viewer removed every lens: nothing is served (viewer
+    // sovereignty, ADR-0031/0039). Omitting it instead fell back to the router's caller/system
+    // lens, so the preview showed a file the viewer had opted out of (and the Overview, which
+    // already treats an empty list as "nothing", disagreed with it).
+    const queryParams: any[] = [{ key: "lenses", value: lensAddresses.join(",") }];
 
     // Chunk pagination: after the first response, the `web3-next-chunk` header
     // carries the next chunk as a leading-slash relative URL. The router emits a
