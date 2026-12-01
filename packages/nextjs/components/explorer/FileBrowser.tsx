@@ -6,6 +6,7 @@ import { ListPreviewPane } from "./ListPreviewPane";
 import { MirrorsPanel } from "./MirrorsPanel";
 import { PdfJsFrame } from "./PdfJsFrame";
 import { PropertiesModal } from "./PropertiesModal";
+import { SwarmFileNotice } from "./SwarmFileNotice";
 import { TagModal } from "./TagModal";
 import { createPortal } from "react-dom";
 import { type Abi, zeroHash } from "viem";
@@ -43,7 +44,7 @@ import { SORT_OVERLAY_ABI } from "~~/utils/efs/sortOverlay";
 import {
   SwarmDownloadOnly,
   type SwarmSelection,
-  currentSwarmDownload,
+  currentSwarmSelection,
   swarmReadScope,
 } from "~~/utils/efs/swarmDownload";
 import { TRANSPORT_LABELS } from "~~/utils/efs/transports";
@@ -1522,6 +1523,21 @@ export const FileBrowser = ({
     setPreviewFullscreen(false);
   };
 
+  // A router-selected public Swarm root for the file on screen, or null. The selection is
+  // scoped to the chain, router, anchor, path and ordered lenses it was read for.
+  const swarmUri = selectedFile
+    ? currentSwarmSelection(
+        fetchError?.swarm,
+        swarmReadScope(
+          targetNetwork.id,
+          efsRouter?.address,
+          selectedFile.uid,
+          [...currentPathNames, selectedFile.name],
+          lensAddresses,
+        ),
+      )
+    : null;
+
   // Download the currently-previewed file from the raw fetched bytes — NOT from
   // the preview string, which is a lossy text/blob decode for anything binary.
   // Download-only anchor with a sanitized filename (anchor names are
@@ -2187,6 +2203,13 @@ export const FileBrowser = ({
               <div className="flex items-center justify-center h-32">
                 <span className="loading loading-spinner loading-lg text-primary"></span>
               </div>
+            ) : swarmUri ? (
+              <SwarmFileNotice
+                uri={swarmUri}
+                fileAnchorUID={selectedFile.uid}
+                lensAddresses={lensAddresses}
+                fileName={selectedFile.name}
+              />
             ) : fetchError ? (
               <div className="text-center text-error">
                 <p className="font-semibold mb-1">Failed to load file</p>
@@ -2280,16 +2303,6 @@ export const FileBrowser = ({
             <MirrorsPanel
               fileAnchorUID={selectedFile.uid}
               lensAddresses={lensAddresses}
-              routerSwarmUri={currentSwarmDownload(
-                fetchError?.swarm,
-                swarmReadScope(
-                  targetNetwork.id,
-                  efsRouter?.address,
-                  selectedFile.uid,
-                  [...currentPathNames, selectedFile.name],
-                  lensAddresses,
-                ),
-              )}
               onMirrorsChanged={() => {
                 if (selectedFile && !selectedFile.isFolder) {
                   fetchFileContent(selectedFile).catch(e =>
@@ -2365,6 +2378,14 @@ export const FileBrowser = ({
             <div className="max-w-[90vw] max-h-[85vh] overflow-auto" onClick={e => e.stopPropagation()}>
               {isFileLoading ? (
                 <span className="loading loading-spinner loading-lg text-white"></span>
+              ) : swarmUri ? (
+                <SwarmFileNotice
+                  uri={swarmUri}
+                  fileAnchorUID={selectedFile.uid}
+                  lensAddresses={lensAddresses}
+                  fileName={selectedFile.name}
+                  dark
+                />
               ) : fetchError ? (
                 <div className="text-center text-error">
                   <p className="font-semibold mb-1">Failed to load file</p>

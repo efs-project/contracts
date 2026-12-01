@@ -133,18 +133,26 @@ Typical new upload: **~5 transactions** for small (≤ 4 KB) files using the `da
    - **Other transports** → returns HTTP 200 with `Content-Type: message/external-body; access-type=URL; URL="<mirror>"; content-type="<mime>"`. EFS clients (the SDK, the explorer) follow the redirect. **Generic web3:// clients do not:** `web3protocol-js` — the client behind w3link and evm-browser — does not implement `message/external-body`, so a file whose winning mirror is off-chain renders **empty** there (issue #34). EFS treats `web3://` as its **on-chain** transport: files meant to open in any web3:// client need a `web3://` (or `data:`) mirror; off-chain mirrors are for EFS-aware clients.
    - **No DATA + schema/attestation container** → returns HTTP 200 `application/json` with the raw schema or attestation fields (useful for `web3://<router>/<schemaUID>` discovery).
 
-**Swarm in the v1 Explorer:** An existing router-selected MIRROR with a public
-`bzz://<64 lowercase hex>` root (optional trailing slash) can be downloaded
-explicitly from the Mirrors panel. Set `NEXT_PUBLIC_SWARM_GATEWAY` to a
+**Swarm in the v1 Explorer:** When the router selects a MIRROR with a public
+`bzz://<64 lowercase hex>` root (optional trailing slash), the Explorer labels
+the file **Swarm** and shows a download notice instead of a preview; it never
+previews or auto-fetches Swarm bytes. Set `NEXT_PUBLIC_SWARM_GATEWAY` to a
 canonical HTTPS Bee origin at build time, with CORS GET permitted for the
-Explorer origin. There is no default. The browser requests `/bzz/<root>/`
-only on click; no redirects, cookies, referrer, inline preview or automatic
-Overview fetch. The panel saves at most 16 MiB as `swarm-file.bin` and does **not**
-verify the bytes against the publisher’s `contentHash`. Other Swarm mirrors in the
-all-attester discovery list remain inert; this is not a backup-mirror picker. A Bee reference is a
-locator, not that claim or a retention guarantee. This does not add upload,
-paste-to-attest, a seeded transport anchor, or router priority. Encrypted
-and non-root references are unsupported and redacted in this panel.
+Explorer origin. There is no default. Before offering the download, the
+Explorer re-derives the router's winning lens (first attester with an active
+placement PIN) and requires that author's own active mirrors to contain the
+root; otherwise the selection is stale and nothing is offered. On click it
+requests `/bzz/<root>/` with no redirects, cookies or referrer, reads at most
+16 MiB, and checks the bytes against **that author's** `contentHash` PROPERTY
+(specs/10 base16 forms): a match is saved under the file's anchor name, a
+mismatch is refused and nothing is saved, and an absent or uncheckable claim is
+saved only from a button labelled "Download unchecked". The saved file is
+always an inert `application/octet-stream` attachment. Other Swarm mirrors in
+the all-attester Mirrors list are labelled Swarm but stay inert; this is not a
+backup-mirror picker. A Bee reference is a locator, not a hash claim or a
+retention guarantee. The Explorer refuses to write `bzz://` mirrors (no upload,
+paste-to-attest, seeded transport anchor or router priority). Encrypted and
+non-root references are unsupported and redacted in the Mirrors list.
 
 ## Load-bearing invariants
 

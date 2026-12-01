@@ -10,8 +10,15 @@ import { useTargetNetwork } from "~~/hooks/scaffold-eth/useTargetNetwork";
 import { CHUNK_SIZE, MAX_CHUNKS, MAX_ONCHAIN_SIZE } from "~~/lib/efs/sstore2";
 import { EDGE_RESOLVER_ABI } from "~~/utils/efs/edgeResolver";
 import { clearFetchFileContentCache } from "~~/utils/efs/fetchFileContent";
-import { fetchSwarmAttachment, swarmMirrorDetails } from "~~/utils/efs/swarmDownload";
-import { TRANSPORT_DISPLAY_ORDER, TRANSPORT_LABELS, detectTransport, resolveGatewayUrl } from "~~/utils/efs/transports";
+import { swarmMirrorDetails } from "~~/utils/efs/swarmDownload";
+import {
+  SWARM_WRITE_REFUSED,
+  TRANSPORT_DISPLAY_ORDER,
+  TRANSPORT_LABELS,
+  detectTransport,
+  isWritableTransport,
+  resolveGatewayUrl,
+} from "~~/utils/efs/transports";
 import { ensureWalletChain, notification } from "~~/utils/scaffold-eth";
 
 const MOCK_CHUNKED_FILE_ABI = [
@@ -63,18 +70,15 @@ const FILE_VIEW_MIRRORS_ABI = [
 export const MirrorsPanel = ({
   fileAnchorUID,
   lensAddresses,
-  routerSwarmUri,
   onMirrorsChanged,
 }: {
   fileAnchorUID: string;
   lensAddresses: string[];
-  routerSwarmUri: string | null;
   onMirrorsChanged?: () => void;
 }) => {
   const [mirrors, setMirrors] = useState<MirrorItem[]>([]);
   const [dataUID, setDataUID] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
-  const [downloadingSwarm, setDownloadingSwarm] = useState(false);
   const [isAddingMirror, setIsAddingMirror] = useState(false);
   const [addMode, setAddMode] = useState<"uri" | "upload">("uri");
   const [newUri, setNewUri] = useState("");
@@ -308,11 +312,13 @@ export const MirrorsPanel = ({
       // `data:` is not a paste-able mirror target — inline bytes are created by the
       // upload path (which seeds them only when /transports/data exists). Reject here
       // too so a pasted data: URI can't attempt a MIRROR against the dormant anchor.
-      if (detected === "unknown" || detected === "data") {
+      if (!isWritableTransport(detected)) {
         notification.error(
           detected === "data"
             ? "Inline data: URIs aren't a mirror target — upload the file instead."
-            : "Unrecognized URI scheme. Use web3://, ipfs://, ar://, https://, or magnet:",
+            : detected === "swarm"
+              ? SWARM_WRITE_REFUSED
+              : "Unrecognized URI scheme. Use web3://, ipfs://, ar://, https://, or magnet:",
         );
         setIsSubmitting(false);
         return;
@@ -442,27 +448,7 @@ export const MirrorsPanel = ({
     return defUID.slice(0, 10) + "...";
   };
 
-  const downloadSwarm = async (uri: string) => {
-    setDownloadingSwarm(true);
-    try {
-      const blob = await fetchSwarmAttachment(uri);
-      const url = URL.createObjectURL(blob);
-      try {
-        const link = document.createElement("a");
-        link.href = url;
-        link.download = "swarm-file.bin";
-        link.click();
-      } finally {
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
-      }
-    } catch (error) {
-      notification.error(error instanceof Error ? error.message : "Swarm download failed.");
-    } finally {
-      setDownloadingSwarm(false);
-    }
-  };
-
-  if (!dataUID && !isLoading && !routerSwarmUri) {
+  if (!dataUID && !isLoading) {
     return null;
   }
 
@@ -472,17 +458,6 @@ export const MirrorsPanel = ({
         <span className="text-xs font-semibold text-base-content/70">
           Mirrors {mirrors.length > 0 && `(${mirrors.length})`}
         </span>
-        {routerSwarmUri && (
-          <button
-            type="button"
-            className="btn btn-ghost btn-xs"
-            disabled={downloadingSwarm}
-            title="Download the router-selected file. Not verified against the publisher; up to 16 MiB."
-            onClick={() => void downloadSwarm(routerSwarmUri)}
-          >
-            Download Swarm (unverified)
-          </button>
-        )}
         {dataUID && (
           <button
             className="btn btn-ghost btn-xs gap-1"
@@ -504,7 +479,9 @@ export const MirrorsPanel = ({
             // raw URI a live link — only a RESOLVED http(s) gateway URL is clickable, so javascript:/data:
             // and other active-content schemes render as inert text and can't be navigated. The raw URI is
             // still shown (truncated, in title) for inspection. Render/scheme safety is the client's job.
-            // This all-attester discovery list does not authorize any Swarm download.
+            // This all-attester discovery list never offers a Swarm download: the download lives in the
+            // preview, bound to the router's lens-scoped choice. A bzz:// row is labelled Swarm whatever
+            // transport anchor it was filed under.
             const swarm = swarmMirrorDetails(m.uri);
             const label = swarm?.label ?? m.uri;
             const gwUrl = swarm ? null : resolveGatewayUrl(m.uri);
@@ -512,7 +489,7 @@ export const MirrorsPanel = ({
             return (
               <div key={m.uid} className="flex items-center gap-1.5 text-xs group">
                 <span className="badge badge-xs badge-outline shrink-0">
-                  {getTransportLabel(m.transportDefinition)}
+                  {swarm ? TRANSPORT_LABELS.swarm : getTransportLabel(m.transportDefinition)}
                 </span>
                 {safeHref ? (
                   <a

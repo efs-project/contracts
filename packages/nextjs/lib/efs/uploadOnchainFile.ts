@@ -37,7 +37,12 @@ import type { PlannedAttestation } from "./submitLayered";
 import { SUBMIT_CANCELLED, submitLayered } from "./submitLayered";
 import { encodeAbiParameters, encodeDeployData, toHex, zeroHash } from "viem";
 import type { Abi, PublicClient, WalletClient } from "viem";
-import { CANONICAL_CONTENT_HASH, computeContentHash, detectTransport } from "~~/utils/efs/transports";
+import {
+  CANONICAL_CONTENT_HASH,
+  SWARM_WRITE_REFUSED,
+  computeContentHash,
+  detectTransport,
+} from "~~/utils/efs/transports";
 
 /**
  * Injected attest handle (kept for back-compat: `beforePlacement` callers wire
@@ -590,6 +595,7 @@ export async function createExternalFileReference(
   if (detected === "data" || transportName === "data") {
     throw new Error("Inline data: URIs aren't a paste-link target — upload the file instead.");
   }
+  if (detected === "swarm" || transportName === "swarm") throw new Error(SWARM_WRITE_REFUSED);
   if (detected === "unknown") {
     throw new Error("Unsupported URI scheme. Supported: web3://, ipfs://, ar://, https://, magnet:");
   }

@@ -15,9 +15,11 @@ import { EDGE_RESOLVER_ABI, getEdgeResolverAddress } from "~~/utils/efs/edgeReso
 import { SORT_OVERLAY_ABI } from "~~/utils/efs/sortOverlay";
 import {
   CANONICAL_CONTENT_HASH,
+  SWARM_WRITE_REFUSED,
   TRANSPORT_LABELS,
   computeContentHash,
   detectTransport,
+  isWritableTransport,
   resolveGatewayUrl,
 } from "~~/utils/efs/transports";
 import { ensureWalletChain, notification } from "~~/utils/scaffold-eth";
@@ -941,11 +943,13 @@ export const CreateItemModal = ({
       // SSTORE2). Pasting a data: URI as an external "link" is nonsensical and, on a
       // deploy without /transports/data, would burn DATA/PROPERTY writes then abort on
       // the missing transport anchor. Reject before any attestation is sent.
-      if (detected === "unknown" || detected === "data") {
+      if (!isWritableTransport(detected)) {
         const msg =
           detected === "data"
             ? `Inline data: URIs aren't a paste-link target — upload the file instead.`
-            : `Unsupported URI scheme. Supported: web3://, ipfs://, ar://, https://, magnet:`;
+            : detected === "swarm"
+              ? SWARM_WRITE_REFUSED
+              : `Unsupported URI scheme. Supported: web3://, ipfs://, ar://, https://, magnet:`;
         notification.error(msg);
         ops.fail(opId, msg);
         return;
