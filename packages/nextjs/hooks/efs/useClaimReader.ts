@@ -76,14 +76,3 @@ export function useClaimReader(): ClaimReader | null {
     };
   }, [publicClient, indexerInfo, fileViewInfo, edgeResolverInfo, easInfo, dataSchema, propertySchema, mirrorSchema]);
 }
-
-/** Races a promise against a timeout, so a hung RPC never leaves the UI checking forever. */
-export function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  return Promise.race([
-    promise,
-    new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error(message)), ms);
-    }),
-  ]).finally(() => clearTimeout(timer));
-}

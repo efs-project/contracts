@@ -245,6 +245,72 @@ export function checkClaim(bytes: Uint8Array, claim: AuthorClaim): "verified" | 
   return verifyContentHash(bytes, claim.contentHash) ? "verified" : "mismatch";
 }
 
+/** Races a promise against a timeout, so a hung RPC never leaves the UI checking forever. */
+export function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    promise,
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(message)), ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+/** How fetched mirror bytes fared against their author's fingerprint (`contentHash`). */
+export type CheckOutcome = "verified" | "mismatch" | "no-claim" | "unreadable-claim" | "lookup-failed";
+
+/** The outcome for these bytes and this claim. A stale claim (the router's choice moved) counts as a failed lookup. */
+export function outcomeOf(claim: AuthorClaim, bytes: Uint8Array): CheckOutcome {
+  if (claim.kind === "claim") return checkClaim(bytes, claim) === "verified" ? "verified" : "mismatch";
+  if (claim.kind === "no-claim") return "no-claim";
+  if (claim.kind === "unsupported-claim") return "unreadable-claim";
+  return "lookup-failed";
+}
+
+/**
+ * The one check every external mirror goes through (https, ipfs, ar, Swarm gateways): look up the
+ * winning author's claim for the mirror the router served, and test the fetched bytes against it.
+ * Never throws: a missing reader, an RPC error or a timeout is `lookup-failed`.
+ */
+export async function checkMirrorBytes(
+  reader: ClaimReader | null,
+  args: { fileAnchor: string; lenses: readonly string[]; uri: string; bytes: Uint8Array },
+  timeoutMs = 20_000,
+): Promise<CheckOutcome> {
+  if (!reader) return "lookup-failed";
+  try {
+    const claim = await withTimeout(
+      readAuthorClaim(reader, { fileAnchor: args.fileAnchor, lenses: args.lenses, uri: args.uri }),
+      timeoutMs,
+      "The fingerprint lookup timed out.",
+    );
+    return outcomeOf(claim, args.bytes);
+  } catch (e) {
+    console.warn("Fingerprint lookup failed", e);
+    return "lookup-failed";
+  }
+}
+
+/**
+ * What the Explorer does with an outcome, by kind of mirror.
+ *
+ * DELIBERATELY ASYMMETRIC — don't "fix" this into consistency:
+ * - `http` (https, ipfs, ar) fails OPEN: anything but a mismatch is shown (badged "Not checked" with
+ *   the reason). Live Sepolia already holds 67 curated files whose `contentHash` is a legacy bare-`0x`
+ *   keccak claim; failing closed would break them, and a legacy claim is not evidence of tampering.
+ * - `swarm` fails CLOSED: only a verified copy is shown. There is no legacy Swarm content, so nothing
+ *   breaks, and with no claim the person may only save the bytes from an explicit unchecked button.
+ */
+export function mirrorAction(
+  kind: "http" | "swarm",
+  outcome: CheckOutcome,
+): "show" | "refuse" | "save-unchecked-only" | "nothing" {
+  if (outcome === "verified") return "show";
+  if (outcome === "mismatch") return "refuse";
+  if (kind === "http") return "show";
+  return outcome === "no-claim" ? "save-unchecked-only" : "nothing";
+}
+
 /** The gateway stopped sending for this long: give up rather than hang. Reset on every chunk. */
 const STALL_MS = 30_000;
 

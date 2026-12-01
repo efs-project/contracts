@@ -1,5 +1,7 @@
+import type { CheckOutcome } from "~~/utils/efs/swarmDownload";
+
 /** How previewed external bytes fared against the fingerprint (`contentHash`) their publisher recorded. */
-export type Verification = "verified" | "no-claim" | "unreadable-claim" | "lookup-failed";
+export type Verification = Exclude<CheckOutcome, "mismatch">;
 
 const COPY: Record<Verification, { label: string; className: string; text: string }> = {
   verified: {

@@ -10,9 +10,9 @@
  */
 import { useEffect, useState } from "react";
 import type { Abi, PublicClient } from "viem";
-import { useClaimReader, withTimeout } from "~~/hooks/efs/useClaimReader";
+import { useClaimReader } from "~~/hooks/efs/useClaimReader";
 import { FileNotFoundError, FileTooLargeError, fetchFileContent } from "~~/utils/efs/fetchFileContent";
-import { SwarmDownloadOnly, checkClaim, readAuthorClaim } from "~~/utils/efs/swarmDownload";
+import { SwarmDownloadOnly, checkMirrorBytes, mirrorAction } from "~~/utils/efs/swarmDownload";
 import { resolveGatewayUrl } from "~~/utils/efs/transports";
 import { MAX_RENDER_BYTES } from "~~/utils/markdown/limits";
 import { sniffContent } from "~~/utils/markdown/sniff";
@@ -92,27 +92,31 @@ export function useItemOverview(args: UseItemOverviewArgs): OverviewState {
         if (cancelled) return;
         // Like the file preview: a README fetched from an external mirror is checked against its
         // author's fingerprint, and a mismatch isn't shown. A failed lookup doesn't block it.
-        if (fetched.source === "mirror" && fetched.mirrorUri && resolveGatewayUrl(fetched.mirrorUri) && claimReader) {
+        if (fetched.source === "mirror" && fetched.mirrorUri && resolveGatewayUrl(fetched.mirrorUri)) {
+          let fileAnchor: string | null = null;
           try {
-            const reader = claimReader;
-            const fileAnchor = await reader.resolveAnchor(args.anchorUID!, OVERVIEW_NAME, reader.dataSchema);
-            const claim = await withTimeout(
-              readAuthorClaim(reader, { fileAnchor, lenses: args.lensAddresses, uri: fetched.mirrorUri }),
-              20_000,
-              "The fingerprint lookup timed out.",
-            );
-            if (cancelled) return;
-            if (checkClaim(fetched.bytes, claim) === "mismatch") {
-              setState({
-                kind: "error",
-                message: `Not shown. This copy of ${OVERVIEW_NAME} doesn't match the fingerprint its publisher recorded.`,
-              });
-              return;
-            }
-          } catch (e) {
-            console.warn("Overview fingerprint check unavailable", e);
+            fileAnchor = claimReader
+              ? await claimReader.resolveAnchor(args.anchorUID!, OVERVIEW_NAME, claimReader.dataSchema)
+              : null;
+          } catch {
+            // Treated as a failed lookup below: it never blocks the Overview.
           }
+          const outcome = fileAnchor
+            ? await checkMirrorBytes(claimReader, {
+                fileAnchor,
+                lenses: args.lensAddresses,
+                uri: fetched.mirrorUri,
+                bytes: fetched.bytes,
+              })
+            : "lookup-failed";
           if (cancelled) return;
+          if (mirrorAction("http", outcome) === "refuse") {
+            setState({
+              kind: "error",
+              message: `Not shown. This copy of ${OVERVIEW_NAME} doesn't match the fingerprint its publisher recorded.`,
+            });
+            return;
+          }
         }
         // Size cap (belt — the fetch already aborts past maxBytes), then sniff.
         if (fetched.bytes.length > MAX_RENDER_BYTES) {

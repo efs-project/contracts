@@ -419,3 +419,87 @@ test("no claim is unchecked; a claim this Explorer can't read fails closed, neve
     "unsupported-claim",
   );
 });
+
+// ── One shared check for every scheme, and the deliberate fail-open / fail-closed split. ──
+
+const { checkMirrorBytes, mirrorAction } = policy;
+const { keccak256 } = await import("viem");
+
+const SCHEMES = [
+  { name: "https", kind: "http" as const, uri: `https://api.gateway.ethswarm.org/bzz/${ref}/` },
+  { name: "ipfs", kind: "http" as const, uri: "ipfs://bafkreia3xkfzanlhcgowbhuvtxgaeaxk6ix5uw5n5xbx3gnsywvdgd4ixm" },
+  { name: "ar", kind: "http" as const, uri: "ar://Q0b9lXgk8v3Y5wq3Wq7zU0c0o6vJ4m1kQx9v0d4mYxE" },
+  { name: "bzz", kind: "swarm" as const, uri },
+];
+
+function readerFor(scheme: string, value: string | null) {
+  return fakeReader(
+    { alice: { data: "0xd1", mirrors: [scheme], ...(value === null ? {} : { hashUID: "0xa11ce" }) } },
+    value === null ? {} : { "0xa11ce": { schema: PROPERTY_SCHEMA, value } },
+  );
+}
+
+for (const s of SCHEMES) {
+  test(`${s.name}: verified shows, a mismatch is refused, and no or unreadable claims follow the ${s.kind} policy`, async () => {
+    const at = (value: string | null, bytes = KITE) =>
+      checkMirrorBytes(readerFor(s.uri, value), { fileAnchor: ANCHOR, lenses: ["alice"], uri: s.uri, bytes });
+
+    assert.equal(await at(KITE_HASH), "verified");
+    assert.equal(mirrorAction(s.kind, "verified"), "show");
+
+    assert.equal(await at(KITE_HASH, new TextEncoder().encode("tampered")), "mismatch");
+    assert.equal(mirrorAction(s.kind, "mismatch"), "refuse");
+
+    assert.equal(await at(null), "no-claim");
+    assert.equal(await at(`f1320${KITE_DIGEST}`), "unreadable-claim");
+    if (s.kind === "http") {
+      assert.equal(mirrorAction(s.kind, "no-claim"), "show");
+      assert.equal(mirrorAction(s.kind, "unreadable-claim"), "show");
+      assert.equal(mirrorAction(s.kind, "lookup-failed"), "show");
+    } else {
+      assert.equal(mirrorAction(s.kind, "no-claim"), "save-unchecked-only");
+      assert.equal(mirrorAction(s.kind, "unreadable-claim"), "nothing");
+      assert.equal(mirrorAction(s.kind, "lookup-failed"), "nothing");
+    }
+  });
+}
+
+test("legacy: the curated files' bare 0x keccak claim is 'not checked', never a mismatch, and stays previewable", async () => {
+  // The shape the 67 live Sepolia curated files carry: "0x" + keccak256(file bytes), no multihash prefix.
+  const legacy = keccak256(KITE);
+  assert.match(legacy, /^0x[0-9a-f]{64}$/);
+  for (const s of SCHEMES.filter(x => x.kind === "http")) {
+    const outcome = await checkMirrorBytes(readerFor(s.uri, legacy), {
+      fileAnchor: ANCHOR,
+      lenses: ["alice"],
+      uri: s.uri,
+      bytes: KITE,
+    });
+    assert.equal(outcome, "unreadable-claim", s.name);
+    assert.equal(mirrorAction("http", outcome), "show", s.name);
+  }
+  // Even bytes the legacy digest doesn't describe aren't called tampered: the claim can't be read.
+  assert.equal(
+    await checkMirrorBytes(readerFor(SCHEMES[0].uri, legacy), {
+      fileAnchor: ANCHOR,
+      lenses: ["alice"],
+      uri: SCHEMES[0].uri,
+      bytes: new TextEncoder().encode("other bytes"),
+    }),
+    "unreadable-claim",
+  );
+});
+
+test("a missing reader or a failing lookup is 'lookup-failed', which only Swarm treats as nothing to show", async () => {
+  const args = { fileAnchor: ANCHOR, lenses: ["alice"], uri: SCHEMES[0].uri, bytes: KITE };
+  assert.equal(await checkMirrorBytes(null, args), "lookup-failed");
+  const broken = {
+    ...readerFor(SCHEMES[0].uri, KITE_HASH),
+    pinTarget: async () => Promise.reject(new Error("rpc down")),
+  };
+  assert.equal(await checkMirrorBytes(broken, args), "lookup-failed");
+  const hung = { ...readerFor(SCHEMES[0].uri, KITE_HASH), pinTarget: () => new Promise<string>(() => {}) };
+  assert.equal(await checkMirrorBytes(hung, args, 30), "lookup-failed");
+  assert.equal(mirrorAction("http", "lookup-failed"), "show");
+  assert.equal(mirrorAction("swarm", "lookup-failed"), "nothing");
+});

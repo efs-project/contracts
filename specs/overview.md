@@ -150,6 +150,14 @@ file preview and in the folder Overview's `README.md`:
   shown as before but badged **Not checked** with the reason (live curated files
   still carry legacy `0x` claims).
 
+**Deliberate asymmetry; don't make it consistent.** `https`/`ipfs`/`ar` *fail
+open* (anything but a mismatch is shown), because live Sepolia already holds 67
+curated files whose `contentHash` is a legacy bare-`0x` keccak claim, and such a
+claim is not evidence of tampering. Swarm *fails closed* (only a verified copy is
+shown), because there is no legacy Swarm content to break. Both go through one
+shared check (`checkMirrorBytes`) and one policy (`mirrorAction`) in
+`packages/nextjs/utils/efs/swarmDownload.ts`.
+
 **Swarm in the v1 Explorer.** A MIRROR with a public `bzz://<64 lowercase hex>`
 root (optional trailing slash) is labelled **Swarm**. Set
 `NEXT_PUBLIC_SWARM_GATEWAY` at build time to a Bee API origin (e.g.

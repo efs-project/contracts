@@ -28,7 +28,7 @@ import {
   XMarkIcon,
 } from "@heroicons/react/24/outline";
 import { MarkdownView } from "~~/components/markdown/MarkdownView";
-import { useClaimReader, withTimeout } from "~~/hooks/efs/useClaimReader";
+import { useClaimReader } from "~~/hooks/efs/useClaimReader";
 import { useLensesDirectoryPage } from "~~/hooks/efs/useLensesDirectoryPage";
 import { useSortedData } from "~~/hooks/efs/useSortedData";
 import {
@@ -46,9 +46,9 @@ import { SORT_OVERLAY_ABI } from "~~/utils/efs/sortOverlay";
 import {
   SwarmDownloadOnly,
   type SwarmSelection,
-  checkClaim,
+  checkMirrorBytes,
   currentSwarmSelection,
-  readAuthorClaim,
+  mirrorAction,
   swarmReadScope,
 } from "~~/utils/efs/swarmDownload";
 import { TRANSPORT_LABELS, resolveGatewayUrl } from "~~/utils/efs/transports";
@@ -907,36 +907,22 @@ export const FileBrowser = ({
       let checked: Verification | null = null;
       // Only bytes actually fetched over HTTP(S) can be checked (a magnet: mirror is never fetched).
       if (source === "mirror" && mirrorUri && resolveGatewayUrl(mirrorUri)) {
-        checked = "lookup-failed";
-        if (claimReader) {
-          try {
-            const claim = await withTimeout(
-              readAuthorClaim(claimReader, { fileAnchor: item.uid, lenses: lensAddresses, uri: mirrorUri }),
-              20_000,
-              "The fingerprint lookup timed out.",
-            );
-            if (fetchId !== fetchIdRef.current) return;
-            const result = checkClaim(bytes, claim);
-            if (result === "mismatch") {
-              setFetchError({
-                message:
-                  "This copy doesn't match the fingerprint the publisher recorded, so it may have been changed or damaged.",
-                mismatch: true,
-              });
-              return;
-            }
-            checked =
-              result === "verified"
-                ? "verified"
-                : claim.kind === "no-claim"
-                  ? "no-claim"
-                  : claim.kind === "unsupported-claim"
-                    ? "unreadable-claim"
-                    : "lookup-failed";
-          } catch (e) {
-            console.warn("Fingerprint check unavailable", e);
-          }
+        const outcome = await checkMirrorBytes(claimReader, {
+          fileAnchor: item.uid,
+          lenses: lensAddresses,
+          uri: mirrorUri,
+          bytes,
+        });
+        if (fetchId !== fetchIdRef.current) return;
+        if (outcome === "mismatch" || mirrorAction("http", outcome) === "refuse") {
+          setFetchError({
+            message:
+              "This copy doesn't match the fingerprint the publisher recorded, so it may have been changed or damaged.",
+            mismatch: true,
+          });
+          return;
         }
+        checked = outcome;
       }
       if (fetchId !== fetchIdRef.current) return;
 

@@ -2,14 +2,16 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowDownTrayIcon } from "@heroicons/react/24/outline";
-import { useClaimReader, withTimeout } from "~~/hooks/efs/useClaimReader";
+import { useClaimReader } from "~~/hooks/efs/useClaimReader";
 import {
   type AuthorClaim,
   SwarmDownloadCancelled,
-  checkClaim,
   fetchSwarmBytes,
+  mirrorAction,
+  outcomeOf,
   readAuthorClaim,
   swarmGatewayStatus,
+  withTimeout,
 } from "~~/utils/efs/swarmDownload";
 import { TRANSPORT_LABELS } from "~~/utils/efs/transports";
 import { safeDownloadName } from "~~/utils/markdown/downloadName";
@@ -114,9 +116,9 @@ export const SwarmFileNotice = ({
       try {
         const bytes = await fetchSwarmBytes(uri, { signal: controller.signal });
         if (controller.signal.aborted) return;
-        const check = checkClaim(bytes, current);
+        const outcome = outcomeOf(current, bytes);
         if (mode === "preview") {
-          if (check === "verified") onVerifiedRef.current(bytes);
+          if (mirrorAction("swarm", outcome) === "show") onVerifiedRef.current(bytes);
           else
             setOutcome({
               tone: "error",
@@ -180,7 +182,7 @@ export const SwarmFileNotice = ({
   } else if (claim.kind === "claim") {
     status = `The file is fetched from ${host} and checked against the fingerprint its publisher (${short(claim.attester)}) recorded. It's shown only if they match.`;
     if (failed && !busy) action = "retry-fetch";
-  } else if (claim.kind === "no-claim") {
+  } else if (mirrorAction("swarm", "no-claim") === "save-unchecked-only" && claim.kind === "no-claim") {
     status = `The publisher (${short(claim.attester)}) didn't record a fingerprint, so this file can't be checked and isn't shown.`;
     action = "unchecked";
   } else {
