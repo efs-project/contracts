@@ -85,7 +85,10 @@ function waitForPort(port, timeoutMs = FORK_READY_TIMEOUT_MS) {
 
 function runToCompletion(cmd, args, env) {
   return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, { stdio: "inherit", env });
+    // Tracked and in its own process group like the long-lived children, so a shutdown mid-deploy
+    // (signal, parent death, fork crash) stops the deploy too instead of orphaning it.
+    const child = spawn(cmd, args, { stdio: "inherit", env, detached: true });
+    children.push(child);
     child.once("exit", code => {
       if (code === 0) resolve();
       else reject(new Error(`${cmd} ${args.join(" ")} exited with code ${code}`));
@@ -264,12 +267,7 @@ async function main() {
   // ListReader) came up at different addresses than the committed deployedContracts.ts, and the app
   // pointed at empty addresses. A plain `yarn fork` + `yarn deploy` (CI's deploy-pin-check) was never
   // affected. Waiting costs the overlap (~10–20 s of compile) and removes the race.
-  const nextPort = await findFreePort(NEXT_START);
-  if (nextPort !== NEXT_START) {
-    log(`port ${NEXT_START} busy; using ${nextPort} for next dev`);
-  }
-
-  log(`deploying contracts to ${rpcUrl} (next dev starts on :${nextPort} once the deploy is done)`);
+  log(`deploying contracts to ${rpcUrl} (next dev starts once the deploy is done)`);
 
   try {
     await runToCompletion("yarn", ["deploy"], {
@@ -278,11 +276,20 @@ async function main() {
     });
     log("deploy complete");
   } catch (err) {
+    if (shuttingDown) return;
     // Deploy failure is fatal — the app is wired to deployedContracts.ts and
     // expects chain state to match. Tear down everything.
     log(`deploy failed: ${err?.message ?? err}`);
     shutdown("SIGTERM", 1);
     return;
+  }
+  if (shuttingDown) return;
+
+  // Pick the port only now, right before binding it: picked before a deploy that takes a minute, a
+  // second preview starting meanwhile would see it free too, and one of the two would fail to bind.
+  const nextPort = await findFreePort(NEXT_START);
+  if (nextPort !== NEXT_START) {
+    log(`port ${NEXT_START} busy; using ${nextPort} for next dev`);
   }
 
   const next = spawn(
