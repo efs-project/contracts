@@ -256,23 +256,34 @@ async function main() {
   await waitForPort(hardhatPort);
   log(`fork accepting connections on :${hardhatPort}`);
 
-  // Run deploy and next dev in parallel. Both only need the fork to be up;
-  // next dev's first compile (5–15s for the Scaffold-ETH graph) overlaps with
-  // the deploy so by the time we pre-warm the root route, compilation is
-  // largely done. The home page '/' doesn't call contracts at mount time, so
-  // it's safe to render before deploy finishes — anything that reads chain
-  // state is under /debug or /explorer and is only hit after user navigation.
+  // Deploy FIRST, then start next dev. They used to run in parallel to overlap next's first compile
+  // with the deploy, on the assumption that nothing on the home page touches the chain at mount. That
+  // was wrong: the preview tab opens as soon as next binds its port, the app's burner wallet connects,
+  // and DevnetAutoFund / the faucet fund it from hardhat account 0 — the DEPLOYER. A funding tx landing
+  // mid-deploy shifts the deployer's nonce, so the CREATE-deployed read views (EFSFileView, EFSRouter,
+  // ListReader) came up at different addresses than the committed deployedContracts.ts, and the app
+  // pointed at empty addresses. A plain `yarn fork` + `yarn deploy` (CI's deploy-pin-check) was never
+  // affected. Waiting costs the overlap (~10–20 s of compile) and removes the race.
   const nextPort = await findFreePort(NEXT_START);
   if (nextPort !== NEXT_START) {
     log(`port ${NEXT_START} busy; using ${nextPort} for next dev`);
   }
 
-  log(`deploying contracts to ${rpcUrl} (next dev starting in parallel on :${nextPort})`);
+  log(`deploying contracts to ${rpcUrl} (next dev starts on :${nextPort} once the deploy is done)`);
 
-  const deployPromise = runToCompletion("yarn", ["deploy"], {
-    ...process.env,
-    LOCALHOST_RPC_URL: rpcUrl,
-  });
+  try {
+    await runToCompletion("yarn", ["deploy"], {
+      ...process.env,
+      LOCALHOST_RPC_URL: rpcUrl,
+    });
+    log("deploy complete");
+  } catch (err) {
+    // Deploy failure is fatal — the app is wired to deployedContracts.ts and
+    // expects chain state to match. Tear down everything.
+    log(`deploy failed: ${err?.message ?? err}`);
+    shutdown("SIGTERM", 1);
+    return;
+  }
 
   const next = spawn(
     "yarn",
@@ -296,11 +307,9 @@ async function main() {
     shutdown("SIGTERM", code ?? 0);
   });
 
-  // Race: pre-warm as soon as the dev port binds, so the first compile is
-  // driven by our request rather than the Claude Code Preview iframe's. The
-  // iframe opens immediately on port bind (autoPort: true in .claude/launch.json),
-  // and Next.js serializes compilation, so both our pre-warm request and the
-  // iframe's request wait on the same compile and return together.
+  // Pre-warm as soon as the dev port binds, so the first compile is driven by
+  // our request rather than the Claude Code Preview iframe's (Next.js serializes
+  // compilation, so both requests wait on the same compile and return together).
   waitForPort(nextPort)
     .then(async () => {
       log(`next dev listening on :${nextPort}; pre-warming /`);
@@ -308,17 +317,6 @@ async function main() {
       log(ok ? "pre-warm complete" : "pre-warm did not complete (non-fatal)");
     })
     .catch(err => log(`pre-warm skipped: ${err?.message ?? err}`));
-
-  try {
-    await deployPromise;
-    log("deploy complete");
-  } catch (err) {
-    // Deploy failure is fatal — the app is wired to deployedContracts.ts and
-    // expects chain state to match. Tear down everything.
-    log(`deploy failed: ${err?.message ?? err}`);
-    shutdown("SIGTERM", 1);
-    return;
-  }
 
   log(`preview ready — http://127.0.0.1:${nextPort}`);
 }
