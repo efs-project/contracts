@@ -146,7 +146,11 @@ function decodeEscapeRuns(text: string): string {
   });
 }
 
-/** Whether a URI may carry a key, as written or with quotes and invisible characters stripped. */
+/**
+ * Whether a URI may carry a key, as written or with quotes and invisible characters stripped. The
+ * second scan makes the Explorer stricter than the SDK rule (a vertical tab or zero-width character
+ * between the halves still counts here): it only ever hides or refuses more, never less.
+ */
 function mayCarryKey(uri: string): boolean {
   return containsSwarmKey(uri) || containsSwarmKey(uri.replace(DISGUISE, ""));
 }

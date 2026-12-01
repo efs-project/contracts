@@ -579,6 +579,19 @@ test("mirrorKind sends Swarm links (however disguised) to the fail-closed policy
     assert.equal(display(`data:,${REF}${KEY}`).hidden, false); // data: is the file, not a locator
   });
 
+  test("each step of the rule is pinned: line-break join, trim, and the Explorer's stripped-copy scan", () => {
+    // No scheme, so no parsed `href` form: only deleting the line break joins the halves.
+    assert.equal(containsSwarmKey(`gw.example/bzz/${REF}\n${KEY}`), true);
+    // The `data:` exemption applies after trimming.
+    assert.equal(containsSwarmKey(` data:,${REF}${KEY}`), false);
+    // A vertical tab splits a token for the SDK rule, but the Explorer also scans a copy with
+    // controls stripped, so it hides and refuses this too (stricter than the SDK, never looser).
+    const vt = `https://gw.example/bzz/${REF}\u000b${KEY}/`;
+    assert.equal(containsSwarmKey(vt), false);
+    assert.equal(display(vt).hidden, true);
+    assert.ok(writeProblem(vt));
+  });
+
   test("a mirror with a tab or line break is hidden and refused (stored ≠ fetched)", () => {
     for (const uri of ["https://gw.example/a\nb", "https://gw.example/a\tb", "ipfs://bafy\rx"]) {
       assert.equal(display(uri).hidden, true, JSON.stringify(uri));
