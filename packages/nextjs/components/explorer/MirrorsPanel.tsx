@@ -10,6 +10,7 @@ import { useTargetNetwork } from "~~/hooks/scaffold-eth/useTargetNetwork";
 import { CHUNK_SIZE, MAX_CHUNKS, MAX_ONCHAIN_SIZE } from "~~/lib/efs/sstore2";
 import { EDGE_RESOLVER_ABI } from "~~/utils/efs/edgeResolver";
 import { clearFetchFileContentCache } from "~~/utils/efs/fetchFileContent";
+import { fetchSwarmAttachment, swarmMirrorDetails } from "~~/utils/efs/swarmDownload";
 import { TRANSPORT_DISPLAY_ORDER, TRANSPORT_LABELS, detectTransport, resolveGatewayUrl } from "~~/utils/efs/transports";
 import { ensureWalletChain, notification } from "~~/utils/scaffold-eth";
 
@@ -62,15 +63,18 @@ const FILE_VIEW_MIRRORS_ABI = [
 export const MirrorsPanel = ({
   fileAnchorUID,
   lensAddresses,
+  routerSwarmUri,
   onMirrorsChanged,
 }: {
   fileAnchorUID: string;
   lensAddresses: string[];
+  routerSwarmUri: string | null;
   onMirrorsChanged?: () => void;
 }) => {
   const [mirrors, setMirrors] = useState<MirrorItem[]>([]);
   const [dataUID, setDataUID] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
+  const [downloadingSwarm, setDownloadingSwarm] = useState(false);
   const [isAddingMirror, setIsAddingMirror] = useState(false);
   const [addMode, setAddMode] = useState<"uri" | "upload">("uri");
   const [newUri, setNewUri] = useState("");
@@ -438,7 +442,27 @@ export const MirrorsPanel = ({
     return defUID.slice(0, 10) + "...";
   };
 
-  if (!dataUID && !isLoading) {
+  const downloadSwarm = async (uri: string) => {
+    setDownloadingSwarm(true);
+    try {
+      const blob = await fetchSwarmAttachment(uri);
+      const url = URL.createObjectURL(blob);
+      try {
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = "swarm-file.bin";
+        link.click();
+      } finally {
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
+    } catch (error) {
+      notification.error(error instanceof Error ? error.message : "Swarm download failed.");
+    } finally {
+      setDownloadingSwarm(false);
+    }
+  };
+
+  if (!dataUID && !isLoading && !routerSwarmUri) {
     return null;
   }
 
@@ -448,6 +472,17 @@ export const MirrorsPanel = ({
         <span className="text-xs font-semibold text-base-content/70">
           Mirrors {mirrors.length > 0 && `(${mirrors.length})`}
         </span>
+        {routerSwarmUri && (
+          <button
+            type="button"
+            className="btn btn-ghost btn-xs"
+            disabled={downloadingSwarm}
+            title="Download the router-selected file. Not verified against the publisher; up to 16 MiB."
+            onClick={() => void downloadSwarm(routerSwarmUri)}
+          >
+            Download Swarm (unverified)
+          </button>
+        )}
         {dataUID && (
           <button
             className="btn btn-ghost btn-xs gap-1"
@@ -469,7 +504,10 @@ export const MirrorsPanel = ({
             // raw URI a live link — only a RESOLVED http(s) gateway URL is clickable, so javascript:/data:
             // and other active-content schemes render as inert text and can't be navigated. The raw URI is
             // still shown (truncated, in title) for inspection. Render/scheme safety is the client's job.
-            const gwUrl = resolveGatewayUrl(m.uri);
+            // This all-attester discovery list does not authorize any Swarm download.
+            const swarm = swarmMirrorDetails(m.uri);
+            const label = swarm?.label ?? m.uri;
+            const gwUrl = swarm ? null : resolveGatewayUrl(m.uri);
             const safeHref = gwUrl && /^https?:\/\//i.test(gwUrl) ? gwUrl : null;
             return (
               <div key={m.uid} className="flex items-center gap-1.5 text-xs group">
@@ -482,13 +520,13 @@ export const MirrorsPanel = ({
                     target="_blank"
                     rel="noopener noreferrer nofollow"
                     className="truncate text-primary hover:underline"
-                    title={m.uri}
+                    title={label}
                   >
-                    {m.uri}
+                    {label}
                   </a>
                 ) : (
-                  <span className="truncate text-base-content/50" title={m.uri}>
-                    {m.uri}
+                  <span className="truncate text-base-content/50" title={label}>
+                    {label}
                   </span>
                 )}
                 {connectedAddress && m.attester.toLowerCase() === connectedAddress.toLowerCase() && (

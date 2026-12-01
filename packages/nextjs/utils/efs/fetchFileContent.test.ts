@@ -69,6 +69,43 @@ test("fetchFileContent treats inline data mirrors as editable on-chain content",
   assert.equal(fetched.source, "onchain");
 });
 
+test("router-selected Swarm mirrors never auto-fetch or silently become an empty preview", async () => {
+  const originalFetch = globalThis.fetch;
+  let requests = 0;
+  globalThis.fetch = async () => {
+    requests++;
+    return new Response("must not render", { headers: { "content-type": "text/html" } });
+  };
+  try {
+    for (const uri of [`bzz://${"ab".repeat(32)}`, `bzz://${"ab".repeat(32)}secret`]) {
+      const publicClient = {
+        readContract: async () => [
+          200n,
+          "0x",
+          [{ key: "Content-Type", value: `message/external-body; URL="${uri}"; content-type="text/html"` }],
+        ],
+      };
+      await assert.rejects(
+        fetchFileContent({
+          routerAddress: `0x${"1".repeat(40)}`,
+          routerAbi: [],
+          publicClient: publicClient as any,
+          lensAddresses: [],
+          resourcePath: ["README.md"],
+        }),
+        (error: Error & { publicUri?: string | null }) =>
+          /Swarm/.test(error.message) &&
+          !error.message.includes(uri) &&
+          error.publicUri === (uri.includes("secret") ? null : uri) &&
+          !JSON.stringify(error).includes("secret"),
+      );
+    }
+    assert.equal(requests, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test("fetchFileContent keeps external-body IPFS mirrors non-editable", async () => {
   const body = "Pinned elsewhere";
   const ipfsUri = "ipfs://bafybeigdyrzt/example";

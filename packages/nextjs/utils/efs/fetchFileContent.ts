@@ -1,5 +1,6 @@
 import { ethers } from "ethers";
 import type { Abi, PublicClient } from "viem";
+import { SwarmDownloadOnly, swarmMirrorDetails } from "~~/utils/efs/swarmDownload";
 import { type TransportType, detectTransport, resolveGatewayUrl } from "~~/utils/efs/transports";
 
 export interface FetchedFile {
@@ -209,6 +210,9 @@ export async function fetchFileContent(args: FetchFileArgs): Promise<FetchedFile
         if (ctParam?.[1]) contentTypeStr = ctParam[1];
 
         if (externalUri) {
+          // The router preview does not verify an EFS author digest. Never fetch
+          // a Swarm body into a preview/Overview, or present empty bytes as a successful read.
+          if (swarmMirrorDetails(externalUri)) throw new SwarmDownloadOnly(externalUri);
           transport = detectTransport(externalUri);
           // `data:` mirrors are inline bytes stored in the MIRROR attestation
           // itself. Treat them as editable EFS-managed content, unlike external

@@ -133,6 +133,19 @@ Typical new upload: **~5 transactions** for small (≤ 4 KB) files using the `da
    - **Other transports** → returns HTTP 200 with `Content-Type: message/external-body; access-type=URL; URL="<mirror>"; content-type="<mime>"`. EFS clients (the SDK, the explorer) follow the redirect. **Generic web3:// clients do not:** `web3protocol-js` — the client behind w3link and evm-browser — does not implement `message/external-body`, so a file whose winning mirror is off-chain renders **empty** there (issue #34). EFS treats `web3://` as its **on-chain** transport: files meant to open in any web3:// client need a `web3://` (or `data:`) mirror; off-chain mirrors are for EFS-aware clients.
    - **No DATA + schema/attestation container** → returns HTTP 200 `application/json` with the raw schema or attestation fields (useful for `web3://<router>/<schemaUID>` discovery).
 
+**Swarm in the v1 Explorer:** An existing router-selected MIRROR with a public
+`bzz://<64 lowercase hex>` root (optional trailing slash) can be downloaded
+explicitly from the Mirrors panel. Set `NEXT_PUBLIC_SWARM_GATEWAY` to a
+canonical HTTPS Bee origin at build time, with CORS GET permitted for the
+Explorer origin. There is no default. The browser requests `/bzz/<root>/`
+only on click; no redirects, cookies, referrer, inline preview or automatic
+Overview fetch. The panel saves at most 16 MiB as `swarm-file.bin` and does **not**
+verify the bytes against the publisher’s `contentHash`. Other Swarm mirrors in the
+all-attester discovery list remain inert; this is not a backup-mirror picker. A Bee reference is a
+locator, not that claim or a retention guarantee. This does not add upload,
+paste-to-attest, a seeded transport anchor, or router priority. Encrypted
+and non-root references are unsupported and redacted in this panel.
+
 ## Load-bearing invariants
 
 Breaking these is painful or impossible to reverse:

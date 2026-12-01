@@ -40,6 +40,12 @@ import { isFile, isList, isTopic } from "~~/utils/efs/efsTypes";
 import { computeExcludesPending, tagsRootGateDecision } from "~~/utils/efs/excludeFilter";
 import { clearFetchFileContentCache, fetchFileContent as fetchFileContentUtil } from "~~/utils/efs/fetchFileContent";
 import { SORT_OVERLAY_ABI } from "~~/utils/efs/sortOverlay";
+import {
+  SwarmDownloadOnly,
+  type SwarmSelection,
+  currentSwarmDownload,
+  swarmReadScope,
+} from "~~/utils/efs/swarmDownload";
 import { TRANSPORT_LABELS } from "~~/utils/efs/transports";
 import { safeDownloadName } from "~~/utils/markdown/downloadName";
 import { MAX_RENDER_BYTES } from "~~/utils/markdown/limits";
@@ -211,7 +217,7 @@ export const FileBrowser = ({
   const [fileContentType, setFileContentType] = useState<string | null>(null);
   const [fileTransportType, setFileTransportType] = useState<string>("onchain");
   const [isFileLoading, setIsFileLoading] = useState(false);
-  const [fetchError, setFetchError] = useState<string | null>(null);
+  const [fetchError, setFetchError] = useState<{ message: string; swarm?: SwarmSelection } | null>(null);
   // PDF preview needs real PDF bytes. Browsers with a built-in viewer get the
   // native frame; without one (e.g. Android Chrome) that frame would just
   // download the file, so they get the sandboxed pdf.js renderer (ADR-0070).
@@ -891,10 +897,26 @@ export const FileBrowser = ({
     } catch (e: unknown) {
       if (fetchId !== fetchIdRef.current) return;
       const err = e as Error;
-      console.error("Failed to fetch file content", err);
+      if (!(err instanceof SwarmDownloadOnly)) console.error("Failed to fetch file content", err);
       setFileContent(null);
       setFileBytes(null);
-      setFetchError(err.message || String(e));
+      setFetchError({
+        message: err.message || String(e),
+        ...(err instanceof SwarmDownloadOnly && err.publicUri
+          ? {
+              swarm: {
+                uri: err.publicUri,
+                scope: swarmReadScope(
+                  targetNetwork.id,
+                  efsRouter.address,
+                  item.uid,
+                  [...currentPathNames, item.name],
+                  lensAddresses,
+                ),
+              },
+            }
+          : {}),
+      });
     } finally {
       // Only clear the loading flag if this fetch is still the active one —
       // a stale fetch completing should not stop the spinner for the newer request.
@@ -2168,7 +2190,7 @@ export const FileBrowser = ({
             ) : fetchError ? (
               <div className="text-center text-error">
                 <p className="font-semibold mb-1">Failed to load file</p>
-                <p className="text-xs opacity-70 break-all">{fetchError}</p>
+                <p className="text-xs opacity-70 break-all">{fetchError.message}</p>
               </div>
             ) : fileContent ? (
               fileContentType?.includes("image/svg") ? (
@@ -2258,6 +2280,16 @@ export const FileBrowser = ({
             <MirrorsPanel
               fileAnchorUID={selectedFile.uid}
               lensAddresses={lensAddresses}
+              routerSwarmUri={currentSwarmDownload(
+                fetchError?.swarm,
+                swarmReadScope(
+                  targetNetwork.id,
+                  efsRouter?.address,
+                  selectedFile.uid,
+                  [...currentPathNames, selectedFile.name],
+                  lensAddresses,
+                ),
+              )}
               onMirrorsChanged={() => {
                 if (selectedFile && !selectedFile.isFolder) {
                   fetchFileContent(selectedFile).catch(e =>
@@ -2336,7 +2368,7 @@ export const FileBrowser = ({
               ) : fetchError ? (
                 <div className="text-center text-error">
                   <p className="font-semibold mb-1">Failed to load file</p>
-                  <p className="text-xs opacity-70 break-all">{fetchError}</p>
+                  <p className="text-xs opacity-70 break-all">{fetchError.message}</p>
                 </div>
               ) : fileContent ? (
                 fileContentType?.includes("image/svg") ? (
