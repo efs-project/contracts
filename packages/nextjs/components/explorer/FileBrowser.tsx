@@ -894,13 +894,14 @@ export const FileBrowser = ({
       // Cancellation (fetchId) and all setState stay here in the component.
       // The fingerprint lookup needs only the mirror URI, so it starts as soon as the router names
       // the mirror and runs while the gateway download does. It waits for the chain reader rather
-      // than treat "not loaded yet" as a failed lookup.
+      // than treat "not loaded yet" as a failed lookup, and stops waiting if the download fails.
+      let downloadFailed = false;
       const startClaimLookup = (uri: string) =>
         (async () => {
           let reader = claimReaderRef.current;
           for (let waited = 0; !reader && waited < 15_000; waited += 100) {
             await new Promise(resolve => setTimeout(resolve, 100));
-            if (fetchId !== fetchIdRef.current) return null;
+            if (fetchId !== fetchIdRef.current || downloadFailed) return null;
             reader = claimReaderRef.current;
           }
           return lookupAuthorClaim(reader, { fileAnchor: item.uid, lenses: lensAddresses, uri });
@@ -917,6 +918,9 @@ export const FileBrowser = ({
         onMirrorUri: uri => {
           if (detectTransport(uri) !== "data" && resolveGatewayUrl(uri)) claimLookup = startClaimLookup(uri);
         },
+      }).catch((e: unknown) => {
+        downloadFailed = true;
+        throw e;
       });
 
       // Discard results from a superseded fetch (user clicked a different file).
@@ -2449,7 +2453,7 @@ export const FileBrowser = ({
             {/* File name, with the same transport and fingerprint badges as the side preview.
                 Clicks here must not reach the backdrop, which closes the viewer. */}
             <div
-              className="absolute top-4 left-1/2 -translate-x-1/2 max-w-[70vw] flex flex-col items-center gap-1"
+              className="absolute top-4 left-1/2 -translate-x-1/2 max-w-[60vw] flex flex-col items-center gap-1"
               onClick={e => e.stopPropagation()}
             >
               <div className="text-white/70 text-sm font-medium truncate max-w-full">{selectedFile.name}</div>
