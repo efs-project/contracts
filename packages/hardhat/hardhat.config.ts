@@ -40,6 +40,10 @@ const config: HardhatUserConfig = {
       {
         version: "0.8.28",
         settings: {
+          // Pinned, not left to Hardhat's default: v1 runs on pre-Cancun chains (Humanode is
+          // Shanghai), and the Sepolia deployment was built for paris. A Hardhat upgrade that
+          // changed the default would otherwise silently emit MCOPY/TSTORE.
+          evmVersion: "paris",
           optimizer: {
             enabled: true,
             // https://docs.soliditylang.org/en/latest/using-the-compiler.html#optimizer-options
@@ -51,6 +55,10 @@ const config: HardhatUserConfig = {
       {
         version: "0.8.26",
         settings: {
+          // Pinned, not left to Hardhat's default: v1 runs on pre-Cancun chains (Humanode is
+          // Shanghai), and the Sepolia deployment was built for paris. A Hardhat upgrade that
+          // changed the default would otherwise silently emit MCOPY/TSTORE.
+          evmVersion: "paris",
           optimizer: {
             enabled: true,
             runs: 200,
