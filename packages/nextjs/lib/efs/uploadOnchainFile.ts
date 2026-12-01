@@ -37,9 +37,10 @@ import type { PlannedAttestation } from "./submitLayered";
 import { SUBMIT_CANCELLED, submitLayered } from "./submitLayered";
 import { encodeAbiParameters, encodeDeployData, toHex, zeroHash } from "viem";
 import type { Abi, PublicClient, WalletClient } from "viem";
+import { mirrorWriteProblem } from "~~/utils/efs/swarmDownload";
 import {
   CANONICAL_CONTENT_HASH,
-  SWARM_WRITE_REFUSED,
+  SWARM_TRANSPORT_MISSING,
   computeContentHash,
   detectTransport,
 } from "~~/utils/efs/transports";
@@ -595,7 +596,8 @@ export async function createExternalFileReference(
   if (detected === "data" || transportName === "data") {
     throw new Error("Inline data: URIs aren't a paste-link target — upload the file instead.");
   }
-  if (detected === "swarm" || transportName === "swarm") throw new Error(SWARM_WRITE_REFUSED);
+  const problem = mirrorWriteProblem(mirrorUri);
+  if (problem) throw new Error(problem);
   if (detected === "unknown") {
     throw new Error("Unsupported URI scheme. Supported: web3://, ipfs://, ar://, https://, magnet:");
   }
@@ -611,7 +613,11 @@ export async function createExternalFileReference(
     onProgress,
   });
   if (!transportAnchorUID) {
-    throw new Error(`Transport anchor '/transports/${transportName}' not found. Aborting upload.`);
+    throw new Error(
+      transportName === "swarm"
+        ? SWARM_TRANSPORT_MISSING
+        : `Transport anchor '/transports/${transportName}' not found. Aborting upload.`,
+    );
   }
 
   return submitFileRecordWithMirror({

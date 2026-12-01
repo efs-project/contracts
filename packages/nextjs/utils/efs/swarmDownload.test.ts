@@ -22,8 +22,8 @@ registerHooks({
 });
 
 const policy = await import("./swarmDownload.ts");
-const { fetchSwarmBytes, mirrorDisplay, isSwarmUri, readSwarmClaim, checkSwarmBytes, readableClaim } = policy;
-type SwarmClaimReader = import("./swarmDownload.ts").SwarmClaimReader;
+const { fetchSwarmBytes, mirrorDisplay, isSwarmUri, readAuthorClaim, checkClaim, readableClaim } = policy;
+type ClaimReader = import("./swarmDownload.ts").ClaimReader;
 
 const ref = "ab".repeat(32);
 const uri = `bzz://${ref}/`;
@@ -63,6 +63,43 @@ test("the gateway must be a bare HTTPS origin; unset and invalid are told apart"
   assert.equal(policy.swarmGatewayStatus(undefined), "unset");
   assert.equal(policy.swarmGatewayStatus(origin + "/api"), "invalid");
   assert.equal(policy.swarmGatewayStatus(origin), origin);
+});
+
+test("the gateway is normalised; plain http only for localhost, and only when opted in", () => {
+  assert.equal(
+    policy.swarmGatewayOrigin("https://API.Gateway.EthSwarm.org:443/", false),
+    "https://api.gateway.ethswarm.org",
+  );
+  assert.equal(policy.swarmGatewayOrigin("  https://bee.example  ", false), origin);
+  assert.equal(policy.swarmGatewayOrigin("https://bee.example:8443", false), "https://bee.example:8443");
+  for (const local of ["http://localhost:1633", "http://127.0.0.1:1633/", "http://[::1]:1633"]) {
+    assert.equal(policy.swarmGatewayOrigin(local, false), null, local);
+    assert.equal(policy.swarmGatewayOrigin(local, true), new URL(local).origin, local);
+  }
+  for (const remote of ["http://bee.example", "http://192.168.1.5:1633", "http://localhost.evil.example"])
+    assert.equal(policy.swarmGatewayOrigin(remote, true), null, remote);
+  assert.equal(policy.swarmGatewayStatus("http://localhost:1633", false), "invalid");
+  assert.equal(policy.swarmGatewayStatus("   ", false), "unset");
+  assert.equal(policy.swarmGatewayUrl(uri, origin, false), `${origin}/bzz/${ref}/`);
+  assert.equal(policy.swarmGatewayUrl(`bzz://${ref}/x`, origin, false), null);
+  assert.equal(policy.swarmGatewayUrl(uri, "", false), null);
+});
+
+test("the Explorer writes only public Swarm roots, and never a key-shaped or disguised URI", () => {
+  assert.equal(policy.mirrorWriteProblem(uri), null);
+  assert.equal(policy.mirrorWriteProblem(`bzz://${ref}`), null);
+  assert.equal(policy.mirrorWriteProblem("https://example.com/kite.txt"), null);
+  for (const bad of [
+    `bzz://${"cd".repeat(64)}/`,
+    `https://gateway.example/bzz/${"cd".repeat(64)}/`,
+    `ipfs://x${"cd".repeat(64)}`,
+    `bzz://${ref}/entry`,
+    "bzz://example.eth/",
+    `bzz://${ref.toUpperCase()}/`,
+    `"bzz://${ref}/`,
+    `bzz://${ref}/\u200b`,
+  ])
+    assert.ok(policy.mirrorWriteProblem(bad), JSON.stringify(bad));
 });
 
 test("key-shaped and unopenable Swarm links are hidden however they are disguised", () => {
@@ -111,6 +148,16 @@ test("a user-initiated download uses only the explicit Bee origin, uncached and 
   assert.equal(new TextDecoder().decode(bytes), "<b>unverified</b>");
   assert.equal(bytes.byteLength, bytes.buffer.byteLength, "returns a right-sized copy, not the growth buffer");
   await assert.rejects(fetchSwarmBytes(uri, { origin: "", fetchImpl }), /isn't set up/);
+  await assert.rejects(fetchSwarmBytes(uri, { origin: "http://127.0.0.1:1633", fetchImpl }), /isn't set up/);
+  const local = await fetchSwarmBytes(uri, {
+    origin: "http://127.0.0.1:1633",
+    allowLocalHttp: true,
+    fetchImpl: async url => {
+      assert.equal(String(url), `http://127.0.0.1:1633/bzz/${ref}/`);
+      return new Response("local");
+    },
+  });
+  assert.equal(new TextDecoder().decode(local), "local");
   await assert.rejects(fetchSwarmBytes(`bzz://${ref}${ref}`, { origin, fetchImpl }));
   assert.equal(requests, 1);
 });
@@ -213,7 +260,7 @@ function fakeReader(
   authors: Record<string, Author>,
   properties: Record<string, { schema: string; value: string }> = {},
   calls: string[] = [],
-): SwarmClaimReader {
+): ClaimReader {
   const dataOf = (attester: string) => authors[attester]?.data ?? ZERO;
   return {
     dataSchema: DATA_SCHEMA,
@@ -266,11 +313,11 @@ test("checks the first lens with a placement, and only that author's hash claim"
     },
     calls,
   );
-  const claim = await readSwarmClaim(reader, { fileAnchor: ANCHOR, lenses: ["carol", "alice", "bob"], uri });
+  const claim = await readAuthorClaim(reader, { fileAnchor: ANCHOR, lenses: ["carol", "alice", "bob"], uri });
   assert.deepEqual(claim, { kind: "claim", attester: "alice", dataUID: "0xd1", contentHash: KITE_HASH });
   assert.ok(!calls.some(c => c.includes("bob")), "a lower lens is never consulted once one wins");
-  assert.equal(checkSwarmBytes(KITE, claim), "verified");
-  assert.equal(checkSwarmBytes(new TextEncoder().encode("tampered"), claim), "mismatch");
+  assert.equal(checkClaim(KITE, claim), "verified");
+  assert.equal(checkClaim(new TextEncoder().encode("tampered"), claim), "mismatch");
 });
 
 test("a selection the winning author doesn't actively mirror is stale, not checked against anyone", async () => {
@@ -283,30 +330,41 @@ test("a selection the winning author doesn't actively mirror is stale, not check
     { "0xa11ce": { schema: PROPERTY_SCHEMA, value: KITE_HASH } },
   );
   for (const lenses of [["alice", "bob"], ["carol"], []])
-    assert.deepEqual(await readSwarmClaim(reader, { fileAnchor: ANCHOR, lenses, uri }), { kind: "stale" });
-  assert.deepEqual(await readSwarmClaim(reader, { fileAnchor: ANCHOR, lenses: ["bob"], uri: `bzz://${ref}${ref}` }), {
+    assert.deepEqual(await readAuthorClaim(reader, { fileAnchor: ANCHOR, lenses, uri }), { kind: "stale" });
+  assert.deepEqual(await readAuthorClaim(reader, { fileAnchor: ANCHOR, lenses: ["bob"], uri: `bzz://${ref}${ref}` }), {
     kind: "stale",
   });
 
   const revoked = fakeReader({ alice: { data: "0xd1", mirrors: [uri], revoked: [0] } });
-  assert.deepEqual(await readSwarmClaim(revoked, { fileAnchor: ANCHOR, lenses: ["alice"], uri }), { kind: "stale" });
+  assert.deepEqual(await readAuthorClaim(revoked, { fileAnchor: ANCHOR, lenses: ["alice"], uri }), { kind: "stale" });
 });
 
 test("searches the same newest-500 window the router scans", async () => {
   const filler = (n: number) => Array.from({ length: n }, (_, i) => `https://example.com/${i}`);
   // The router's pick is the author's newest entry, behind 1,000 older ones.
   const newest = fakeReader({ alice: { data: "0xd1", mirrors: [...filler(1000), uri] } });
-  assert.deepEqual(await readSwarmClaim(newest, { fileAnchor: ANCHOR, lenses: ["alice"], uri }), {
+  assert.deepEqual(await readAuthorClaim(newest, { fileAnchor: ANCHOR, lenses: ["alice"], uri }), {
     kind: "no-claim",
     attester: "alice",
     dataUID: "0xd1",
   });
   // An entry the router can't see (older than its newest 500) is refused, not checked.
   const tooOld = fakeReader({ alice: { data: "0xd1", mirrors: [uri, ...filler(500)] } });
-  assert.deepEqual(await readSwarmClaim(tooOld, { fileAnchor: ANCHOR, lenses: ["alice"], uri }), { kind: "stale" });
+  assert.deepEqual(await readAuthorClaim(tooOld, { fileAnchor: ANCHOR, lenses: ["alice"], uri }), { kind: "stale" });
   // Exactly 500 back is still inside the window.
   const edge = fakeReader({ alice: { data: "0xd1", mirrors: [uri, ...filler(499)] } });
-  assert.equal((await readSwarmClaim(edge, { fileAnchor: ANCHOR, lenses: ["alice"], uri })).kind, "no-claim");
+  assert.equal((await readAuthorClaim(edge, { fileAnchor: ANCHOR, lenses: ["alice"], uri })).kind, "no-claim");
+});
+
+test("the same author-claim check covers an HTTPS gateway mirror (tier a)", async () => {
+  const https = `https://api.gateway.ethswarm.org/bzz/${ref}/`;
+  const reader = fakeReader(
+    { alice: { data: "0xd1", mirrors: [https], hashUID: "0xa11ce" } },
+    { "0xa11ce": { schema: PROPERTY_SCHEMA, value: KITE_HASH } },
+  );
+  const claim = await readAuthorClaim(reader, { fileAnchor: ANCHOR, lenses: ["alice"], uri: https });
+  assert.equal(checkClaim(KITE, claim), "verified");
+  assert.equal(checkClaim(new TextEncoder().encode("lying gateway"), claim), "mismatch");
 });
 
 test("a base32 claim (accepted on read by specs/10) is checked like the base16 one", async () => {
@@ -315,24 +373,24 @@ test("a base32 claim (accepted on read by specs/10) is checked like the base16 o
     { alice: { data: "0xd1", mirrors: [uri], hashUID: "0xa11ce" } },
     { "0xa11ce": { schema: PROPERTY_SCHEMA, value: KITE_HASH_B32 } },
   );
-  const claim = await readSwarmClaim(reader, { fileAnchor: ANCHOR, lenses: ["alice"], uri });
+  const claim = await readAuthorClaim(reader, { fileAnchor: ANCHOR, lenses: ["alice"], uri });
   assert.equal(claim.kind, "claim");
-  assert.equal(checkSwarmBytes(KITE, claim), "verified");
-  assert.equal(checkSwarmBytes(new TextEncoder().encode("tampered"), claim), "mismatch");
+  assert.equal(checkClaim(KITE, claim), "verified");
+  assert.equal(checkClaim(new TextEncoder().encode("tampered"), claim), "mismatch");
 });
 
 test("no claim is unchecked; a claim this Explorer can't read fails closed, never verifies", async () => {
   const noKey = fakeReader({ alice: { data: "0xd1", mirrors: [uri] } });
-  const none = await readSwarmClaim(noKey, { fileAnchor: ANCHOR, lenses: ["alice"], uri });
+  const none = await readAuthorClaim(noKey, { fileAnchor: ANCHOR, lenses: ["alice"], uri });
   assert.equal(none.kind, "no-claim");
-  assert.equal(checkSwarmBytes(KITE, none), "unverified");
+  assert.equal(checkClaim(KITE, none), "unverified");
 
   // Bob bound a hash on the same DATA, Alice didn't: Alice has no claim.
   const otherOnly = fakeReader(
     { alice: { data: "0xd1", mirrors: [uri] }, bob: { data: "0xd1", hashUID: "0xb0b" } },
     { "0xb0b": { schema: PROPERTY_SCHEMA, value: KITE_HASH } },
   );
-  assert.equal((await readSwarmClaim(otherOnly, { fileAnchor: ANCHOR, lenses: ["alice"], uri })).kind, "no-claim");
+  assert.equal((await readAuthorClaim(otherOnly, { fileAnchor: ANCHOR, lenses: ["alice"], uri })).kind, "no-claim");
 
   for (const value of [
     `0x${KITE_DIGEST}`, // bare digest: algorithm-ambiguous (specs/10 §1)
@@ -347,9 +405,9 @@ test("no claim is unchecked; a claim this Explorer can't read fails closed, neve
       { alice: { data: "0xd1", mirrors: [uri], hashUID: "0xa11ce" } },
       { "0xa11ce": { schema: PROPERTY_SCHEMA, value } },
     );
-    const claim = await readSwarmClaim(reader, { fileAnchor: ANCHOR, lenses: ["alice"], uri });
+    const claim = await readAuthorClaim(reader, { fileAnchor: ANCHOR, lenses: ["alice"], uri });
     assert.equal(claim.kind, "unsupported-claim", value);
-    assert.equal(checkSwarmBytes(KITE, claim), "unverified");
+    assert.equal(checkClaim(KITE, claim), "unverified");
   }
 
   const wrongSchema = fakeReader(
@@ -357,7 +415,7 @@ test("no claim is unchecked; a claim this Explorer can't read fails closed, neve
     { "0xa11ce": { schema: "0xother", value: KITE_HASH } },
   );
   assert.equal(
-    (await readSwarmClaim(wrongSchema, { fileAnchor: ANCHOR, lenses: ["alice"], uri })).kind,
+    (await readAuthorClaim(wrongSchema, { fileAnchor: ANCHOR, lenses: ["alice"], uri })).kind,
     "unsupported-claim",
   );
 });

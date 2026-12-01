@@ -973,3 +973,66 @@ test("createExternalFileReference refuses a NON-canonical contentHash before wri
   }
   assert.equal(wrote, false, "nothing may be written for a malformed claim");
 });
+
+test("createExternalFileReference writes bzz:// only as a public root, and only where /transports/swarm exists", async () => {
+  let wrote = false;
+  const walletClient = {
+    account: { address: account },
+    chain: { id: 31337 },
+    writeContract: async () => {
+      wrote = true;
+      return tx(1);
+    },
+  };
+  // A chain without a /transports/swarm anchor (live Sepolia today).
+  const publicClient = {
+    readContract: async ({ functionName, args }: { functionName: string; args?: readonly unknown[] }) => {
+      if (functionName === "rootAnchorUID") return rootUID;
+      if (functionName === "resolvePath") {
+        if (args?.[0] === rootUID && args?.[1] === "transports") return transportsUID;
+        return zero;
+      }
+      if (functionName === "resolveAnchor") return zero;
+      throw new Error(`unexpected readContract call: ${functionName}`);
+    },
+    waitForTransactionReceipt: async () => ({ status: "success", logs: [] }),
+  };
+  const base = {
+    name: "kite.txt",
+    contentType: "text/plain",
+    fileSize: 73n,
+    parentAnchorUID,
+    fileAnchorRefUID: zero,
+    fileAnchorRecipient: account,
+    walletClient: walletClient as any,
+    publicClient: publicClient as any,
+    chainId: 31337,
+    easAddress,
+    indexerAddress,
+    indexerAbi: [],
+    anchorSchemaUID,
+    dataSchemaUID,
+    propertySchemaUID,
+    pinSchemaUID,
+    tagSchemaUID,
+    mirrorSchemaUID,
+    edgeResolverAddress,
+    edgeResolverAbi: [],
+  };
+  const root = `bzz://${"ab".repeat(32)}/`;
+  await assert.rejects(
+    createExternalFileReference({ ...base, mirrorUri: root, transportName: "swarm" }),
+    /no Swarm transport/,
+  );
+  for (const bad of [`bzz://${"cd".repeat(64)}/`, `bzz://${"ab".repeat(32)}/page.html`, "bzz://example.eth/"])
+    await assert.rejects(createExternalFileReference({ ...base, mirrorUri: bad, transportName: "swarm" }), /Swarm/);
+  await assert.rejects(
+    createExternalFileReference({
+      ...base,
+      mirrorUri: `https://gateway.example/bzz/${"cd".repeat(64)}/`,
+      transportName: "https",
+    }),
+    /private Swarm key/,
+  );
+  assert.equal(wrote, false, "nothing may be written");
+});

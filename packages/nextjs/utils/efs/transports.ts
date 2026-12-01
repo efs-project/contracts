@@ -34,6 +34,7 @@ export const TRANSPORT_DISPLAY_ORDER: TransportType[] = [
   "dat",
   "rsync",
   "bittorrent",
+  "swarm",
 ];
 
 /**
@@ -73,24 +74,24 @@ export function detectTransport(uri: string): TransportType {
   if (uri.startsWith("dat://")) return "dat";
   if (uri.startsWith("rsync://")) return "rsync";
   if (uri.startsWith("bittorrent://")) return "bittorrent";
-  // Read-side label only: the Explorer downloads a router-selected public Swarm
-  // root (utils/efs/swarmDownload.ts) but can't write one — there is no
-  // /transports/swarm anchor, so the write paths refuse it (isWritableTransport).
+  // Swarm reads go through utils/efs/swarmDownload.ts (a configured Bee gateway,
+  // checked against the author's contentHash). Writing one needs a /transports/swarm
+  // anchor on the chain; the write paths say so when it's missing.
   if (uri.startsWith("bzz://")) return "swarm";
   return "unknown";
 }
 
 /**
- * Whether the Explorer may write a MIRROR for this transport. `data:` is minted only by the
- * upload path; Swarm is read-only here (no `/transports/swarm` anchor, no upload flow).
+ * Whether the Explorer may write a MIRROR for this transport. `data:` is minted only by the upload
+ * path. A Swarm mirror also needs the chain's `/transports/swarm` anchor (checked at write time).
  */
 export function isWritableTransport(transport: TransportType): boolean {
-  return transport !== "unknown" && transport !== "data" && transport !== "swarm";
+  return transport !== "unknown" && transport !== "data";
 }
 
-/** Shown when someone tries to add a bzz:// link: the Explorer reads Swarm files but can't record new ones. */
-export const SWARM_WRITE_REFUSED =
-  "The Explorer can't add Swarm (bzz://) links. It can only download Swarm files that are already published.";
+/** Shown when a chain has no `/transports/swarm` anchor, so a bzz:// mirror can't be filed. */
+export const SWARM_TRANSPORT_MISSING =
+  "This chain has no Swarm transport (/transports/swarm) yet, so Swarm links can't be added here.";
 
 /** Resolve a transport URI to a fetchable gateway URL (or null if not fetchable). */
 export function resolveGatewayUrl(uri: string): string | null {

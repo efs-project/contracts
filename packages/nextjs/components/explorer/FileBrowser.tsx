@@ -27,6 +27,7 @@ import {
   XMarkIcon,
 } from "@heroicons/react/24/outline";
 import { MarkdownView } from "~~/components/markdown/MarkdownView";
+import { useClaimReader, withTimeout } from "~~/hooks/efs/useClaimReader";
 import { useLensesDirectoryPage } from "~~/hooks/efs/useLensesDirectoryPage";
 import { useSortedData } from "~~/hooks/efs/useSortedData";
 import {
@@ -44,10 +45,12 @@ import { SORT_OVERLAY_ABI } from "~~/utils/efs/sortOverlay";
 import {
   SwarmDownloadOnly,
   type SwarmSelection,
+  checkClaim,
   currentSwarmSelection,
+  readAuthorClaim,
   swarmReadScope,
 } from "~~/utils/efs/swarmDownload";
-import { TRANSPORT_LABELS } from "~~/utils/efs/transports";
+import { TRANSPORT_LABELS, resolveGatewayUrl } from "~~/utils/efs/transports";
 import { safeDownloadName } from "~~/utils/markdown/downloadName";
 import { MAX_RENDER_BYTES } from "~~/utils/markdown/limits";
 import { looksLikePdf, sniffContent } from "~~/utils/markdown/sniff";
@@ -218,7 +221,13 @@ export const FileBrowser = ({
   const [fileContentType, setFileContentType] = useState<string | null>(null);
   const [fileTransportType, setFileTransportType] = useState<string>("onchain");
   const [isFileLoading, setIsFileLoading] = useState(false);
-  const [fetchError, setFetchError] = useState<{ message: string; swarm?: SwarmSelection } | null>(null);
+  const [fetchError, setFetchError] = useState<{
+    message: string;
+    swarm?: SwarmSelection & { contentType: string | null };
+  } | null>(null);
+  // Whether the previewed external bytes matched their author's `contentHash` (null: on-chain, or not checked).
+  const [verification, setVerification] = useState<"verified" | "unverified" | null>(null);
+  const claimReader = useClaimReader();
   // PDF preview needs real PDF bytes. Browsers with a built-in viewer get the
   // native frame; without one (e.g. Android Chrome) that frame would just
   // download the file, so they get the sandboxed pdf.js renderer (ADR-0070).
@@ -813,6 +822,22 @@ export const FileBrowser = ({
   // pending — there's nothing to resolve, so we never deadlock there.
   const excludesPending = computeExcludesPending(drawerExcludeNamesKey, excludeResolved);
 
+  /** Show fetched bytes through the preview path for their type (blob URL for media/PDF, else text). */
+  const showFileBytes = (bytes: Uint8Array, contentTypeStr: string) => {
+    setFileContentType(contentTypeStr);
+    setFileBytes(bytes);
+    const useBlobUrl =
+      (contentTypeStr.startsWith("image/") && !contentTypeStr.includes("svg")) ||
+      contentTypeStr.startsWith("video/") ||
+      contentTypeStr.startsWith("audio/") ||
+      contentTypeStr === "application/pdf";
+    if (useBlobUrl) {
+      setFileContent(URL.createObjectURL(new Blob([bytes], { type: contentTypeStr })));
+    } else {
+      setFileContent(new TextDecoder().decode(bytes));
+    }
+  };
+
   const fetchFileContent = async (item: any) => {
     if (!efsRouter) {
       notification.error("EFSRouter not found. Please deploy.");
@@ -826,6 +851,7 @@ export const FileBrowser = ({
     setFileContentType(null);
     setFileTransportType("onchain");
     setFetchError(null);
+    setVerification(null);
     try {
       // Preview reads go straight through the same-origin wagmi transport:
       //   EFSRouter.request([...pathSegs], [{key:"lenses",value:csv}, ...]) via publicClient
@@ -856,7 +882,7 @@ export const FileBrowser = ({
       // Router-read + chunk-reassembly + external-mirror logic now lives in the
       // pure util (utils/efs/fetchFileContent.ts), shared with the Overview hook.
       // Cancellation (fetchId) and all setState stay here in the component.
-      const { bytes, contentType, transport } = await fetchFileContentUtil({
+      const { bytes, contentType, transport, source, mirrorUri } = await fetchFileContentUtil({
         chainId: targetNetwork.id,
         routerAddress: efsRouter.address as `0x${string}`,
         routerAbi: efsRouter.abi as Abi,
@@ -871,30 +897,42 @@ export const FileBrowser = ({
       // type with A's value (then bail), leaving B showing A's transport (Gemini).
       if (fetchId !== fetchIdRef.current) return;
 
+      // An external mirror's bytes are checked against the winning author's own `contentHash` before
+      // they're shown: a mismatch is refused. No claim, or one this Explorer can't read, still previews
+      // as "Unverified" (live curated files carry legacy claims, and this path never blocked them).
+      let checked: "verified" | "unverified" | null = null;
+      // Only bytes actually fetched over HTTP(S) can be checked (a magnet: mirror is never fetched).
+      if (source === "mirror" && mirrorUri && resolveGatewayUrl(mirrorUri)) {
+        checked = "unverified";
+        if (claimReader) {
+          try {
+            const claim = await withTimeout(
+              readAuthorClaim(claimReader, { fileAnchor: item.uid, lenses: lensAddresses, uri: mirrorUri }),
+              20_000,
+              "The fingerprint lookup timed out.",
+            );
+            const result = checkClaim(bytes, claim);
+            if (fetchId !== fetchIdRef.current) return;
+            if (result === "mismatch") {
+              setFetchError({
+                message: "Not shown. The copy from this mirror doesn't match the publisher's fingerprint.",
+              });
+              return;
+            }
+            checked = result;
+          } catch (e) {
+            console.warn("Fingerprint check unavailable", e);
+          }
+        }
+      }
+      if (fetchId !== fetchIdRef.current) return;
+
       // External mirrors set a specific transport (ipfs/arweave/https/…); on-chain
       // bodies keep the default "onchain" set above. Matches the prior inline
       // setFileTransportType(detectTransport(externalUri)) behavior.
       if (transport !== "onchain") setFileTransportType(transport);
-
-      const contentTypeStr = contentType ?? "text/plain";
-      setFileContentType(contentTypeStr);
-      setFileBytes(bytes);
-
-      const useBlobUrl =
-        (contentTypeStr.startsWith("image/") && !contentTypeStr.includes("svg")) ||
-        contentTypeStr.startsWith("video/") ||
-        contentTypeStr.startsWith("audio/") ||
-        contentTypeStr === "application/pdf";
-
-      if (useBlobUrl) {
-        const blob = new Blob([bytes], { type: contentTypeStr });
-        const objectUrl = URL.createObjectURL(blob);
-        setFileContent(objectUrl);
-      } else {
-        // parse as utf-8 string
-        const text = new TextDecoder().decode(bytes);
-        setFileContent(text);
-      }
+      setVerification(checked);
+      showFileBytes(bytes, contentType ?? "text/plain");
     } catch (e: unknown) {
       if (fetchId !== fetchIdRef.current) return;
       const err = e as Error;
@@ -907,6 +945,7 @@ export const FileBrowser = ({
           ? {
               swarm: {
                 uri: err.publicUri,
+                contentType: err.contentType,
                 scope: swarmReadScope(
                   targetNetwork.id,
                   efsRouter.address,
@@ -1520,6 +1559,7 @@ export const FileBrowser = ({
     setFileBytes(null);
     setFileContentType(null);
     setFetchError(null);
+    setVerification(null);
     setPreviewFullscreen(false);
   };
 
@@ -1541,6 +1581,15 @@ export const FileBrowser = ({
   const swarmNoticeKey = selectedFile
     ? JSON.stringify([targetNetwork.id, selectedFile.uid, swarmUri, lensAddresses])
     : "";
+  // Swarm bytes that matched the publisher's fingerprint preview like any verified file, through the
+  // normal preview path for their type; clearing the Swarm selection swaps the notice for that preview.
+  const showVerifiedSwarm = (bytes: Uint8Array) => {
+    const contentType = fetchError?.swarm?.contentType ?? "application/octet-stream";
+    setFetchError(null);
+    setFileTransportType("swarm");
+    setVerification("verified");
+    showFileBytes(bytes, contentType);
+  };
   const reloadSelectedFile = () => {
     if (!selectedFile) return;
     clearFetchFileContentCache();
@@ -2206,6 +2255,22 @@ export const FileBrowser = ({
               <span className="badge badge-sm badge-outline">
                 {TRANSPORT_LABELS[fileTransportType as keyof typeof TRANSPORT_LABELS] || fileTransportType}
               </span>
+              {verification === "verified" && (
+                <span
+                  className="badge badge-sm badge-success"
+                  title="These bytes match the fingerprint (contentHash) the publisher recorded. That proves they're the publisher's file, not that it's safe."
+                >
+                  Verified
+                </span>
+              )}
+              {verification === "unverified" && (
+                <span
+                  className="badge badge-sm badge-ghost"
+                  title="The publisher recorded no fingerprint this Explorer can check, so nothing confirms these are the publisher's bytes."
+                >
+                  Unverified
+                </span>
+              )}
               <span className="text-xs text-base-content/50">{fileContentType}</span>
             </div>
           )}
@@ -2223,6 +2288,7 @@ export const FileBrowser = ({
                 lensAddresses={lensAddresses}
                 fileName={selectedFile.name}
                 onReload={reloadSelectedFile}
+                onVerified={showVerifiedSwarm}
               />
             ) : fetchError ? (
               <div className="text-center text-error">
@@ -2400,6 +2466,7 @@ export const FileBrowser = ({
                   lensAddresses={lensAddresses}
                   fileName={selectedFile.name}
                   onReload={reloadSelectedFile}
+                  onVerified={showVerifiedSwarm}
                   dark
                 />
               ) : fetchError ? (

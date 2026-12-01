@@ -13,9 +13,9 @@ import { useBackgroundOps } from "~~/services/store/backgroundOps";
 import { type ClassifiedContainer, childAnchorParent } from "~~/utils/efs/containers";
 import { EDGE_RESOLVER_ABI, getEdgeResolverAddress } from "~~/utils/efs/edgeResolver";
 import { SORT_OVERLAY_ABI } from "~~/utils/efs/sortOverlay";
+import { fetchSwarmBytes, mirrorWriteProblem } from "~~/utils/efs/swarmDownload";
 import {
   CANONICAL_CONTENT_HASH,
-  SWARM_WRITE_REFUSED,
   TRANSPORT_LABELS,
   computeContentHash,
   detectTransport,
@@ -299,6 +299,25 @@ export const CreateItemModal = ({
   /** Fetch content info from a pasted URI via its gateway. */
   const handleFetchInfo = async () => {
     if (!pasteUri) return;
+    if (detectTransport(pasteUri) === "swarm") {
+      // Through the build's Swarm gateway, with the same bounded, no-redirect fetch the Explorer reads with.
+      // The hash is computed from the bytes; Bee's content type isn't trusted, so set that by hand.
+      const fetchedUri = pasteUri;
+      setIsFetchingInfo(true);
+      setShowPasteDetails(true);
+      try {
+        const bytes = await fetchSwarmBytes(fetchedUri);
+        if (latestPasteUriRef.current !== fetchedUri) return;
+        setPasteSize(String(bytes.length));
+        setPasteContentHash(computeContentHash(bytes));
+        notification.success("Size and fingerprint computed from the Swarm copy. Set the content type yourself.");
+      } catch (e) {
+        notification.error(e instanceof Error ? e.message : "Couldn't fetch the Swarm file.");
+      } finally {
+        setIsFetchingInfo(false);
+      }
+      return;
+    }
     const gatewayUrl = resolveGatewayUrl(pasteUri);
     if (!gatewayUrl) {
       notification.error("Cannot fetch info for this URI type. Enter values manually.");
@@ -947,11 +966,15 @@ export const CreateItemModal = ({
         const msg =
           detected === "data"
             ? `Inline data: URIs aren't a paste-link target — upload the file instead.`
-            : detected === "swarm"
-              ? SWARM_WRITE_REFUSED
-              : `Unsupported URI scheme. Supported: web3://, ipfs://, ar://, https://, magnet:`;
+            : `Unsupported URI scheme. Supported: web3://, ipfs://, ar://, https://, bzz://, magnet:`;
         notification.error(msg);
         ops.fail(opId, msg);
+        return;
+      }
+      const problem = mirrorWriteProblem(pasteUri);
+      if (problem) {
+        notification.error(problem);
+        ops.fail(opId, problem);
         return;
       }
       const transportName = detected;
@@ -1257,8 +1280,8 @@ export const CreateItemModal = ({
               />
               {pasteUri && (
                 <label className="label">
-                  {detectTransport(pasteUri) === "swarm" ? (
-                    <span className="label-text-alt text-warning">{SWARM_WRITE_REFUSED}</span>
+                  {mirrorWriteProblem(pasteUri) ? (
+                    <span className="label-text-alt text-warning">{mirrorWriteProblem(pasteUri)}</span>
                   ) : (
                     <span className="label-text-alt text-base-content/50">
                       Detected: {TRANSPORT_LABELS[detectTransport(pasteUri)]}
@@ -1286,6 +1309,7 @@ export const CreateItemModal = ({
                 </span>
                 {pasteUri &&
                   isWritableTransport(detectTransport(pasteUri)) &&
+                  !mirrorWriteProblem(pasteUri) &&
                   detectTransport(pasteUri) !== "magnet" &&
                   detectTransport(pasteUri) !== "onchain" && (
                     <button

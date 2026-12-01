@@ -10,9 +10,9 @@ import { useTargetNetwork } from "~~/hooks/scaffold-eth/useTargetNetwork";
 import { CHUNK_SIZE, MAX_CHUNKS, MAX_ONCHAIN_SIZE } from "~~/lib/efs/sstore2";
 import { EDGE_RESOLVER_ABI } from "~~/utils/efs/edgeResolver";
 import { clearFetchFileContentCache } from "~~/utils/efs/fetchFileContent";
-import { mirrorDisplay } from "~~/utils/efs/swarmDownload";
+import { mirrorDisplay, mirrorWriteProblem, swarmGatewayUrl } from "~~/utils/efs/swarmDownload";
 import {
-  SWARM_WRITE_REFUSED,
+  SWARM_TRANSPORT_MISSING,
   TRANSPORT_DISPLAY_ORDER,
   TRANSPORT_LABELS,
   detectTransport,
@@ -275,7 +275,11 @@ export const MirrorsPanel = ({
     }
     const transportAnchorUID = await resolveTransportAnchorUID(transportName);
     if (!transportAnchorUID) {
-      notification.error(`Transport anchor '/transports/${transportName}' not found.`);
+      notification.error(
+        transportName === "swarm"
+          ? SWARM_TRANSPORT_MISSING
+          : `Transport anchor '/transports/${transportName}' not found.`,
+      );
       return false;
     }
     const encodedMirror = ethers.AbiCoder.defaultAbiCoder().encode(
@@ -316,10 +320,14 @@ export const MirrorsPanel = ({
         notification.error(
           detected === "data"
             ? "Inline data: URIs aren't a mirror target — upload the file instead."
-            : detected === "swarm"
-              ? SWARM_WRITE_REFUSED
-              : "Unrecognized URI scheme. Use web3://, ipfs://, ar://, https://, or magnet:",
+            : "Unrecognized URI scheme. Use web3://, ipfs://, ar://, https://, bzz:// or magnet:",
         );
+        setIsSubmitting(false);
+        return;
+      }
+      const problem = mirrorWriteProblem(newUri);
+      if (problem) {
+        notification.error(problem);
         setIsSubmitting(false);
         return;
       }
@@ -484,7 +492,9 @@ export const MirrorsPanel = ({
             // transport anchor it was filed under.
             const shown = mirrorDisplay(m.uri);
             const label = shown.label;
-            const gwUrl = shown.swarm || shown.hidden ? null : resolveGatewayUrl(m.uri);
+            // A public Swarm root links to the build's gateway: a convenience copy, not the checked preview.
+            const swarmHref = shown.swarm && !shown.hidden ? swarmGatewayUrl(m.uri) : null;
+            const gwUrl = shown.hidden ? null : shown.swarm ? swarmHref : resolveGatewayUrl(m.uri);
             const safeHref = gwUrl && /^https?:\/\//i.test(gwUrl) ? gwUrl : null;
             return (
               <div key={m.uid} className="flex items-center gap-1.5 text-xs group">
@@ -497,9 +507,10 @@ export const MirrorsPanel = ({
                     target="_blank"
                     rel="noopener noreferrer nofollow"
                     className="truncate text-primary hover:underline"
-                    title={label}
+                    title={swarmHref ? `Opens an unverified copy on ${new URL(swarmHref).host}` : label}
                   >
                     {label}
+                    {swarmHref && <span className="sr-only"> (opens an unverified copy)</span>}
                   </a>
                 ) : (
                   <span className="truncate text-base-content/50" title={label}>

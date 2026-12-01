@@ -1,4 +1,7 @@
-/** Read-only Explorer support, deliberately separate from paste/write transport discovery. */
+/**
+ * Explorer support for Swarm mirrors, and the author-claim check every external mirror uses:
+ * whose file the router served, and does the fetched copy match that author's `contentHash`.
+ */
 import { CANONICAL_CONTENT_HASH, verifyContentHash } from "~~/utils/efs/transports";
 
 const PUBLIC_ROOT = /^bzz:\/\/([0-9a-f]{64})\/?(?![\s\S])/;
@@ -37,32 +40,55 @@ export function currentSwarmSelection(
   return selected.uri && PUBLIC_ROOT.test(selected.uri) ? selected.uri : "unsupported";
 }
 
-/** Whether this build has a Swarm gateway: its origin, `"unset"`, or `"invalid"` (not a bare HTTPS origin). */
-export function swarmGatewayStatus(origin = process.env.NEXT_PUBLIC_SWARM_GATEWAY): string | "unset" | "invalid" {
-  if (!origin) return "unset";
-  return swarmGatewayOrigin(origin) ?? "invalid";
+const ENV_GATEWAY = process.env.NEXT_PUBLIC_SWARM_GATEWAY;
+// Plain http is for a Bee on this machine (development, a local mock) and only by explicit opt-in.
+const ENV_ALLOW_LOCAL_HTTP = process.env.NEXT_PUBLIC_SWARM_GATEWAY_ALLOW_LOCAL_HTTP === "1";
+const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
+/** Whether this build has a Swarm gateway: its origin, `"unset"`, or `"invalid"`. */
+export function swarmGatewayStatus(
+  origin = ENV_GATEWAY,
+  allowLocalHttp = ENV_ALLOW_LOCAL_HTTP,
+): string | "unset" | "invalid" {
+  if (!origin?.trim()) return "unset";
+  return swarmGatewayOrigin(origin, allowLocalHttp) ?? "invalid";
 }
 
-/** The configured Bee origin, or null when the build has none (or an unusable one). */
-export function swarmGatewayOrigin(origin = process.env.NEXT_PUBLIC_SWARM_GATEWAY): string | null {
-  if (!origin) return null;
+/**
+ * The configured Bee API origin, normalised (lowercase host, default port dropped), or null when the
+ * build has none or an unusable one. Only a bare origin: no credentials, path, query or fragment ever
+ * reach a request or a diagnostic. `https:` always; `http:` only for localhost under the opt-in.
+ */
+export function swarmGatewayOrigin(origin = ENV_GATEWAY, allowLocalHttp = ENV_ALLOW_LOCAL_HTTP): string | null {
+  if (!origin?.trim()) return null;
   try {
-    const url = new URL(origin);
-    // Accept a canonical HTTPS origin only; never pass secrets, a query or a
-    // custom base path from configuration into a browser request or diagnostic.
-    if (url.protocol !== "https:" || (origin !== url.origin && origin !== url.origin + "/")) return null;
-    return url.origin;
+    const url = new URL(origin.trim());
+    if (url.username || url.password || url.search || url.hash || url.pathname !== "/") return null;
+    if (url.protocol === "https:") return url.origin;
+    if (url.protocol === "http:" && allowLocalHttp && LOCAL_HOSTS.has(url.hostname)) return url.origin;
+    return null;
   } catch {
     return null;
   }
 }
 
+/** The gateway URL for a public root, for a link that opens an unverified copy; null without a gateway. */
+export function swarmGatewayUrl(uri: string, origin = ENV_GATEWAY, allowLocalHttp = ENV_ALLOW_LOCAL_HTTP) {
+  const ref = PUBLIC_ROOT.exec(uri)?.[1];
+  const base = swarmGatewayOrigin(origin, allowLocalHttp);
+  return ref && base ? `${base}/bzz/${ref}/` : null;
+}
+
+/** Thrown by the router read for a Swarm mirror: the Explorer never fetches it as a plain preview. */
 export class SwarmDownloadOnly extends Error {
   readonly publicUri: string | null;
-  constructor(uri: string) {
-    super("This file is stored on Swarm. The Explorer doesn't preview Swarm files; download it instead.");
+  /** The router's (author's) content type for the file. */
+  readonly contentType: string | null;
+  constructor(uri: string, contentType: string | null = null) {
+    super("This file is stored on Swarm.");
     this.name = "SwarmDownloadOnly";
     this.publicUri = PUBLIC_ROOT.test(uri) ? uri : null;
+    this.contentType = contentType;
   }
 }
 
@@ -95,7 +121,22 @@ export function mirrorDisplay(uri: string): { label: string; hidden: boolean; sw
 }
 
 /**
- * The winning author's hash claim for a router-selected Swarm root.
+ * Why the Explorer won't write this mirror URI, or null. Swarm links must be a plain public root
+ * (`bzz://<64 hex>/`, the only form it reads back); no URI may carry a key-shaped token (an encrypted
+ * Swarm reference holds its decryption key, and a chain record is public forever) or hidden/quote
+ * characters (the router strips those, so the written and served URIs would differ).
+ */
+export function mirrorWriteProblem(uri: string): string | null {
+  const plain = uri.replace(DISGUISE, "");
+  if (KEY_SHAPED.test(plain))
+    return "This link contains what looks like a private Swarm key, and a link on chain is public forever.";
+  if (plain !== uri) return "This link contains hidden or quote characters.";
+  if (isSwarmUri(uri) && !PUBLIC_ROOT.test(uri)) return "Only plain public Swarm links (bzz://<64 hex>/) can be added.";
+  return null;
+}
+
+/**
+ * The winning author's hash claim for the mirror the router served.
  *
  * - `claim`: the author bound a readable `contentHash` (specs/10 §2.2: base16, or base32 accepted on read);
  *   `contentHash` is its base16 spelling, which the bytes are checked against.
@@ -104,14 +145,14 @@ export function mirrorDisplay(uri: string): { label: string; hidden: boolean; sw
  *   digest, an unknown hash function). Fail closed: the author made a claim we can't honour, so don't download.
  * - `stale`: the router's choice no longer matches the chain (another author wins, or the mirror was revoked).
  */
-export type SwarmClaim =
+export type AuthorClaim =
   | { kind: "claim"; attester: string; dataUID: string; contentHash: string }
   | { kind: "no-claim"; attester: string; dataUID: string }
   | { kind: "unsupported-claim"; attester: string; dataUID: string }
   | { kind: "stale" };
 
-/** The chain reads `readSwarmClaim` needs — injected so the policy is testable without a node. */
-export interface SwarmClaimReader {
+/** The chain reads `readAuthorClaim` needs — injected so the policy is testable without a node. */
+export interface ClaimReader {
   dataSchema: string;
   propertySchema: string;
   /** EdgeResolver.getActivePinTarget(anchor, attester, schema). */
@@ -136,11 +177,10 @@ const sameUid = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
  * then requires that author's own active mirrors to contain `uri`, so the hash we check is the same
  * author's claim the router's mirror came from (ADR-0013/0014) — never another attester's.
  */
-export async function readSwarmClaim(
-  reader: SwarmClaimReader,
+export async function readAuthorClaim(
+  reader: ClaimReader,
   args: { fileAnchor: string; lenses: readonly string[]; uri: string },
-): Promise<SwarmClaim> {
-  if (!PUBLIC_ROOT.test(args.uri)) return { kind: "stale" };
+): Promise<AuthorClaim> {
   let attester: string | null = null;
   let dataUID: string | null = null;
   for (const lens of args.lenses) {
@@ -197,8 +237,8 @@ export function readableClaim(value: string): string | null {
   return CANONICAL_CONTENT_HASH.test(base16) ? base16 : null;
 }
 
-/** Checks downloaded bytes against a claim. Only a `claim` can verify or mismatch. */
-export function checkSwarmBytes(bytes: Uint8Array, claim: SwarmClaim): "verified" | "mismatch" | "unverified" {
+/** Checks fetched bytes against a claim. Only a `claim` can verify or mismatch. */
+export function checkClaim(bytes: Uint8Array, claim: AuthorClaim): "verified" | "mismatch" | "unverified" {
   if (claim.kind !== "claim") return "unverified";
   return verifyContentHash(bytes, claim.contentHash) ? "verified" : "mismatch";
 }
@@ -208,6 +248,7 @@ const STALL_MS = 30_000;
 
 export type SwarmFetchOptions = {
   origin?: string;
+  allowLocalHttp?: boolean;
   fetchImpl?: typeof fetch;
   /** Cancel the download (the person moved to another file, or the view unmounted). */
   signal?: AbortSignal;
@@ -226,7 +267,10 @@ export class SwarmDownloadCancelled extends Error {
 export async function fetchSwarmBytes(uri: string, options: SwarmFetchOptions = {}): Promise<Uint8Array> {
   const { fetchImpl = globalThis.fetch, signal, stallMs = STALL_MS } = options;
   const ref = PUBLIC_ROOT.exec(uri)?.[1];
-  const base = swarmGatewayOrigin("origin" in options ? options.origin : process.env.NEXT_PUBLIC_SWARM_GATEWAY);
+  const base = swarmGatewayOrigin(
+    "origin" in options ? options.origin : ENV_GATEWAY,
+    options.allowLocalHttp ?? ENV_ALLOW_LOCAL_HTTP,
+  );
   if (!ref || !base) throw new Error("This Explorer isn't set up to download Swarm files.");
   const host = new URL(base).host;
   if (signal?.aborted) throw new SwarmDownloadCancelled();
