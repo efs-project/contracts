@@ -509,3 +509,30 @@ test("mirrorKind sends Swarm links (however disguised) to the fail-closed policy
   assert.equal(policy.mirrorKind(`​ BZZ://${ref}/`), "swarm");
   assert.equal(policy.mirrorKind(`https://api.gateway.ethswarm.org/bzz/${ref}/`), "http");
 });
+
+test("lookupAuthorClaim is checkMirrorBytes without the bytes, so it can start before the download ends", async () => {
+  const { lookupAuthorClaim, outcomeOf } = policy;
+  const s = SCHEMES[0];
+  const args = { fileAnchor: ANCHOR, lenses: ["alice"], uri: s.uri };
+
+  const claim = await lookupAuthorClaim(readerFor(s.uri, KITE_HASH), args);
+  assert.ok(claim);
+  assert.equal(outcomeOf(claim, KITE), "verified");
+  assert.equal(outcomeOf(claim, new TextEncoder().encode("tampered")), "mismatch");
+  for (const value of [KITE_HASH, null, `f1320${KITE_DIGEST}`]) {
+    const viaLookup = await lookupAuthorClaim(readerFor(s.uri, value), args);
+    assert.ok(viaLookup);
+    assert.equal(
+      outcomeOf(viaLookup, KITE),
+      await checkMirrorBytes(readerFor(s.uri, value), { ...args, bytes: KITE }),
+      String(value),
+    );
+  }
+
+  // Failures are null (which callers treat as "lookup-failed"), never a throw.
+  assert.equal(await lookupAuthorClaim(null, args), null);
+  const broken = { ...readerFor(s.uri, KITE_HASH), pinTarget: async () => Promise.reject(new Error("rpc down")) };
+  assert.equal(await lookupAuthorClaim(broken, args), null);
+  const hung = { ...readerFor(s.uri, KITE_HASH), pinTarget: () => new Promise<string>(() => {}) };
+  assert.equal(await lookupAuthorClaim(hung, args, 30), null);
+});
