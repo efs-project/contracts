@@ -36,9 +36,10 @@ export interface FetchFileArgs {
    */
   maxBytes?: number;
   /**
-   * Called with the external mirror URI the router chose, just before its bytes are fetched, so a
-   * caller can start work that only needs the URI (the fingerprint lookup) in parallel. Not called
-   * for on-chain bodies or cache hits.
+   * Called with the mirror URI the router chose, before any bytes are fetched, so a caller can start
+   * work that only needs the URI (the fingerprint lookup) in parallel. Called for every non-Swarm
+   * mirror, including inline `data:` mirrors and ones with no gateway (`magnet:`) where nothing is
+   * fetched; callers filter. Not called for on-chain bodies, Swarm links or cache hits.
    */
   onMirrorUri?: (uri: string) => void;
 }
