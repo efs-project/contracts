@@ -257,6 +257,7 @@ async function main() {
   });
 
   await waitForPort(hardhatPort);
+  if (shuttingDown) return; // a signal arrived while the fork was starting
   log(`fork accepting connections on :${hardhatPort}`);
 
   // Deploy FIRST, then start next dev. They used to run in parallel to overlap next's first compile
@@ -291,6 +292,7 @@ async function main() {
   if (nextPort !== NEXT_START) {
     log(`port ${NEXT_START} busy; using ${nextPort} for next dev`);
   }
+  if (shuttingDown) return;
 
   const next = spawn(
     "yarn",
