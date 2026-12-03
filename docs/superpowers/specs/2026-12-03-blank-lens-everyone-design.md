@@ -732,8 +732,10 @@ This part needs no contract and can ship before the rest.
 - `everyoneReaderVersion()` tells the SDK whether a deployment's view can read Everyone. Against
   an older view a blank list should be a clear "this deployment cannot read Everyone" error.
 - Fetching later chunks under Everyone must use the winner's address as the lens (section 8.3).
-- The SDK should apply the same outside-server rule (section 8.5) or leave the fetch to the app.
-  The SDK dev points to its existing `allowHosts` option as the place for it.
+- The SDK applies the same outside-server rule (section 8.5) through a new approval option. It
+  refuses `https://` and `http://` mirrors by default with a typed "needs approval" error that
+  names the host, and fetches only the hosts the caller approves. Its existing `allowHosts` is
+  only the exception list of its private-address guard and does not carry this rule.
 
 ### 8.7 Documents
 
