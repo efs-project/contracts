@@ -1,6 +1,6 @@
 # "View everyone": a blank lens list means everyone — v1 design
 
-**Status:** Draft for James's approval, revised after his feedback of 2026-12-03. Nothing here is built.
+**Status:** Draft for James's approval, revised after his feedback of 2026-12-03 and three reviews (v1 SDK dev, v2 PM, a builder's read of the code). Nothing here is built.
 **Date:** 2026-12-03
 **Author:** Claude Fable 5.2 (v1 contracts dev)
 **Permanence tier:** Durable (router and view behaviour, public read API). No kernel or schema change.
@@ -21,6 +21,8 @@ question a lens can answer, its answer is the newest data from anyone.**
   from anyone.
 - The Explorer gets a **View everyone** button and an "Everyone" row at the bottom of the lens
   list. Filters keep working. The button only changes whose data is shown.
+- Under Everyone a filter hides whatever anyone has put that tag on. This is one of three points
+  still open (section 11).
 - Nothing is fetched from a server that a file's author chose until the person clicks.
 
 It is built with two stateless contracts (a new `EFSRouter` and a new `EFSFileView`) that read
@@ -116,8 +118,8 @@ On deploying:
 2. `everyone` can also be the last entry of a lens list, and behaves like one more lens.
 3. One rule for what Everyone answers, computed by one piece of code, so the Explorer, the SDK and
    a `web3://` link cannot disagree.
-4. No fixed scan limit in the read API. The caller says how far to look and can continue from a
-   cursor. Defaults exist only for callers that cannot choose, such as a link.
+4. No fixed scan limit in the read API. The caller gives each read a budget and can continue from
+   a cursor. A default exists only for callers that cannot choose, such as a link.
 5. A "View everyone" control, and a plain statement on screen that no lens is filtering the view.
 6. No request to a server chosen by a file's author without the person's click.
 
@@ -127,7 +129,7 @@ On deploying:
 - No counting, averaging, reputation or spam scoring. That is the later "public" mode (section 12).
 - Writes do not change. The author of a write is always the connected wallet.
 - A "View all" that also switches filters off. The name is left free for it.
-- v2. The PM has read this and found no conflict with v2.
+- v2. It is decided separately (planning `Decisions.md`, 2026-12-03).
 
 **Anti-goals**
 
@@ -163,17 +165,31 @@ On deploying:
 7. **Folders and listings.** Under Everyone a folder is listed if anyone has an active visibility
    edge on it, and a file is listed if anyone has a file in force at it. In a mixed list,
    everything the lenses would list is listed too. Order and paging are as today: folders, then
-   files newest first, with the same opaque cursor.
+   files newest first, with the same opaque cursor. A listed file and a click on it agree,
+   because the listing uses the walk of rule 4.
 8. **Tags and filters.** Filters work as they do today. Today every lens in the list has a voice:
    an item is hidden by an exclude filter if any lens has that tag on it at or above the filter's
-   threshold. Everyone adds one more voice: **the newest tag anyone has put on the item for that
-   tag name.** Its number decides, as for any tag: 0 or more means the tag applies, below 0 means
-   it does not.
-   - _A stranger tags a picture `nsfw` (+1):_ it is hidden under View everyone while the `nsfw`
-     filter is on.
-   - _Someone then tags it `nsfw` with −1 ("not nsfw"):_ that is now the newest tag, so it shows.
-   - If someone has tagged the item but the newest such tag cannot be found within the caller's
-     look-ahead, the item counts as tagged. A hidden item is one click away; a shown one is not.
+   threshold. Everyone adds one more voice. **Which voice is open for James (section 11).** This
+   draft is written for the first of two candidates.
+   - **(a) Any tag hides (drafted).** Under Everyone an item is hidden if any account has an
+     active tag of that name on it. This is one storage read. It does not read the tag's number,
+     so a "not nsfw" tag (−1) from a stranger counts as a tag too. Numbers keep their meaning for
+     the lenses in the list.
+     - _A stranger tags Bob's picture `nsfw`:_ it is hidden under View everyone while the `nsfw`
+       filter is on. Bob cannot bring it back by tagging it himself. It shows again when the
+       stranger removes the tag, for anyone who switches the filter off, and in any list without
+       `everyone`.
+   - **(b) The newest tag decides.** Only the newest tag of that name from anyone counts: 0 or
+     more hides, below 0 shows. This is "first data we find wins" applied to tags.
+     - _Same picture:_ Bob tags it −1 and it shows again for everyone, until someone tags it +1
+       again.
+   - The trade: under (a) one account can hide any item from the filtered Everyone view and
+     nobody else can undo it. Under (b) anyone can undo a wrong tag, and so can the uploader of
+     the very thing the filter is meant to hide; (b) also needs a scan that gets slower as an
+     item collects tags (section 6.4).
+   - Which records are asked: the row's folder or file anchor, and each file record the list
+     resolves there (each lens's file, as today, and Everyone's file). Every voice is asked about
+     each of them.
 9. **The folder Overview follows the same rules.** It is a pane that shows the folder's
    `README.md`. It resolves that file through the same lens list as a click on the file would, so
    under Everyone it shows the newest `README.md` from anyone.
@@ -184,28 +200,38 @@ On deploying:
 11. **Blank is not "unreadable".** Only a list with no entries is blank. A list whose entries could
     not be understood (`?lenses=alice.eth` sent straight to the router, a failed ENS lookup in the
     Explorer) is **not** blank and never becomes everyone. The router already keeps such entries as
-    an account that matches nothing; the Explorer must show an error state. A list that ends in
-    `everyone` but has an entry the router cannot read is refused (400), because skipping that
-    entry would serve everyone's file where the link asked for a named account's first.
-12. **The cap.** `MAX_LENSES` stays 20. `everyone` counts as one entry.
-13. **How far a read looks.** There is no fixed limit. Every Everyone read takes two numbers from
-    the caller: how deep to look into any one list (`perItem`), and, for listings, how many rows to
-    examine in one call (`perCall`). When a read runs out before it can answer, it says so and
-    returns a cursor to continue from. A caller that asks for too much may see the call fail; that
-    is the caller's choice. The view publishes default numbers for callers that pass zero, and the
-    router uses the same defaults, because a link cannot carry a choice.
+    an account that matches nothing; the Explorer must show an error state. A list that has
+    `everyone` in it and, before it, an entry the router cannot read is refused (400), because
+    skipping that entry would serve everyone's file where the link asked for a named account's
+    first.
+12. **The cap.** `MAX_LENSES` stays 20. `everyone` counts as one entry, so a list is at most 19
+    accounts and `everyone`. The router ignores entries past the 20th, as it does today, so
+    `everyone` in 21st place is ignored: such a list gets narrower, never wider.
+13. **How far a read looks.** There is no fixed limit. Every Everyone read takes one number from
+    the caller, its **budget**: the most records the call may open in total. Each list entry,
+    placement record and listing row it has to open counts one. When the budget runs out before
+    the read can answer, it says so and returns a cursor that continues from the exact record
+    where it stopped. Nothing is guessed and nothing is skipped; a caller can always finish by
+    calling again. A caller that asks for too much may see the call fail; that is the caller's
+    choice. The view publishes a default budget for callers that pass zero, and the router uses
+    the same default, because a link cannot carry a choice.
 14. **Outside servers.** In every mode, nothing is fetched from a server that a file's author
-    chose (an `https://` or `http://` mirror) until the person clicks a button that names the host.
-    IPFS, Arweave and Swarm keep loading, because they go through a gateway the person chose.
+    chose (an `https://` mirror) until the person clicks a button that names the host. IPFS,
+    Arweave and Swarm files keep loading through the Explorer's gateway, which a file's author
+    cannot choose. Today that gateway is fixed when the Explorer is built, and for IPFS and
+    Arweave it is a public gateway (`dweb.link`, `arweave.net`) unless the build sets its own. A
+    visitor cannot yet pick their own. Whether that is enough for now is open for James
+    (section 11).
 
-**Still lens-only in this first step:** redirects, sorts, list editions, and names for things
-other than addresses. Each needs its own "newest from anyone" reader and none blocks browsing.
-Whiteouts need no rule: a whiteout hides what is below it in the list, and nothing is below
-`everyone`.
+**Still lens-only in this first step:** redirects, sorts, lists and their editions, and names for
+things other than addresses. Each needs its own "newest from anyone" reader and none blocks
+browsing. Whiteouts need no rule: a whiteout hides what is below it in the list, and nothing is
+below `everyone`.
 
-**Open for James (section 11): what "no lens option at all" means.** This design assumes option A:
-leaving the lens option out keeps today's defaults. Only a blank list, or the word `everyone`,
-means everyone. Today's defaults are: in the router, the caller then the `system` account; in the
+**Three points are open for James (section 11):** the tag rule (rule 8), the gateways (rule 14),
+and what "no lens option at all" means. On the last, this design assumes option A: leaving the
+lens option out keeps today's defaults. Only a blank list, or the word `everyone`, means
+everyone. Today's defaults are: in the router, the caller then the `system` account; in the
 Explorer, you, the viewed address, the EFS content account, then `system`.
 
 ## 5. What people see in the Explorer
@@ -263,8 +289,9 @@ Behaviour:
 - The folder Overview shows under Everyone like anywhere else (rule 9). If the `README.md` is on
   an outside server, the pane shows the Load button instead of the text.
 - A name the address gave itself is marked differently from an ENS name (rule 10).
-- When a read ran out before it could answer, the Explorer says "Could not check everything" with
-  a "Look further" action, never "nothing here".
+- When a read ran out of budget before it could answer, the Explorer continues from the cursor a
+  few times on its own. If that is still not enough it says "Could not check everything" with a
+  "Look further" action, which continues again. It never says "nothing here" for such a read.
 - If lens names in the link could not be resolved, the Explorer says so and shows nothing. It does
   not fall back to everyone (rule 11).
 - On a chain whose deployed view does not have the new readers, View everyone is hidden and a
@@ -322,24 +349,60 @@ and it needs large fixed limits that produce "could not check everything" answer
 picks the size, and a caller who asks for too much gets a failed call. Future gas changes then
 need no contract change.
 
+**One budget for the whole call, not one per list (from the SDK dev's review).** The second draft
+gave each list its own limit. But a file found in a path's list can need its own list of
+placement records read, so two limits of 32 allowed 1,024 records in one read, and a listing
+allowed its two numbers multiplied. With one budget the worst case is the number the caller
+chose. When it runs out the cursor holds every position, so the caller continues where the read
+stopped and nothing has to be skipped or guessed.
+
 **Fixed numbers in the contract (rejected).** The first draft had 512 / 16 / 256. They existed
 because the newest-placement rule could not page.
 
 Where a default is still needed: a `web3://` link is the whole call and cannot carry a choice, so
-the router uses the view's published defaults. They live in redeployable contracts and can change.
+the router uses the view's published default. It lives in redeployable contracts and can change.
 
 ### 6.4 Tags under Everyone
 
-**The newest tag from anyone is Everyone's voice (chosen, rule 8).** It is the same "first data we
-find wins" rule as for files, it allows a correction (a newer tag), and an untagged item costs one
-storage read.
+This one is James's call (section 11). Three rules were considered.
 
-**Any tag from anyone hides (rejected).** One storage read and no look-ahead, but the kernel's
-any-account check does not know a tag's number, so a "not nsfw" tag would hide the item too, and a
-wrong tag could never be answered.
+**Any tag of that name from anyone hides (rule 8a, drafted and recommended).**
 
-**Count or average everyone's tags (later).** This is the "public" mode. It needs either a running
-count in the kernel or a read of every tag on every row (section 12).
+- One storage read per item and filter (the 33,000 row in section 7), however many tags the item
+  has. No scan, no cursor, no "could not tell".
+- The filter holds against the person it is aimed at: an uploader cannot cancel a flag on their
+  own upload.
+- It is the existing rule (any voice can hide) with one more voice.
+- Cost: one account can hide any item from the filtered Everyone view, and nobody else can undo
+  that. Each viewer can still switch the filter off or use a list without `everyone`.
+- Cost: it does not read a stranger's number, because the kernel's any-account check does not
+  keep it. A stranger's "not nsfw" (−1) therefore counts as a tag, and so does a lens's own −1
+  when `everyone` is in the list. The Explorer only writes +1 today (`TagModal.tsx`), so this is
+  rare in practice, and a count by sign belongs to the public mode (section 12).
+
+**The newest tag from anyone decides (rule 8b; the first two drafts, from "first data we find
+wins").**
+
+- A wrong tag can be answered by anyone with a newer one. So can a right one: the uploader of a
+  flagged file tags it −1 and it shows again.
+- It needs a scan of the item's tags, newest first, because the kernel has no list of tags by
+  item and name. On a folder that list also holds one visibility tag for every account that ever
+  uploaded beneath it (`lib/efs/uploadOnchainFile.ts`, the ancestor walk), so ordinary traffic
+  pushes a label further back. Each record costs 30,000 to 35,000 gas (section 7): a label 300
+  records back costs about 10M gas to find.
+- One old tag is enough to make every later read pay for that scan.
+- If James chooses it, the view gains a reader shaped like `resolvePlacement`:
+  `newestTagFromAnyone(item, tagDefinition, cursor, budget)`, returning
+  `(state, weight, attester, tagUID, nextCursor)` with states `None` (0), `Found` (1) and
+  `Unknown` (2). An "unknown" answer is continued from the cursor and is never treated as tagged
+  or as clean, and listings spend their budget on it.
+
+**Any account's tag at or above the threshold hides (considered).** It reads numbers and cannot
+be cancelled by the uploader. But it needs the same scan as 8b, and to answer "nobody says yes"
+it must read the item's whole tag list whenever anyone has tagged it at all.
+
+**Count or average everyone's tags (later).** This is the "public" mode. It needs a running count
+in the kernel (section 12).
 
 ### 6.5 What "blank" covers
 
@@ -396,15 +459,25 @@ Checked against live Sepolia (read-only, block 12,265,358): the probe's code was
 `eth_call` without deploying it. The newest-file walk found the one placement at
 `/whitepapers/bitcoin.pdf` (by `0x11Cb…9912`, 2026-06-24) through the author check, which matches
 that account's own slot, and the listing check kept all 40 file anchors in `/whitepapers`. So the
-file readers in section 8.1 exist on the live contracts. The tag reader was **not** exercised on
-live Sepolia (no `nsfw` tag was found there); it uses the same indexer reader as the file walk,
-and the build must check it.
+file readers in section 8.1 exist on the live contracts. Rule 8a needs only `hasActiveEdge`, which
+the file walk used in this check. The tag scan that rule 8b would need was **not** exercised on
+live Sepolia (no `nsfw` tag was found there).
 
 What they mean:
 
 - A normal Everyone read costs less than today's 10-lens read.
 - Each extra list entry looked at costs about 2,700 gas; each removed file about 5,000 more.
+- A record that has to be fetched and decoded costs far more: about 27,000 gas for a placement
+  record (first run: 201 records, 5.4M gas) and 30,000 to 35,000 for a tag record (the last
+  row). So the worst case of a call is about its budget times 35,000 gas. The contracts PR must
+  measure that figure on the most expensive state it can build.
 - The cost no longer grows with how busy a path is. It grows with how far the caller asks to look.
+- "Look-ahead" in the table is the probe's own limit: how many entries of one list it read. The
+  build uses one budget per call instead (rule 13).
+- The tag rows other than the first measure a scan of an item's tags. Rule 8a does not scan; it
+  is the 33,000 row. The scan rows are what rule 8b would cost.
+- The listing row measured a looser check than this design now uses (section 8.2). Deciding each
+  file row with the full walk is estimated at about twice that; the contracts PR measures it.
 
 ## 8. The design, part by part
 
@@ -417,53 +490,62 @@ A new internal library (working name `EveryoneLens`). It reads only:
 - `EFSIndexer.getReferencingAttestationCount`, `getReferencingAttestations`
 - `EAS.getAttestation`
 
-**Newest file in force** at a path anchor `A`, from `cursor`, looking at most `perItem` entries:
+**Newest file in force** at a path anchor `A`, for records of one schema, from `cursor`, with
+`budget` records to spend:
 
-1. Read up to `perItem` entries of the "targets ever placed at `A`" list, newest first, starting
-   after the entries already walked.
+1. Walk the "targets ever placed at `A`" list from the newest end, starting at the cursor. Each
+   entry opened costs one unit of budget. The list is read a few entries at a time, so a read
+   that finds its answer at the first entry does not pay for the whole budget.
 2. Skip an entry with no active edge at `A` (one cheap read).
-3. For a live entry, check the file author's own placement first
+3. Skip an entry that is not a record of the asked schema. The list holds every target of any
+   edge whose definition is `A`, so records of other schemas, and plain addresses, can be in it.
+4. For a live entry, check the file author's own placement first
    (`getActiveEdgeUID(author, file, A, PIN)`, one storage read). This answers the normal case and
    the case of a file linked into many other paths.
-4. Otherwise read the file's placement records, newest first, at most `perItem` of them, and take
-   the first whose path is `A` and which is still that account's active placement.
-5. If a live entry's placement cannot be found within `perItem`, skip it and mark the result
-   `complete = false`.
+5. Otherwise read the file's placement records, newest first, one unit each, and take the first
+   whose path is `A` and which is still that account's active placement. If every record has
+   been read and none qualifies, the entry is not a file in force (its live edge is something
+   else, such as a tag) and the walk moves on.
 6. Stop at the first placement found. If the walk reached the start of the list, the answer is
-   "nothing in force". If `perItem` ran out first, the answer is "unknown", with a cursor.
+   "nothing in force". If the budget ran out first, the answer is "unknown", with a cursor that
+   holds both positions: the entry, and how far into that file's placement records the read got.
 
-**Newest tag from anyone** on an item, for one tag name, looking at most `perItem` tags:
+Both loops draw on the one budget, so a call opens at most `budget` records however the lists
+are arranged. Cursor positions count from the old end of lists that only grow, so a continued
+walk never repeats or skips a record.
 
-1. If nobody has an active tag of that name on the item (`hasActiveEdge`), the answer is "none".
-2. Otherwise read the item's tags, newest first, and take the first with that name that is still
-   its author's active tag. Return its number and author.
-3. If none is found within `perItem`, the answer is "unknown". Filters treat unknown as tagged
-   (rule 8).
+**Everyone's voice on a tag** (rule 8a): `hasActiveEdge(item, tagDefinition)`, one storage read.
+That reader counts PINs as well as TAGs, so a file that someone placed at the tag's own path
+counts as tagged too. There is no scan, no cursor and no "unknown".
 
 What an account can do against this, and why it is accepted:
 
-- Fill the front of a path's list with records that look alive but have no placement, so a read
-  spends its look-ahead before reaching the real file. The cost is one attestation per entry. Any
-  new save goes in front of them, and a reader can look further.
-- Bury a tag under newer tags of other names so it falls outside the look-ahead. The item then
-  counts as tagged (hidden), and a newer tag settles it.
+- Put records in front of a path's real file that use up a reader's budget: entries that look
+  alive but are not placed there, or files with long lists of placements elsewhere. Each costs
+  the account one attestation and the reader one unit. A read with the default budget then
+  answers "unknown" and the caller continues from the cursor. A plain link cannot continue, so it
+  shows the second not-found message (section 8.3) until someone saves a new file, which goes in
+  front.
+- Tag any item so that a filter hides it under Everyone (rule 8a). One attestation per item.
 
 Neither gives more power than rule 3 already gives everyone: one new record changes what Everyone
 shows. A lens is the defence; Everyone has none by design.
 
 ### 8.2 `EFSFileView` (new deployment)
 
-| Function                                                                                                                                                                  | Change                                                                                                                                                                                                                                                                            |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `resolvePlacement(anchor, schema, attesters, thenEveryone, cursor, perItem)` → `(outcome, dataUID, attester, placementUID, placedAt, fromEveryone, complete, nextCursor)` | **New.** The one resolver clients call. Lens walk as in `getFilesAtPath` today (including the whiteout terminal), then the library when `attesters` is blank or `thenEveryone` is true.                                                                                           |
-| `getFilesAtPath(anchor, attesters, schema, cursor, maxItems)`                                                                                                             | Blank `attesters` no longer reverts. It returns everyone's files at the path, one item per file in force, newest file first, with a cursor. It looks as far as the default numbers allow in one call. `item.attester` is the placement's author. The return type does not change. |
-| `getDirectoryPageEveryone(parent, anchorSchema, attesters, excludeTagDefs, minWeights, cursor, maxItems, perItem, perCall)`                                               | **New.** The listing with Everyone in effect (rules 7 and 8). `attesters` are the accounts in the list and may be blank.                                                                                                                                                          |
-| `getDirectoryPageFiltered`, `getDirectoryPageBySchemaAndAddressList`                                                                                                      | Blank `attesters` no longer reverts; it is the Everyone listing with the default numbers.                                                                                                                                                                                         |
-| `getDirectoryPageByAddressList`                                                                                                                                           | Blank `attesters` returns every child anchor, newest first (the same rows as the existing unscoped `getDirectoryPage`), with its existing numeric cursor.                                                                                                                         |
-| `newestTagFromAnyone(item, tagDefinition, perItem)` → `(state, weight, attester, tagUID)`                                                                                 | **New.** Everyone's voice on one item (rule 8), for the Explorer's own tag filters.                                                                                                                                                                                               |
-| `everyoneDefaults()` → `(perItem, perCall)`                                                                                                                               | **New.** The default numbers used when a caller passes zero. Proposed: 32 and 256, set by the gas test.                                                                                                                                                                           |
-| `everyoneReaderVersion()` → `1`                                                                                                                                           | **New.** A constant. One cheap call tells a client whether a chain's view has these readers; an older view reverts.                                                                                                                                                               |
-| `getDataMirrors`, `getDataMirrorsAllAttesters`                                                                                                                            | Unchanged. Callers pass the winner as the attester.                                                                                                                                                                                                                               |
+| Function                                                                                                                                                       | Change                                                                                                                                                                                                                                                                                                                                                   |
+| -------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `resolvePlacement(anchor, schema, attesters, thenEveryone, cursor, budget)` → `(outcome, dataUID, attester, placementUID, placedAt, fromEveryone, nextCursor)` | **New.** The one resolver clients call. Lens walk as in `getFilesAtPath` today (including the whiteout terminal), then the library when `attesters` is blank or `thenEveryone` is true.                                                                                                                                                                  |
+| `getFilesAtPath(anchor, attesters, schema, cursor, maxItems)`                                                                                                  | Blank `attesters` no longer reverts. It returns everyone's files at the path, one item per file in force, newest file first, with a cursor. Each call spends the default budget. `item.attester` is the placement's author. A list with accounts in it stays lens-only, as today; a mixed list uses `resolvePlacement`. The return type does not change. |
+| `getDirectoryPageEveryone(parent, anchorSchema, attesters, excludeTagDefs, minWeights, cursor, maxItems, budget)`                                              | **New.** The listing with Everyone in effect (rules 7 and 8). `attesters` are the accounts in the list and may be blank.                                                                                                                                                                                                                                 |
+| `getDirectoryPageFiltered`, `getDirectoryPageBySchemaAndAddressList`                                                                                           | Blank `attesters` no longer reverts; it is the Everyone listing with the default budget.                                                                                                                                                                                                                                                                 |
+| `getDirectoryPageByAddressList`                                                                                                                                | Blank `attesters` returns every child anchor, newest first (the same rows as the existing unscoped `getDirectoryPage`), with its existing numeric cursor. This older function has no schema to test with, so it is wider than rule 7: it also returns anchors with nothing in force.                                                                     |
+| `everyoneDefaultBudget()` → `budget`                                                                                                                           | **New.** The budget used when a caller passes zero. Proposed: 256, set by the gas test (below).                                                                                                                                                                                                                                                          |
+| `everyoneReaderVersion()` → `1`                                                                                                                                | **New.** A constant. One cheap call tells a client whether a chain's view has these readers; an older view reverts.                                                                                                                                                                                                                                      |
+| `getDataMirrors`, `getDataMirrorsAllAttesters`                                                                                                                 | Unchanged. Callers pass the winner as the attester.                                                                                                                                                                                                                                                                                                      |
+
+No tag reader is added. Under rule 8a Everyone's voice is the kernel's existing
+`EdgeResolver.hasActiveEdge(item, tagDefinition)`, which a client can call directly.
 
 What `resolvePlacement` returns:
 
@@ -474,41 +556,59 @@ What `resolvePlacement` returns:
   - `WhitedOut` (2): an account in the list has a whiteout here (ADR-0055). The search stopped
     there and Everyone was not asked. This is a deliberate deletion; a client must not report it
     as "not found".
-  - `Unknown` (3): `perItem` ran out before a file in force was found. `nextCursor` continues the
-    walk. A client must not report "nothing here".
+  - `Unknown` (3): the budget ran out before a file in force was found. `nextCursor` continues
+    the walk from the same record. A client must not report "nothing here".
 - `placementUID`: the PIN that placed the winner, so a client can say where an answer came from.
 - `fromEveryone`: true when Everyone supplied the winner and no lens did.
-- `complete`: false only when a file that looked in force was skipped because its placement
-  record was not found within `perItem` (section 8.1, step 5).
+
+Its inputs:
+
+- `attesters` holds at most 20 accounts, or 19 when `thenEveryone` is true (rule 12).
+- **Continuing.** A call with a cursor runs the lens walk again and then continues Everyone's
+  walk from the cursor. A cursor cannot make a call skip a lens's file or a whiteout; the guard
+  in today's `getFilesAtPath` exists for the same reason.
+- A continued walk does not see files saved after it began, and each call reads the chain as it
+  is at that moment. A client that wants one consistent answer pins the block of its first call
+  for the later ones, or starts again.
+- **The default budget.** It is chosen so that the most expensive default call the gas test can
+  build stays under a stated ceiling. Proposed ceiling: 10M gas (go-ethereum's default limit for
+  a read call is 50M; providers set their own). At about 35,000 gas per record that gives 256.
+  The contracts PR measures the real figure and sets the number.
 
 Listing details:
 
 - A folder is kept when `EdgeResolver.hasActiveEdge(folder, anchorSchema)` is true. That reader
   counts PINs as well as TAGs, while the lens listing is TAG-only. No any-account TAG-only reader
-  exists in the kernel, so Everyone accepts either.
-- A file row is kept when one of its newest `perItem` entries has an active edge. This check does
-  not look up the placement, so it is cheaper and slightly looser than the resolver: a listed row
-  can still resolve to `Nothing` or `Unknown` when opened. A row is not a promise.
-- Hiding: the lenses' tags count as today (ADR-0054). Everyone's voice is read on the folder
-  anchor, or on the file record found by the check above.
+  exists in the kernel, so Everyone accepts either. The folder phase takes only folder anchors
+  (`forSchema == 0`), so a visibility tag that someone puts on a file anchor cannot list that
+  file twice.
+- A file row is kept when the library finds a file in force at it. This is the same walk the
+  resolver uses, so at one block a listed row and a click on it agree.
+- Hiding follows rule 8. The lenses' tags count as today (ADR-0054). The records asked are the
+  row's anchor, each file record a lens has placed there (as today), and Everyone's file from
+  the walk above.
 - Without a filter, adding `everyone` to a list never removes a row. With a filter on,
   Everyone's voice counts, so it can hide one.
-- Files come from `EFSIndexer.getAnchorsBySchema` (newest first), with the same opaque cursor. A
-  call examines at most `perCall` rows and then returns what it has with a cursor, as the
-  existing walker does with its own budget.
-- No change to `DirectoryPage` or `FileSystemItem`.
+- Files come from `EFSIndexer.getAnchorsBySchema` (newest first), with the same opaque cursor.
+- **Budget.** A row is returned only once it is decided. When the budget runs out the page ends
+  early, possibly with no rows, and `nextCursor` holds the position inside the row being
+  examined, so the next call continues there. No row is dropped because a read stopped. That is
+  why `DirectoryPage` and `FileSystemItem` need no change and no "unknown" row state.
 
 ### 8.3 `EFSRouter` (new deployment)
 
 - **Reading the option.** A `lenses` option whose value is empty means everyone. The entry
   `everyone` (exact lower case) turns Everyone on and ends the list. Other entries parse as today;
   one that is not an address stays an account that matches nothing. One new refusal: if the list
-  ends in `everyone` and an earlier entry is not an address, the router answers 400 with the entry
-  named (rule 11). Lists without `everyone` behave exactly as today.
+  has `everyone` in it and an earlier entry is not an address, the router answers 400 with the
+  entry named (rule 11). Today's parser returns the zero address both for an entry it cannot read
+  and for a literal zero address, so it gains a way to tell them apart; a literal zero address is
+  readable and matches nothing. Entries past the 20th are ignored, as today (rule 12). Lists
+  without `everyone` behave exactly as today.
 - **No `lenses` option.** Unchanged: `[caller, system]`, or `[caller, address, system]` for an
   address container.
 - **Resolving.** `_findDataAtPath` walks the lenses as today, then calls the library with the
-  default look-ahead when Everyone is on. Intermediate-folder whiteout checks keep using the
+  default budget when Everyone is on. Intermediate-folder whiteout checks keep using the
   lenses only.
 - **Serving.** Mirror choice and content type use the winner as the attester. Nothing else changes.
 - **Next-chunk link.** When the file came from Everyone, the `web3-next-chunk` link carries
@@ -538,19 +638,32 @@ Lens state:
 Reads:
 
 - One helper, `resolveWinner(anchor, lensState)`, calls `EFSFileView.resolvePlacement`. It
-  replaces the three hand-written lens walks: `utils/efs/swarmDownload.ts` `readAuthorClaim`,
-  `MirrorsPanel.tsx` `resolveDataUID`, and the walk in `TagModal.tsx`. It passes the four outcomes
+  replaces the four hand-written lens walks: `utils/efs/swarmDownload.ts` `readAuthorClaim`,
+  `MirrorsPanel.tsx` `resolveDataUID`, the walk in `TagModal.tsx`, and `dataUIDMap` in
+  `FileBrowser.tsx` (lines ~1342–1400). It passes the four outcomes
   on, so the screen can tell "deleted by a lens" and "could not check everything" from "nothing
   here".
 - **Opening a file under Everyone:** resolve the winner first, then run today's single-lens path
   with the winner as the only lens (`utils/efs/fetchFileContent.ts`, the fingerprint check, the
-  mirrors panel). The download, the claim lookup and later chunks then all name the same author,
-  so the fingerprint code does not change.
-- `hooks/efs/useLensesDirectoryPage.ts` (line ~203), `FileBrowser.tsx` (lines ~1257, 1285, 1323)
-  and `TopicTree.tsx` (lines ~73–116): call `getDirectoryPageEveryone` when Everyone is in
-  effect, instead of returning early. The filter drawer's exclude tags are passed as today.
-- `FileBrowser.resolveTagSet` (the client's include and exclude tag logic): under Everyone it
-  also asks `newestTagFromAnyone` for the rows it is deciding.
+  mirrors panel). The download, the claim lookup and later chunks then all name the same author.
+  The fingerprint comparison itself does not change; only the account asked for the claim does.
+- `hooks/efs/useLensesDirectoryPage.ts` (line ~203), `FileBrowser.tsx` (lines ~1257 and 1323) and
+  `TopicTree.tsx` (lines ~73–116): call `getDirectoryPageEveryone` when Everyone is in effect,
+  instead of returning early. The grid passes the filter drawer's exclude tags as today.
+- `TopicTree` passes no exclude tags today, with or without lenses (a known gap in
+  `docs/FUTURE_WORK.md`), and with no lenses it calls the unscoped `getDirectoryPage`. Under
+  Everyone it passes the drawer's exclude tags. Otherwise the sidebar would show strangers'
+  folders that the grid hides.
+- The list walk in `FileBrowser.tsx` (line ~1285) is not switched. Lists stay lens-only in this
+  first step, so a blank list shows no lists.
+- Include filters ("show only items tagged X") are resolved in the client: the include effect in
+  `FileBrowser.tsx` (line ~505) builds the set of tagged records, and `dataUIDMap` finds each
+  row's file record. With a blank list both return nothing today, so an include filter would
+  show no files. Under Everyone each row's record comes from `resolveWinner`, and a row is
+  included when a lens has the tag (as today) or `EdgeResolver.hasActiveEdge(record, tag)` is
+  true (rule 8a).
+- Budgets: the Explorer passes zero, which is the view's default. On `Unknown`, or a listing page
+  that ended early, it continues from the returned cursor (section 5).
 - `FileBrowser.tsx` (lines ~555, 1354): remove the silent fallbacks to the connected wallet when
   the list is blank.
 - `hooks/efs/useItemOverview.ts` (line ~65): the guard that turns the Overview off for a blank
@@ -574,15 +687,20 @@ Today the Explorer fetches an `https://` mirror as soon as a file or a folder's 
 opened. The server learns the visitor's IP address and what they opened. Under Everyone that
 server is chosen by a stranger. James's rule covers every mode.
 
-- `utils/efs/fetchFileContent.ts` is the one gate. When the router answers with an `https://` or
-  `http://` mirror and the caller has not passed an approval for that host, it returns "needs
-  approval" with the host name and fetches nothing. Every caller (file preview, fullscreen
-  preview, Overview pane, download, fingerprint check) then shows the message and the Load button,
-  and calls again with the approval. A caller cannot forget the rule, because the fetch itself
-  refuses.
+- `utils/efs/fetchFileContent.ts` is the one gate. When the router answers with an `https://`
+  mirror and the caller has not passed an approval for that host, it returns "needs approval"
+  with the host name and fetches nothing. Every caller (file preview, fullscreen preview,
+  Overview pane, fingerprint check) then shows the message and the Load button, and calls again
+  with the approval. A caller cannot forget the rule, because the fetch itself refuses. Download
+  reuses the bytes already fetched, so it needs no gate of its own. Plain `http://` is never
+  fetched today and stays that way.
 - The approval is for one load. Remembering a host can come later.
-- IPFS, Arweave and Swarm mirrors keep loading through the configured gateway. `magnet:` has no
-  fetch today.
+- IPFS, Arweave and Swarm mirrors keep loading through the build's gateway. It is set when the
+  Explorer is built: `NEXT_PUBLIC_IPFS_GATEWAY` and `NEXT_PUBLIC_ARWEAVE_GATEWAY`
+  (`utils/efs/transports.ts`, defaulting to `dweb.link` and `arweave.net`) and
+  `NEXT_PUBLIC_SWARM_GATEWAY` (`utils/efs/swarmDownload.ts`, no default). A visitor cannot change
+  it today. A setting for the person's own gateway is proposed as a follow-up (section 11).
+  `magnet:` has no fetch today.
 - **Previewed HTML can also call out today.** The HTML preview frames in `FileBrowser.tsx` (lines
   ~2385 and ~2569) use `sandbox="allow-scripts"` with no content policy, so a page's own scripts
   and images can contact any server. They get the same kind of content policy `PdfJsFrame.tsx`
@@ -600,16 +718,22 @@ This part needs no contract and can ship before the rest.
 - `fromEveryone` lets an app mark files that no chosen lens vouched for. `outcome` keeps a
   deletion by a lens (`WhitedOut`) and a walk that ran out (`Unknown`, with `nextCursor`) apart
   from "nothing here".
-- The caller chooses `perItem` and `perCall`; zero means the view's defaults. A read costs what
-  the caller asks for, so batches of Everyone reads in one multicall must be sized with that in
-  mind.
+- The caller chooses the budget; zero means the view's default. A call opens at most `budget`
+  records, and the worst case is about 35,000 gas per record (section 7; the contracts PR
+  replaces this with its measured figure). Size a multicall batch by the sum of its budgets.
+- A walk continued from a cursor does not see records saved after it began, and each call reads
+  the chain as it is at that moment. Pin the block of the first call for the later ones, or
+  start again.
 - `placementUID` is the record to cite for where an answer came from. Do not rebuild the winner
   from kernel readers in TypeScript (section 6.1 B).
-- A row in an Everyone listing may resolve to `Nothing` or `Unknown` when opened.
+- At one block, a file row in an Everyone listing and `resolvePlacement` on it agree.
+- Under rule 8a there is no tag reader to add: Everyone's voice on a tag is
+  `EdgeResolver.hasActiveEdge(item, tagDefinition)`.
 - `everyoneReaderVersion()` tells the SDK whether a deployment's view can read Everyone. Against
   an older view a blank list should be a clear "this deployment cannot read Everyone" error.
 - Fetching later chunks under Everyone must use the winner's address as the lens (section 8.3).
 - The SDK should apply the same outside-server rule (section 8.5) or leave the fetch to the app.
+  The SDK dev points to its existing `allowHosts` option as the place for it.
 
 ### 8.7 Documents
 
@@ -653,32 +777,45 @@ Contracts:
   exception (an old record put back does not move up; a new record does).
 - Rule 5: the author's own placement is found first; a placement by a non-author is found; a file
   linked into many other paths is found.
-- Look-ahead: a walk that runs out answers `Unknown` with a cursor; continuing from the cursor
-  reaches the same answer as one long walk; reaching the start answers `Nothing`; `complete` is
-  false only in the case of section 8.1, step 5.
-- A junk TAG whose definition is the path must not win or break the walk.
+- Budget: a walk that runs out answers `Unknown` with a cursor; continuing from the cursor
+  reaches the same answer as one long walk, including when the budget ends inside one file's
+  placement records; reaching the start answers `Nothing`; no call opens more records than its
+  budget.
+- **Worst-case gas:** a test builds the most expensive state per record it can (live entries
+  whose author check misses, files with long placement lists) and asserts that a default-budget
+  call stays under the ceiling. Its gas per record goes into the SDK notes (section 8.6).
+- Entries that must not win or break the walk: a junk TAG whose definition is the path, a PIN to
+  a record of another schema, and an address target.
+- A continuation runs the lens walk again: a cursor cannot skip a lens's file or a whiteout.
 - A winner with no mirror serves nothing and does not fall through.
-- Tags: untagged; newest tag +1 hides; a newer −1 shows; a tag buried beyond the look-ahead counts
-  as tagged; a lens's tag still hides whatever Everyone's voice says.
+- Tags (rule 8a): an untagged item shows; a tag from anyone hides it, whatever its number;
+  removing the tag shows it again; a busy folder costs the same one read; a lens's tag is still
+  judged by its number; every voice is asked about the anchor, the lenses' files and Everyone's
+  file.
 - Router: no option, blank, `everyone`, account then `everyone`, entries after `everyone`, an
-  unreadable entry alone (must not widen), an unreadable entry before `everyone` (400), 21 entries,
-  address containers, the two not-found bodies.
+  unreadable entry alone (must not widen), an unreadable entry before `everyone` (400), a literal
+  zero address before `everyone` (served), `everyone` as the 21st entry (ignored), address
+  containers, the two not-found bodies.
 - Router chunks: a multi-chunk file under Everyone; the next-chunk link names the winner; a newer
   file between chunk requests does not change the file being served.
 - Whiteout above `everyone` ends the search; a blank list ignores whiteouts.
 - `resolvePlacement`: each of the four outcomes; `placementUID` is the winner's active PIN;
-  `everyoneReaderVersion()` is 1; zero numbers mean `everyoneDefaults()`.
+  `everyoneReaderVersion()` is 1; a zero budget means `everyoneDefaultBudget()`; 20 accounts with
+  `thenEveryone` is refused.
 - **Agreement:** for generated states, `EFSRouter` and `EFSFileView.resolvePlacement` name the
-  same file and author, and `getFilesAtPath(anchor, [])` lists that file first.
+  same file and author, `getFilesAtPath(anchor, [])` lists that file first, and every file row
+  of an Everyone listing resolves to `Found`.
 - Listings: blank on each listing function; without a filter a mixed list never lists less than
-  its lenses alone; paging to the end without repeats; gas tests for the default numbers.
-- A read-only check against live Sepolia for every reader in 8.1, including the tag reader.
+  its lenses alone; paging to the end without repeats, including pages that end inside a row; a
+  tagged file anchor is not listed as a folder; gas tests for the default budget.
+- A read-only check against live Sepolia for every reader in 8.1.
 - Contract size test for the router and the view.
 
 Explorer:
 
 - Unit tests for the lens state (blank, `everyone`, unreadable), `resolveWinner`, the name order,
-  and the hooks.
+  the hooks, an include filter under Everyone, the sidebar's exclude tags, and the fallback on a
+  chain whose view has no `everyoneReaderVersion()`.
 - The outside-server gate: no request leaves before the click, for a file, a `README.md` and a
   download; the HTML frame cannot reach the network.
 - The preview on a local chain with two wallets placing different files at one path, with
@@ -711,18 +848,29 @@ Sepolia when ready.
 
 1. **No lens option at all.** Keep today's default, so only a blank list or `everyone` means
    everyone (A, recommended), or make "no option" mean everyone too (B)? See 6.5.
+2. **Which tags hide under Everyone.** Any tag of that name from anyone (rule 8a, drafted and
+   recommended), or only the newest one, judged by its number (rule 8b)? James's "first data we
+   find wins" reads most naturally as 8b, and the first two drafts had it. Two reviews changed
+   the recommendation: under 8b whoever uploads a thing can cancel a flag on it (PM), and 8b
+   needs a scan that slows down as a folder gets busy (builder's check). See 6.4.
+3. **IPFS, Arweave and Swarm gateways.** James's rule assumed a person can choose their own node.
+   In the Explorer today the gateway is fixed when the site is built, and the IPFS and Arweave
+   defaults are public gateways. Proposed: leave them loading in this step, because a file's
+   author cannot choose the host, and add a "my gateway" setting as a follow-up. The alternative
+   is to put public-gateway loads behind the same click until that setting exists.
 
 **Calls made here that James can overrule:**
 
-- Everyone's voice on a tag is the newest tag from anyone, and "could not tell" counts as tagged
-  (rule 8).
-- Redirects, sorts, list editions and names for things other than addresses stay lens-only in
-  this first step.
-- The default numbers (32 and 256), and no option in a link to change them yet.
+- Redirects, sorts, lists and their editions, and names for things other than addresses stay
+  lens-only in this first step.
+- The default budget (256 records, tested against a 10M gas ceiling), and no option in a link to
+  change it yet.
+- A listing decides each file row with the full walk, so a listed row and a click agree. It
+  costs about twice the looser check.
 - Previewed HTML loses network access (section 8.5).
 - The outside-server approval is for one load and is not remembered.
 - A one-line notice and no click-through.
-- The router refuses a list ending in `everyone` that has an unreadable entry.
+- The router refuses a list with `everyone` in it that has an unreadable entry before it.
 - "Other versions at this path" as a second step.
 - Closing #69.
 
@@ -731,16 +879,20 @@ Sepolia when ready.
 James's longer plan is a browsable public view of the whole database with community moderation:
 tags carry a signed number, so many accounts can say yes or no, and a client can use the count or
 an average. He also recalls designing an on-chain count of positive and negative tags with a
-running average. That is not in the live v1 kernel: it keeps each account's own tag and number,
-and whether anyone has an active edge on an item, but no count of yes and no across accounts. A
-search of the planning vault's
-designs, brainstorms and decisions log did not find that note; his v2 ruling T-4 (signed number,
-the sign is the stance) and ADR-0041 ("vote weight") are the nearest records.
+running average. The PM traced it. The count is in the v2 tag design: for each place and thing,
+the v2 index keeps its authors and how many of them currently say yes (planning
+`Reviews/2026-11-25-tag-model-spec.md`, "Counts"). No running average has been designed; the v2
+discussion leaves "the first, an average, a count of taggers" to the app
+(`Reviews/2026-11-25-tag-discussion-round-3.md`). v1 has neither. Its kernel keeps each account's
+own tag and number, and whether anyone has an active edge on an item, and its spec leaves
+aggregation to indexers and clients (`specs/02-Data-Models-and-Schemas.md`, Tags).
 
 What this design does so that mode can come later without breaking anything:
 
-- `everyone` has one fixed meaning: newest from anyone. A crowd mode gets its own word, so no
-  existing link changes meaning.
+- `everyone` keeps the meaning given in section 4. A crowd mode gets its own word, so no existing
+  link changes meaning.
+- Rule 8a reads no numbers from strangers. When a count by sign exists, the crowd mode can read
+  them properly, and nothing stored today has to change.
 - The view returns facts (who, when, which number). Deciding what to show stays in the client's
   filter, where a new rule needs no redeploy.
 - The readers are in redeployable contracts. A kernel count, if added, is a separate upgrade
@@ -762,7 +914,8 @@ Ideas recorded for that work, none decided:
   just unwanted.
 - **Names:** a first-come EFS name invites squatting and lookalike characters; icons (ENS avatar,
   EFS picture, generated icon) follow the same order as names.
-- Smaller: remember an approved host; a look-ahead option in links; stable link names (ADR-0060).
+- Smaller: remember an approved host; a "my gateway" setting; a budget option in links; stable
+  link names (ADR-0060).
 
 Prior art worth reading before that design (pointers from memory, not checked against sources):
 Bluesky's labelers and "stackable moderation"; Masnick's "Protocols, Not Platforms"; filter lists
@@ -774,9 +927,12 @@ curation (token-curated registries, Kleros Curate); Douceur, "The Sybil Attack" 
 ## 13. Left to the builder
 
 - Library and function names, and how the library is shared between the two contracts.
-- Whether the two numbers travel as two arguments or one small struct.
+- How many entries a walk reads from a list at a time.
 - How the Everyone listing reuses the two-phase walker and cursor in `EFSFileView`.
-- The cursor's encoding for `resolvePlacement` and for a blank-list `getFilesAtPath`.
+- The cursor's encoding for `resolvePlacement`, for a blank-list `getFilesAtPath`, and for a
+  position inside a listing row.
+- How the router's parser reports an entry it could not read.
+- How many times the Explorer continues on its own before it offers "Look further".
 - Exact control layout and wording in the lens popover and the Load message, within section 5.
 - How a self-given name is marked on screen.
 - Whether the Explorer keeps the previous lens list to restore after View everyone, or returns to
@@ -785,14 +941,19 @@ curation (token-curated registries, Kleros Curate); Douceur, "The Sybil Attack" 
 ## 14. Limits and risks
 
 - Everyone is unfiltered by lenses. Anyone can make their file the newest at any path with one
-  upload, and anyone can put the newest tag on any item. That is the feature; the notice says so,
-  `fromEveryone` lets apps mark it, and filters and lenses are the defence.
+  upload. That is the feature; the notice says so, `fromEveryone` lets apps mark it, and filters
+  and lenses are the defence.
+- Under rule 8a anyone can hide any item from the filtered Everyone view with one tag, and only
+  that account can undo it. A viewer can switch the filter off or use a list without `everyone`.
 - Under Everyone the top of a popular path belongs to whoever wrote last. "Other versions" is the
   way back until the public mode exists.
 - An old record put back does not return to the top (rule 4).
-- With enough attestations an account can make a read spend its look-ahead before reaching the
-  real file, or bury a tag (section 8.1). A reader can look further; a new save or tag fixes it.
-- A listed row can resolve to nothing in rare cases (section 8.2).
+- With enough attestations (256 at the proposed default) an account can make a default read of
+  one path answer "unknown" (section 8.1). A caller continues from the cursor. A plain link
+  cannot, and shows a not-found message until a new save goes in front.
+- A walk continued from a cursor does not see what was saved after it began (section 8.2).
 - A self-given name can imitate someone else's. It is marked as self-given and never outranks ENS.
-- The numbers in section 7 come from a local chain; the gas tests in the contracts PR are the real
-  gate. The tag reader has not been run against live Sepolia yet.
+- IPFS and Arweave files load through a gateway fixed when the Explorer is built, which by
+  default is a public one (rule 14).
+- The numbers in section 7 come from a local chain and from a probe written before the one-budget
+  rule. The gas tests in the contracts PR are the real gate.
