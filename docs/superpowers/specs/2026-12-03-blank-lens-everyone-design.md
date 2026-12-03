@@ -563,7 +563,8 @@ What they mean:
 
 **The vote counter (third probe run).** A copy of `EdgeResolver` with the call added, and a
 minimal counter behind a transparent proxy, were run next to the unchanged contracts on a local
-chain. Gas is the whole transaction, from its receipt.
+chain. Gas is the whole transaction, from its receipt. **The local chain uses the older storage
+prices (a new slot costs 22,100 gas). Sepolia does not; see below the table.**
 
 | Case                                                        | Today     | With the counter | Added  |
 | ----------------------------------------------------------- | --------- | ---------------- | ------ |
@@ -583,11 +584,21 @@ chain. Gas is the whole transaction, from its receipt.
   is already loaded.
 - An upload pays it once per visibility tag it writes: one for each folder the account has not
   tagged before. The rows above are that step of an upload on its own.
-- Where the newer storage prices of EIP-8037 apply, a first vote would add about 123,000 and a
-  later vote about 25,000. This is worked out from the price table and not measured. The tag
-  write itself grows by much more there, because it creates many new slots of its own.
-- Catch-up costs about 30,500 gas for each TAG record on the item, whatever its tag name. A
-  call capped at 16.7M gas covers about 500 records.
+- **Sepolia already runs the newer storage prices** (Glamsterdam, EIP-8037, live there since
+  2026-10-06; recorded in the v2 contracts repo, `docs/GAS-SCHEDULES.md`). A new storage slot
+  costs about 110,020 gas there and a rewrite 12,100. So on Sepolia today every write in the
+  table costs several times more. A read-only estimate against live Sepolia (block 12,265,844,
+  nothing sent) gives about 4.73M gas for a first tag by a new account on a file record, and
+  about 3.91M for one visibility tag on an existing folder. An estimate is the gas limit a
+  sender needs, a little above the gas used.
+- On Sepolia's prices the counter adds about 123,000 gas to a first vote and about 25,000 to a
+  later one. These two figures are worked out from the price table and not measured. They are
+  about 2.6% and under 1% of the write.
+- The reads in this design (the Everyone walk, `votes`, `tagVerdict`) cost the same on both
+  price tables.
+- Catch-up costs about 30,500 gas for each TAG record on the item, whatever its tag name. That
+  is nearly all reads, so it holds on Sepolia too. A call capped at 16.7M gas covers about 500
+  records.
 - Size: the call adds 436 bytes to `EdgeResolver` (12,023 to 12,459 of 24,576). The probe's
   counter is 4,316 bytes.
 - The same run checked the counting itself against a hand count: a change of side, the removal
@@ -1110,6 +1121,9 @@ Contracts:
   listings read before and after and found identical.
 - Gas for a tag and a removal with the counter against the same without it, including the first
   vote on a pair; contract size for `EdgeResolver`.
+- The same writes priced on Sepolia's rules before the Sepolia step: on a chain that runs the
+  Glamsterdam prices, or by a read-only estimate against Sepolia with the new code placed by a
+  state override. Nothing is sent.
 - Router: no option, blank, `everyone`, account then `everyone`, entries after `everyone`, an
   unreadable entry alone (must not widen), an unreadable entry before `everyone` (400), a literal
   zero address before `everyone` (served), `everyone` as the 21st entry (ignored), address
@@ -1318,7 +1332,17 @@ curation (token-curated registries, Kleros Curate); Douceur, "The Sybil Attack" 
 - A fault in the counter stops every tag and tag removal until the Safe replaces its code
   (section 8.9). Pins are not affected.
 - Every tag costs more gas than today: about 2% more for a vote and about 3.5% more for the
-  first vote on an item and tag name, measured in a probe (section 7).
+  first vote on an item and tag name, measured in a probe on the older prices (section 7). On
+  Sepolia's prices the share is about the same or smaller, worked out and not measured.
+- **A vote is a full tag write, and v1's tag write is heavy.** It costs about 1.0M to 1.3M gas
+  on the older prices and about 4.7M on Sepolia today, with or without the counter. A lighter
+  way to vote is not part of this work.
+- **Uploads on Sepolia since its price change are not known to have been tried.** A new slot
+  has cost five times as much there since 2026-10-06, so an upload into new folders costs
+  several times what it did. The Explorer's upload sets no fixed gas limit and takes the
+  wallet's estimate, which is the right behaviour. Whether a large upload still fits one
+  transaction there has not been checked. It should be tried before anyone relies on it, and it
+  matters for the devnet only if the devnet runs the same prices.
 - Tags from before the counter are not counted until someone runs the catch-up for that item.
   Until then any old tag of that name applies, whatever its number. An item with a very long tag
   list can have its catch-up delayed by someone who keeps changing a vote; each delay costs them
