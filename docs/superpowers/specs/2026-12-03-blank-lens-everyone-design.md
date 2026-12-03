@@ -250,7 +250,7 @@ On gateways and plain links:
      resolves there (each lens's file, as today, and Everyone's file).
    - What people see: the two counts and the share of yes ("57% of 7 say nsfw"). The average of
      the numbers is kept and shown too, but it never decides anything, because one very large
-     number would outweigh many small ones.
+     number would outweigh many small ones, and apps differ in the size of number they write.
 9. **The folder Overview follows the same rules.** It is a pane that shows the folder's
    `README.md`. It resolves that file through the same lens list as a click on the file would, so
    under Everyone it shows the newest `README.md` from anyone.
@@ -864,7 +864,11 @@ ships with the rest (section 10).
   (section 8.9). Do not rebuild rule 8 in TypeScript. When `counted` is false the numbers are
   not ready for that item and tag, and must not be shown as zero.
 - A vote is a TAG with a number. The Explorer's Apply and Not apply write +65,535 and −65,535.
-  The SDK's tag write needs to take a number if it does not already.
+  The SDK's tag write already takes a number and writes +1 when the caller gives none (SDK dev's
+  report), so votes need no new write path. The two scales count the same in `yes` and `no`;
+  only the total and the average differ (section 8.9).
+- The counter cuts numbers outside −65,536…65,535 without saying so. The SDK warns or refuses
+  before sending one.
 - With no lens option, the router and the Explorer now default to today's accounts and then
   everyone (rule 15, open). The SDK's own default list stays the SDK's design.
 - `everyoneReaderVersion()` tells the SDK whether a deployment's view can read Everyone. Against
@@ -954,6 +958,15 @@ Working name `TagVotes`.
 
 The slot holds two 64-bit counts and a 96-bit total. The total cannot overflow, because every
 number is cut to the range before it is added.
+
+**The cut is silent.** A tag with a number outside −65,536…65,535 is accepted and keeps its
+number; only the counter's total uses the cut value. A client that writes tags should warn or
+refuse before sending such a number (the SDK will).
+
+**Only the two counts compare across apps.** Apps choose the size of the numbers they write: the
+Explorer writes +65,535 or −65,535, and an SDK app that gives no number writes +1. A yes is a
+yes either way, so `yes` and `no` mean the same everywhere. The total and the average depend on
+which app each voter used, so they are advisory.
 
 **What it answers.** `votes(item, tagDefinition)` → `(counted, yes, no, total)`. One call and one
 storage read, however many accounts voted. The share of yes is `yes ÷ (yes + no)` and the average
@@ -1160,6 +1173,8 @@ is superseded; a setting for the person's own gateways is separate work.
   yet.
 - Apply and Not apply write +65,535 and −65,535. Numbers are cut to −65,536…65,535 before they
   enter the total.
+- Only the yes and no counts compare across apps. The total and the average depend on the size
+  of number each app writes, so they are advisory (section 8.9).
 - A failed count fails the tag, so a faulty counter stops tagging until the Safe fixes it. The
   other choice lets counts drift (section 8.9).
 - Every TAG is a vote, including the folder-visibility tags an upload writes.
