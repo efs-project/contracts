@@ -1,25 +1,14 @@
-# Swarm in EFS v1 — Explorer runbook
+# Swarm in EFS v1 — Explorer configuration
 
-How to run and check Swarm files in the v1 Explorer (`packages/nextjs`), on a fork
-today and on live Sepolia later. Behaviour is specified in
+**The runbook is in the v1 SDK:**
+[`efs-project/sdk` → `scripts/swarm-trial/RUNBOOK.md`](https://github.com/efs-project/sdk/blob/main/scripts/swarm-trial/RUNBOOK.md).
+It covers the fork and mock-Bee harness, writing the trial files, the SDK and
+Explorer read-backs, and the steps a later live run needs. This page holds only
+what is specific to the v1 Explorer (`packages/nextjs`). Behaviour is specified in
 [`specs/overview.md`](../specs/overview.md) ("Fingerprint checks" and "Swarm in the
-v1 Explorer"); the reasoning is in [`docs/decisions.md`](./decisions.md)
-(2026-12-01). The SDK side (writing the trial files, the mock Bee harness and the
-SDK read-back) lives with the v1 SDK (`efs-project/sdk` PR #10).
+v1 Explorer"); the reasoning is in [`docs/decisions.md`](./decisions.md) (2026-12-01).
 
-## Two tiers
-
-| Tier | Mirror                                                                     | Needs                                      |
-| ---- | -------------------------------------------------------------------------- | ------------------------------------------ |
-| (a)  | `https://<bee-gateway>/bzz/<root>/` under the existing `/transports/https` | nothing new on chain                       |
-| (b)  | native `bzz://<root>/`                                                     | a `/transports/swarm` anchor on that chain |
-
-Live Sepolia (checked 2026-12-01) has `/transports/https` but **no**
-`/transports/swarm`. Any attester can create it (EFSIndexer only checks the name,
-the parent, depth and a duplicate), but the name is then permanent and shared, so
-creating it on a live chain is the owner's decision, not a dev step.
-
-## Build the Explorer
+## Build or run the Explorer
 
 ```bash
 cd packages/nextjs
@@ -32,46 +21,48 @@ NEXT_PUBLIC_SWARM_GATEWAY=https://api.gateway.ethswarm.org yarn build
 - A local Bee or test mock on plain http also needs
   `NEXT_PUBLIC_SWARM_GATEWAY_ALLOW_LOCAL_HTTP=1` and must be on
   `localhost`/`127.0.0.1`/`[::1]`. Never set that for a public build.
-- Without the variable, Swarm files show "isn't set up to open Swarm files"; tier
-  (a) HTTPS-gateway files still preview and verify.
+- Without the variable, Swarm files show "isn't set up to open Swarm files";
+  HTTPS-gateway mirrors still preview and verify.
+- `NEXT_PUBLIC_*` values are compiled in: after changing one in `.env.local`, a
+  dev server needs a hard reload; a static export needs a rebuild.
 
-## Check on a fork (what passed on 2026-12-01)
+**Against a Sepolia fork** (the SDK harness's anvil), put these in
+`packages/nextjs/.env.local` and run `yarn dev`:
 
-1. `yarn preview` (local Sepolia fork, deploy, Next.js). If the views in
-   `deployedContracts.ts` (31337) don't match where the deploy put them, point the
-   local entries at the logged addresses for the session and restore the file after.
-2. Attest test files directly (the Explorer and SDK both can): a DATA, a
-   `contentType` and `contentHash` PROPERTY, the mirror(s), a placement PIN, and a
-   visibility TAG on the folder. For tier (b), first create `/transports/swarm` on
-   the fork.
-3. Open `/#/<folder>/<file>?lenses=<writer>` and expect:
+```bash
+NEXT_PUBLIC_TARGET_CHAIN=sepolia
+NEXT_PUBLIC_SEPOLIA_RPC_URL=http://127.0.0.1:8565
+NEXT_PUBLIC_SWARM_GATEWAY=<Bee API origin, or the mock Bee>
+NEXT_PUBLIC_SWARM_GATEWAY_ALLOW_LOCAL_HTTP=1   # only for a localhost mock
+```
 
-   | Case                       | Expected                                                                        |
-   | -------------------------- | ------------------------------------------------------------------------------- |
-   | tier (a), right hash       | badges **HTTPS** + **Fingerprint matches**, preview                             |
-   | tier (a), wrong hash       | **Not shown** — "doesn't match the fingerprint…"                                |
-   | tier (a), legacy `0x` hash | **HTTPS** + **Not checked**, preview                                            |
-   | tier (b), right hash       | fetched and checked automatically, **Swarm** + **Fingerprint matches**, preview |
-   | tier (b), wrong hash       | "Not shown. The copy from <host> doesn't match…", **Try again**                 |
-   | tier (b), no hash          | notice + **Download without checking** (saves `application/octet-stream`)       |
-   | tier (b), unreadable hash  | notice, nothing fetched                                                         |
-   | both mirrors               | the author's newest of `https`/`bzz` serves (same router tier)                  |
+Then open `http://localhost:3000/#sep/<folder>/<file>`. The curator is in the
+default lenses; otherwise add `?lenses=<writer>`.
 
-4. Writes: **+ Add → File → Paste Link**, paste `bzz://<root>/`. Expect "Detected:
-   Swarm" (or, without `/transports/swarm`, "This network isn't set up for Swarm
-   links yet"). **Fetch Info** fills the size and fingerprint from the gateway copy;
-   set the content type, **Create**, then open the file under the writer's lens.
-   A 128-hex key-shaped link is refused as you type.
+## What the Explorer should show
 
-## Live Sepolia, when approved
+| Case                              | Expected                                                                        |
+| --------------------------------- | ------------------------------------------------------------------------------- |
+| HTTPS gateway mirror, right hash  | badges **HTTPS** + **Fingerprint matches**, preview                             |
+| HTTPS gateway mirror, wrong bytes | **Not shown** — "doesn't match the fingerprint…"                                |
+| HTTPS mirror, legacy `0x` hash    | **HTTPS** + **Not checked**, preview                                            |
+| `bzz://` root, right hash         | fetched and checked automatically, **Swarm** + **Fingerprint matches**, preview |
+| `bzz://` root, wrong bytes        | "Not shown. The copy from <host> doesn't match…", **Try again**                 |
+| `bzz://` root, no hash            | notice + **Download without checking** (saves `application/octet-stream`)       |
+| `bzz://` root, unreadable hash    | notice, nothing fetched                                                         |
+| both mirrors                      | the author's newest of `https`/`bzz` serves (same router tier)                  |
 
-Decisions first: whether to create `/transports/swarm` (name, attesting account)
-and which account writes the trial files (the curator `0x11CbE1b6…9912` shows in
-the Explorer's default lens). Then:
+**Writes:** **+ Add → File → Paste Link**, then paste `bzz://<root>/`. Expect
+"Detected: Swarm", or, without `/transports/swarm` on that chain, "This network
+isn't set up for Swarm links yet". Live Sepolia has no `/transports/swarm`
+(checked 2026-12-01); any attester can create it, but the name is then permanent
+and shared, so creating it there is the owner's decision, not a dev step. An
+`https://<gateway>/bzz/<root>/` mirror needs no new anchor. **Fetch Info** fills
+the size and fingerprint from the gateway copy; set the content type and press
+**Create**. A link that may
+carry a Swarm key is refused as you type. Nothing in the Explorer writes to chain
+unless a person presses Create.
 
-1. Upload the files to Swarm and record each public root and sha2-256 `contentHash`.
-2. Write the files with the SDK's reviewed plan (tier (a) works with no anchor).
-3. Build the Explorer with `NEXT_PUBLIC_SWARM_GATEWAY` and run step 3 above against
-   `/#sep/<folder>/<file>`; keep a deliberately wrong-hash check local only.
-
-Nothing in the Explorer writes to chain unless a person presses Create.
+The Explorer reads only public roots (`bzz://<64 hex>/`). A pathed
+`bzz://<ref>/<path>` mirror shows "can't open" in the Explorer, though the SDK
+reads it.
