@@ -510,6 +510,96 @@ test("mirrorKind sends Swarm links (however disguised) to the fail-closed policy
   assert.equal(policy.mirrorKind(`https://api.gateway.ethswarm.org/bzz/${ref}/`), "http");
 });
 
+// ── The shared key rule (sdk containsSwarmKey, ADR-0022; vectors from sdk PR #12). ──
+
+{
+  const { containsSwarmKey, mirrorDisplay: display, mirrorWriteProblem: writeProblem } = policy;
+  const REF = "ab".repeat(32);
+  const KEY = "cd".repeat(32);
+  const hexBytes = (hex: string) => hex.replace(/(..)/g, "%$1"); // 64 binary bytes, escaped
+  const percentEscape = (s: string) => [...s].map(c => `%${c.charCodeAt(0).toString(16).padStart(2, "0")}`).join("");
+  const fullWidth = (s: string) => [...s].map(c => String.fromCharCode(c.charCodeAt(0) + 0xfee0)).join("");
+
+  const KEYS = [
+    `bzz://${REF}${KEY}`,
+    `bzz://${REF}${KEY}/file`,
+    `bzz://0x${REF}${KEY}`,
+    `bzz://${REF.toUpperCase()}${KEY}`,
+    `bzz://x.${REF}${KEY}.eth/`,
+    `bzz://${REF}-${KEY}/`,
+    `bzz-raw://${REF}${KEY}`,
+    `swarm://${REF}${KEY}`,
+    `https://api.gateway.ethswarm.org/bzz/${REF}${KEY}/`,
+    `https://gw.example/bytes/${REF}${KEY}`,
+    `https://gw.example/bzz/${REF}%63%64%63%64${KEY.slice(4)}/`,
+    `https://${REF}${KEY}.bzz.limo/`,
+    `https://gw.example/read?ref=${REF}${KEY}`,
+    `https://gw.example/feeds/${REF}${KEY}`,
+    `https://x.example/sha512/${KEY}${KEY}`, // deliberately broad
+    // A URL parser deletes tab/LF/CR, so these are fetched as …/bzz/<128 hex>/.
+    `https://gw.example/bzz/${REF}\n${KEY}/`,
+    `https://gw.example/bzz/${REF}\t${KEY}/`,
+    `https://gw.example/bzz/${REF}\r\n${KEY}/`,
+    // The key as its 64 raw bytes (not UTF-8 text): each escape counts as two hex digits.
+    `https://gw.example/bzz/${hexBytes(REF + KEY)}/`,
+    // A non-ASCII character between the halves joins them (it is no separator).
+    `https://gw.example/bzz/${REF}%C3%A9${KEY}/`,
+    // Double encoding decodes once to `%61…` text: two hex digits per character.
+    `https://gw.example/bzz/${encodeURIComponent(percentEscape(REF + KEY))}/`,
+    // Full-width hex in a host label: IDNA maps it to ASCII hex.
+    `https://${fullWidth(REF + KEY)}.gw.example/`,
+    // A fully escaped key, with or without a malformed escape nearby.
+    ...["", "a%zz", "%", "%G1"].map(tail => `https://gw.example/bzz/${percentEscape(REF + KEY)}/${tail}`),
+  ];
+  const NOT_KEYS = [
+    `bzz://${REF}/`,
+    `https://bee.example/bzz/${REF}/`,
+    `https://x.example/${REF}/${KEY}`,
+    `data:,${REF}${KEY}`,
+    // Escaped Unicode whitespace splits tokens exactly as decodeURIComponent would.
+    `https://gw.example/bzz/${REF}%C2%A0${KEY}/`,
+    // An escaped non-ASCII name is not hex, even beside a malformed escape.
+    ...["", "a%zz"].map(tail => `https://gw.example/docs/${encodeURIComponent("日本語のファイル名".repeat(6))}${tail}`),
+  ];
+
+  test("containsSwarmKey matches the SDK rule on the shared vectors", () => {
+    for (const uri of KEYS) assert.equal(containsSwarmKey(uri), true, JSON.stringify(uri));
+    for (const uri of NOT_KEYS) assert.equal(containsSwarmKey(uri), false, JSON.stringify(uri));
+  });
+
+  test("a key-bearing mirror is never shown, linked or written; a public one is", () => {
+    for (const uri of KEYS) {
+      const shown = display(uri);
+      assert.equal(shown.hidden, true, JSON.stringify(uri));
+      assert.ok(!shown.label.includes(KEY.slice(0, 16)), JSON.stringify(uri));
+      assert.ok(writeProblem(uri), JSON.stringify(uri));
+    }
+    assert.deepEqual(display(`bzz://${REF}/`), { label: `bzz://${REF}/`, hidden: false, swarm: true });
+    assert.equal(writeProblem(`bzz://${REF}/`), null);
+    assert.equal(display(`data:,${REF}${KEY}`).hidden, false); // data: is the file, not a locator
+  });
+
+  test("each step of the rule is pinned: line-break join, trim, and the Explorer's stripped-copy scan", () => {
+    // No scheme, so no parsed `href` form: only deleting the line break joins the halves.
+    assert.equal(containsSwarmKey(`gw.example/bzz/${REF}\n${KEY}`), true);
+    // The `data:` exemption applies after trimming.
+    assert.equal(containsSwarmKey(` data:,${REF}${KEY}`), false);
+    // A vertical tab splits a token for the SDK rule, but the Explorer also scans a copy with
+    // controls stripped, so it hides and refuses this too (stricter than the SDK, never looser).
+    const vt = `https://gw.example/bzz/${REF}\u000b${KEY}/`;
+    assert.equal(containsSwarmKey(vt), false);
+    assert.equal(display(vt).hidden, true);
+    assert.ok(writeProblem(vt));
+  });
+
+  test("a mirror with a tab or line break is hidden and refused (stored ≠ fetched)", () => {
+    for (const uri of ["https://gw.example/a\nb", "https://gw.example/a\tb", "ipfs://bafy\rx"]) {
+      assert.equal(display(uri).hidden, true, JSON.stringify(uri));
+      assert.match(writeProblem(uri) ?? "", /tab or line break/, JSON.stringify(uri));
+    }
+  });
+}
+
 test("lookupAuthorClaim is checkMirrorBytes without the bytes, so it can start before the download ends", async () => {
   const { lookupAuthorClaim, outcomeOf } = policy;
   const s = SCHEMES[0];
