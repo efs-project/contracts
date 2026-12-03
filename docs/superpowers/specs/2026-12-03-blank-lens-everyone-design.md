@@ -217,11 +217,11 @@ On deploying:
     the same default, because a link cannot carry a choice.
 14. **Outside servers.** In every mode, nothing is fetched from a server that a file's author
     chose (an `https://` mirror) until the person clicks a button that names the host. IPFS,
-    Arweave and Swarm files keep loading through the Explorer's gateway, which a file's author
-    cannot choose. Today that gateway is fixed when the Explorer is built, and for IPFS and
-    Arweave it is a public gateway (`dweb.link`, `arweave.net`) unless the build sets its own. A
-    visitor cannot yet pick their own. Whether that is enough for now is open for James
-    (section 11).
+    Arweave and Swarm files load through a gateway, which a file's author cannot choose. But
+    today that gateway is fixed when the Explorer is built, and for IPFS and Arweave it is a
+    public one (`dweb.link`, `arweave.net`) unless the build sets its own. A visitor cannot yet
+    pick their own. So this draft asks once for each gateway host, naming it, and remembers the
+    answer on the device. Whether to ask at all is open for James (section 11).
 
 **Still lens-only in this first step:** redirects, sorts, lists and their editions, and names for
 things other than addresses. Each needs its own "newest from anyone" reader and none blocks
@@ -699,8 +699,10 @@ server is chosen by a stranger. James's rule covers every mode.
   Explorer is built: `NEXT_PUBLIC_IPFS_GATEWAY` and `NEXT_PUBLIC_ARWEAVE_GATEWAY`
   (`utils/efs/transports.ts`, defaulting to `dweb.link` and `arweave.net`) and
   `NEXT_PUBLIC_SWARM_GATEWAY` (`utils/efs/swarmDownload.ts`, no default). A visitor cannot change
-  it today. A setting for the person's own gateway is proposed as a follow-up (section 11).
-  `magnet:` has no fetch today.
+  it today. So the same gate asks once per gateway host before the first load through it, for
+  example "IPFS files load through dweb.link, which sees your IP address and which file you
+  open. [Use dweb.link]". The answer is remembered on this device. A setting for the person's
+  own gateway is the follow-up (section 11). `magnet:` has no fetch today.
 - **Previewed HTML can also call out today.** The HTML preview frames in `FileBrowser.tsx` (lines
   ~2385 and ~2569) use `sandbox="allow-scripts"` with no content policy, so a page's own scripts
   and images can contact any server. They get the same kind of content policy `PdfJsFrame.tsx`
@@ -819,7 +821,8 @@ Explorer:
   the hooks, an include filter under Everyone, the sidebar's exclude tags, and the fallback on a
   chain whose view has no `everyoneReaderVersion()`.
 - The outside-server gate: no request leaves before the click, for a file, a `README.md` and a
-  download; the HTML frame cannot reach the network.
+  download; no request reaches a gateway before its one-time approval, and the answer is
+  remembered; the HTML frame cannot reach the network.
 - The preview on a local chain with two wallets placing different files at one path, with
   screenshots of View everyone, the notice, the mixed list, the Overview and the file details.
 
@@ -857,9 +860,11 @@ Sepolia when ready.
    needs a scan that slows down as a folder gets busy (builder's check). See 6.4.
 3. **IPFS, Arweave and Swarm gateways.** James's rule assumed a person can choose their own node.
    In the Explorer today the gateway is fixed when the site is built, and the IPFS and Arweave
-   defaults are public gateways. Proposed: leave them loading in this step, because a file's
-   author cannot choose the host, and add a "my gateway" setting as a follow-up. The alternative
-   is to put public-gateway loads behind the same click until that setting exists.
+   defaults are public gateways. Drafted, on the PM's recommendation: ask once for each gateway
+   host, naming it, and remember the answer on the device; a "my gateway" setting follows later.
+   This is the closest reading of "No outbound HTTP calls anywhere unless the user approves", and
+   it costs one click per gateway, not one per file. The alternative is to leave gateway loads as
+   they are in this step, because a file's author cannot choose the host.
 
 **Calls made here that James can overrule:**
 
@@ -870,7 +875,8 @@ Sepolia when ready.
 - A listing decides each file row with the full walk, so a listed row and a click agree. It
   costs about twice the looser check.
 - Previewed HTML loses network access (section 8.5).
-- The outside-server approval is for one load and is not remembered.
+- The approval for a host that a file's author chose is for one load and is not remembered. The
+  approval for a gateway is remembered on the device.
 - A one-line notice and no click-through.
 - The router refuses a list with `everyone` in it that has an unreadable entry before it.
 - "Other versions at this path" as a second step.
@@ -956,6 +962,6 @@ curation (token-curated registries, Kleros Curate); Douceur, "The Sybil Attack" 
 - A walk continued from a cursor does not see what was saved after it began (section 8.2).
 - A self-given name can imitate someone else's. It is marked as self-given and never outranks ENS.
 - IPFS and Arweave files load through a gateway fixed when the Explorer is built, which by
-  default is a public one (rule 14).
+  default is a public one. The person approves it once and cannot yet replace it (rule 14).
 - The numbers in section 7 come from a local chain and from a probe written before the one-budget
   rule. The gas tests in the contracts PR are the real gate.
