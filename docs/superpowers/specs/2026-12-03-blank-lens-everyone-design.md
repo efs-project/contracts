@@ -1,9 +1,9 @@
 # "View everyone": a blank lens list means everyone — v1 design
 
-**Status:** Draft for James's approval, revised after his feedback of 2026-12-03 and three reviews (v1 SDK dev, v2 PM, a builder's read of the code). Nothing here is built.
+**Status:** Draft for James's approval, revised after his feedback of 2026-12-03 and three reviews (v1 SDK dev, v2 PM, a builder's read of the code), then extended with on-chain vote counts at his direction. Nothing here is built.
 **Date:** 2026-12-03
 **Author:** Claude Fable 5.2 (v1 contracts dev)
-**Permanence tier:** Durable (router and view behaviour, public read API). No kernel or schema change.
+**Permanence tier:** Durable (router and view behaviour, public read API, one upgrade of the tag resolver, one new contract). No schema change.
 **Related:** ADR-0031, ADR-0039, ADR-0053, ADR-0054, ADR-0055, ADR-0034, ADR-0056, ADR-0060, `docs/FUTURE_WORK.md` ("Empty lens list = all data", 2026-06-14), PR #69 (held).
 
 ## 1. Summary
@@ -12,8 +12,10 @@ A lens list answers "whose data do I want to see?". Today a blank list shows not
 change a blank list shows **everyone's** data, and the same rule holds in the `web3://` router, the
 read views the SDK calls, and the Explorer.
 
-The whole design is one idea: **`everyone` is one more lens, always last in the list. For any
-question a lens can answer, its answer is the newest data from anyone.**
+The design has two ideas.
+
+**`everyone` is one more lens, always last in the list.** For files, folders and names its answer
+is the newest data from anyone.
 
 - `web3://<router>/whitepapers/bitcoin.pdf?lenses=` serves the newest file anyone has placed at
   that path.
@@ -21,16 +23,20 @@ question a lens can answer, its answer is the newest data from anyone.**
   from anyone.
 - The Explorer gets a **View everyone** button and an "Everyone" row at the bottom of the lens
   list. Filters keep working. The button only changes whose data is shown.
-- Under Everyone a filter hides whatever anyone has put that tag on. This is one of three points
-  still open (section 11).
 - Nothing is fetched from a server that a file's author chose until the person clicks.
 
-It is built with two stateless contracts (a new `EFSRouter` and a new `EFSFileView`) that read
-indexes already live on Sepolia. The kernel (`EFSIndexer`, `EdgeResolver`) and the schemas are not
-touched. A typical Everyone read costs about 0.2M gas (section 7).
+**For tags, Everyone's answer is a vote.** A new contract counts, for every item and tag name, how
+many accounts say yes (a number of 0 or more), how many say no (below 0), and the total of their
+numbers. Under Everyone a tag applies when at least half of the voters say yes. With the `nsfw`
+filter on, a picture is hidden when half or more of the accounts that voted call it nsfw. A lens
+in the list still decides on its own, as today.
 
-Not in this design: counting or averaging what many accounts say (votes, "57% nsfw"). That is a
-separate "public" mode for later. Section 12 says how this design leaves room for it.
+What gets built: a new stateless `EFSRouter` and `EFSFileView`, a new vote counter contract, and
+one upgrade of the tag resolver (`EdgeResolver`) so that it tells the counter about every tag made
+or removed. The schemas are not touched. On Sepolia the upgrade is a Safe transaction. A typical
+Everyone read costs about 0.2M gas (section 7).
+
+Two points are still open for James (section 11).
 
 ## 2. What James ruled (2026-12-03, verbatim)
 
@@ -110,6 +116,52 @@ On deploying:
 > why I made the devnet so we can easily test these big changes among multiple people without
 > local builds.
 
+On counting votes (later the same day):
+
+> For everyone I think we should go ahead and try to keep track of how many addresses voted true
+> and false for a tag onchain. And also keep an average number onchain. Then we can try a
+> rudimentary version of the crowdsourced moderation system.
+
+> it should be a new contract that the tag resolver calls to update counts when a tag is made or
+> revoked.
+
+> Two boolean values of num true (>= 0) and num false (< 0) votes. This lets us calculate an
+> average score for all address (57% think this is nsfw). And a numeric average that keeps a
+> rolling sum of all raw values and gives the raw average which might be useful for something.
+
+> \>= 50% applies the tag. So 50% saying nsfw would hide if nsfw filter is on. For normal lenses
+> then yes having the tag applied by someone in the lens list just wins.
+
+> "ties hide" sounds like "if the tag applies" which sounds right. 50% being tag is applied allows
+> for some forward progress even during contentions.
+
+> Tags should be apply or not apply with max + or - values in background in default UI with maybe
+> an advanced button that lets the use specify the value.
+
+> Lets just do this in one piece so it can be tested and evaluated as a whole.
+
+On old tags and on upgrading the counter:
+
+> Let's just reset all tags or just use/ignore old data if it doesn't cause problems. There's no
+> real data yet as nobody is using EFS for real yet.
+
+> This also allows us to upgrade the tag helper contract later as a new version would have an init
+> step where it gets all its data ready even with old data. We should use our "any user can pay a
+> portion of the gas / compute" to update it like we do for list sorting [...] Though upgrading it
+> will need a proxy since the tag attestation resolver can only point to one address which
+> prevents direct upgrades.
+
+On the kernel rule that tags' numbers are not read (ADR-0041 section 4):
+
+> The existing kernel rule isn't useful so supercede it.
+
+On gateways and plain links:
+
+> I want the user to be able to configure their gateways but that can be outside the scope of this
+> work.
+
+> a link with no lens supplied should default to public view.
+
 ## 3. Goals, non-goals, anti-goals
 
 **Goals**
@@ -120,15 +172,23 @@ On deploying:
    a `web3://` link cannot disagree.
 4. No fixed scan limit in the read API. The caller gives each read a budget and can continue from
    a cursor. A default exists only for callers that cannot choose, such as a link.
-5. A "View everyone" control, and a plain statement on screen that no lens is filtering the view.
-6. No request to a server chosen by a file's author without the person's click.
+5. Votes on tags are counted on chain: yes, no and the total, for every item and tag name, kept
+   exact as tags are made, changed and removed.
+6. A first, simple crowd rule: under Everyone a tag applies when at least half of the voters say
+   yes.
+7. A "View everyone" control, and a plain statement on screen that no lens is filtering the view.
+8. No request to a server chosen by a file's author without the person's click.
 
 **Non-goals**
 
-- No kernel change, no new schema, no new index, no Safe transaction.
-- No counting, averaging, reputation or spam scoring. That is the later "public" mode (section 12).
-- Writes do not change. The author of a write is always the connected wallet.
+- No schema change, and no new index inside the kernel contracts. The tag resolver gains the
+  counter's address and one call to it, and nothing else.
+- No defence against one person voting from many addresses. Votes are counted per address. This
+  is known and accepted for a first version (section 14).
+- No reputation, weighting or spam scoring.
+- Who writes does not change. The author of a write is always the connected wallet.
 - A "View all" that also switches filters off. The name is left free for it.
+- A setting for the person's own gateways. James wants it; it is separate work.
 - v2. It is decided separately (planning `Decisions.md`, 2026-12-03).
 
 **Anti-goals**
@@ -136,6 +196,7 @@ On deploying:
 - A link that names a lens must never widen to everyone by accident (rule 11).
 - No second implementation of the Everyone rule in TypeScript.
 - No silent absence: when a read stopped before it could know, the caller is told.
+- A count is never read as exact before it is (section 8.9).
 
 ## 4. The rules
 
@@ -143,7 +204,8 @@ On deploying:
    `everyone`. `everyone` is always last; anything written after it is ignored.
 2. **Blank means everyone.** A list with no entries behaves exactly like the list `everyone`.
 3. **Everyone is one more lens.** Entries before it are asked first, exactly as today. When it is
-   Everyone's turn, its answer is the newest data from anyone.
+   Everyone's turn, its answer is the newest data from anyone. For tags its answer is a vote
+   (rule 8).
 4. **Which file Everyone shows at a path.** The chain keeps, for each path, a list of every file
    record ever placed there, in the order each one first arrived. Everyone walks that list from
    the newest end and takes the first file that is still in force (some account's placement of it
@@ -167,29 +229,28 @@ On deploying:
    everything the lenses would list is listed too. Order and paging are as today: folders, then
    files newest first, with the same opaque cursor. A listed file and a click on it agree,
    because the listing uses the walk of rule 4.
-8. **Tags and filters.** Filters work as they do today. Today every lens in the list has a voice:
-   an item is hidden by an exclude filter if any lens has that tag on it at or above the filter's
-   threshold. Everyone adds one more voice. **Which voice is open for James (section 11).** This
-   draft is written for the first of two candidates.
-   - **(a) Any tag hides (drafted).** Under Everyone an item is hidden if any account has an
-     active tag of that name on it. This is one storage read. It does not read the tag's number,
-     so a "not nsfw" tag (−1) from a stranger counts as a tag too. Numbers keep their meaning for
-     the lenses in the list.
+8. **Tags and filters.** A tag is a vote. Each account has one vote per item and tag name: its
+   tag's number, where 0 or more means yes and below 0 means no. Removing the tag withdraws the
+   vote. Tagging again replaces it.
+   - **A lens decides on its own, as today.** If a lens in the list has the tag on the item with
+     a number at or above the filter's threshold, the tag applies. Nothing the crowd says changes
+     that.
+   - **A lens that says no also decides.** If no lens applies the tag but a lens in the list has
+     voted no, the tag does not apply and Everyone is not asked. A lens comes before Everyone,
+     for tags as for files.
+   - **Otherwise Everyone decides by vote.** The tag applies when at least one account has voted
+     and at least half of the votes are yes.
+     - _1 yes, 0 no:_ applies. _1 yes, 1 no:_ applies (exactly half). _1 yes, 2 no:_ does not.
      - _A stranger tags Bob's picture `nsfw`:_ it is hidden under View everyone while the `nsfw`
-       filter is on. Bob cannot bring it back by tagging it himself. It shows again when the
-       stranger removes the tag, for anyone who switches the filter off, and in any list without
-       `everyone`.
-   - **(b) The newest tag decides.** Only the newest tag of that name from anyone counts: 0 or
-     more hides, below 0 shows. This is "first data we find wins" applied to tags.
-     - _Same picture:_ Bob tags it −1 and it shows again for everyone, until someone tags it +1
-       again.
-   - The trade: under (a) one account can hide any item from the filtered Everyone view and
-     nobody else can undo it. Under (b) anyone can undo a wrong tag, and so can the uploader of
-     the very thing the filter is meant to hide; (b) also needs a scan that gets slower as an
-     item collects tags (section 6.4).
+       filter is on. Bob votes no: still hidden, because half say yes. A third account votes no:
+       it shows again.
+   - "Applies" means the same for every filter. An exclude filter hides the item; an include
+     filter shows it.
    - Which records are asked: the row's folder or file anchor, and each file record the list
-     resolves there (each lens's file, as today, and Everyone's file). Every voice is asked about
-     each of them.
+     resolves there (each lens's file, as today, and Everyone's file).
+   - What people see: the two counts and the share of yes ("57% of 7 say nsfw"). The average of
+     the numbers is kept and shown too, but it never decides anything, because one very large
+     number would outweigh many small ones.
 9. **The folder Overview follows the same rules.** It is a pane that shows the folder's
    `README.md`. It resolves that file through the same lens list as a click on the file would, so
    under Everyone it shows the newest `README.md` from anyone.
@@ -222,17 +283,24 @@ On deploying:
     public one (`dweb.link`, `arweave.net`) unless the build sets its own. A visitor cannot yet
     pick their own. So this draft asks once for each gateway host, naming it, and remembers the
     answer on the device. Whether to ask at all is open for James (section 11).
+15. **No lens option at all.** James ruled that a link with no lens option shows the public view.
+    This draft reads that as: **today's default accounts first, then everyone.** In the router
+    that is the caller, the `system` account, then everyone. In the Explorer it is you, the
+    viewed address, the EFS content account, `system`, then everyone.
+    - _`web3://<router>/whitepapers/bitcoin.pdf` with no option:_ it serves the `system`
+      account's copy, as today. A path where only strangers have placed a file used to answer
+      "not found" and now serves the newest of theirs.
+    - The stricter reading is "everyone only": the newest file from anyone, even where `system`
+      has one. Then one upload by a stranger changes what every plain link to that path serves.
+      Which reading James means is open (section 11).
 
 **Still lens-only in this first step:** redirects, sorts, lists and their editions, and names for
 things other than addresses. Each needs its own "newest from anyone" reader and none blocks
 browsing. Whiteouts need no rule: a whiteout hides what is below it in the list, and nothing is
 below `everyone`.
 
-**Three points are open for James (section 11):** the tag rule (rule 8), the gateways (rule 14),
-and what "no lens option at all" means. On the last, this design assumes option A: leaving the
-lens option out keeps today's defaults. Only a blank list, or the word `everyone`, means
-everyone. Today's defaults are: in the router, the caller then the `system` account; in the
-Explorer, you, the viewed address, the EFS content account, then `system`.
+**Two points are open for James (section 11):** which reading of rule 15 he means, and whether
+the gateways ask once in this step (rule 14).
 
 ## 5. What people see in the Explorer
 
@@ -244,14 +312,14 @@ Toolbar with View everyone on:
  Showing files from everyone, newest first. No lens is selected. Filters still apply.   Back to my lenses
 ```
 
-Lens popover:
+Lens popover (the default list has "Then everyone" ticked, rule 15):
 
 ```
 LENSES
  1  You       0x12…ab    ×
  2  system    0x63…8d    ×
  ────────────────────────────
- [ ] Then everyone (newest first)
+ [x] Then everyone (newest first)
  Add a lens  [ name.eth or 0x…        ] [Add]
  [Reset to default]             [View everyone]
 ```
@@ -264,6 +332,15 @@ Placed by 0xAb…12 · 3 Dec 2026 · from Everyone
 Other versions at this path ▸
    0xCd…34 · 1 Dec 2026     View
    system  · 19 Jun 2026    View
+```
+
+Tags on a file or folder:
+
+```
+ nsfw    57% yes · 7 votes (4 yes · 3 no) · average +9,362    [Apply] [Not apply]
+ cats    100% yes · 2 votes · your vote: yes                  [Not apply] [Remove my vote]
+ old     not counted yet                                      [Count votes]
+ [Add a tag…]                                                 [Advanced: set a number]
 ```
 
 A file stored on an outside server, in any mode:
@@ -285,6 +362,11 @@ Behaviour:
   (James: not needed now). It is a status line, not a dialog.
 - The filter drawer is unchanged. `nsfw` and `system` are set to "exclude" by default, as today,
   and a person can switch either off.
+- **Voting.** "Apply" writes the tag with the largest yes number (+65,535) and "Not apply" with
+  the largest no number (−65,535). "Remove my vote" revokes the tag. "Advanced" lets the person
+  type the number. Each tag shows its share of yes, its counts and its average.
+- "Count votes" appears on a tag that was put on the item before the counter existed. It runs
+  the catch-up for that one tag, paid by whoever clicks (section 8.9).
 - "View" on another version opens the same path with that account as the only lens.
 - The folder Overview shows under Everyone like anywhere else (rule 9). If the `README.md` is on
   an outside server, the pane shows the Load button instead of the text.
@@ -307,8 +389,9 @@ answers "newest from anyone" from kernel readers that are already live on Sepoli
 `web3://` clients ask the router.
 
 - One implementation, so the three surfaces agree at any block.
-- No kernel change and no Safe transaction. `docs/CHAINS.md` already treats the views as
-  "redeployable at any time" by a plain account.
+- The Everyone reads need no kernel change. `docs/CHAINS.md` already treats the views as
+  "redeployable at any time" by a plain account. (Counting votes is a separate part with its own
+  contract and one resolver upgrade: sections 6.4 and 8.9.)
 - Cost: new addresses for the router and the view (section 8.8).
 
 **B. Assemble it in the client from readers that exist today.** No deployment at all.
@@ -364,58 +447,57 @@ the router uses the view's published default. It lives in redeployable contracts
 
 ### 6.4 Tags under Everyone
 
-This one is James's call (section 11). Three rules were considered.
+**Count the votes on chain; half or more yes applies the tag (James's choice, rule 8).**
 
-**Any tag of that name from anyone hides (rule 8a, drafted and recommended).**
+- The counter keeps three numbers for each item and tag name: accounts saying yes, accounts
+  saying no, and the total of their numbers. Reading them is one call whether 3 accounts voted
+  or a million, because they are updated on every vote. Nothing is scanned at read time.
+- **Why the total and not the average.** The average is the total divided by the number of
+  votes, worked out when it is read. A stored average could not be updated without the count
+  anyway, and it would drift from rounding.
+- **Why the counts decide and the average does not.** In a vote each account counts once. In an
+  average one account's +65,535 outweighs thousands of −1s.
+- **Why half is enough.** The usual dispute is one flag against one objection, and the objection
+  usually comes from the uploader. If it took more than half, any uploader could cancel any flag
+  alone. With "at least half" a flag stands until two accounts disagree.
+- **The numbers' size.** Each number is cut to −65,536…65,535 before it enters the total. That
+  is the width v2 settled on ("the protocol defines only the sign; apps define the size"). The
+  tag itself keeps whatever number it was given.
+- It does not stop one person voting from many addresses (section 14).
 
-- One storage read per item and filter (the 33,000 row in section 7), however many tags the item
-  has. No scan, no cursor, no "could not tell".
-- The filter holds against the person it is aimed at: an uploader cannot cancel a flag on their
-  own upload.
-- It is the existing rule (any voice can hide) with one more voice.
-- Cost: one account can hide any item from the filtered Everyone view, and nobody else can undo
-  that. Each viewer can still switch the filter off or use a list without `everyone`.
-- Cost: it does not read a stranger's number, because the kernel's any-account check does not
-  keep it. A stranger's "not nsfw" (−1) therefore counts as a tag, and so does a lens's own −1
-  when `everyone` is in the list. The Explorer only writes +1 today (`TagModal.tsx`), so this is
-  rare in practice, and a count by sign belongs to the public mode (section 12).
+**Where the counting lives.**
 
-**The newest tag from anyone decides (rule 8b; the first two drafts, from "first data we find
-wins").**
+- **A new contract that the tag resolver calls (James's choice).** The counting can be replaced
+  or reset without touching the resolver again, and the resolver itself still does not judge a
+  tag's number: it passes the old and new numbers on.
+- Inside the tag resolver: fewer parts, but every change to the counting would be a kernel
+  upgrade.
+- A side contract that anyone asks to count a tag: no Safe transaction at all, but its counts go
+  stale when a tag is removed and nobody tells it.
 
-- A wrong tag can be answered by anyone with a newer one. So can a right one: the uploader of a
-  flagged file tags it −1 and it shows again.
-- It needs a scan of the item's tags, newest first, because the kernel has no list of tags by
-  item and name. On a folder that list also holds one visibility tag for every account that ever
-  uploaded beneath it (`lib/efs/uploadOnchainFile.ts`, the ancestor walk), so ordinary traffic
-  pushes a label further back. Each record costs 30,000 to 35,000 gas (section 7): a label 300
-  records back costs about 10M gas to find.
-- One old tag is enough to make every later read pay for that scan.
-- If James chooses it, the view gains a reader shaped like `resolvePlacement`:
-  `newestTagFromAnyone(item, tagDefinition, cursor, budget)`, returning
-  `(state, weight, attester, tagUID, nextCursor)` with states `None` (0), `Found` (1) and
-  `Unknown` (2). An "unknown" answer is continued from the cursor and is never treated as tagged
-  or as clean, and listings spend their budget on it.
+**Rules that were set aside.** Before James asked for counts, three ways to answer without one
+were considered:
 
-**Any account's tag at or above the threshold hides (considered).** It reads numbers and cannot
-be cancelled by the uploader. But it needs the same scan as 8b, and to answer "nobody says yes"
-it must read the item's whole tag list whenever anyone has tagged it at all.
+- _Any tag of that name from anyone applies._ One storage read. It survives as the fallback for
+  an item whose old tags have not been counted yet (section 8.9), because it errs toward hiding.
+- _The newest tag from anyone decides._ The uploader of a flagged file could cancel the flag,
+  and it needed a scan of the item's tags that slows down as a folder gets busy.
+- _Any account's tag at or above the threshold applies._ The same scan, and worse.
 
-**Count or average everyone's tags (later).** This is the "public" mode. It needs a running count
-in the kernel (section 12).
+### 6.5 What a link with no lens option shows
 
-### 6.5 What "blank" covers
+James ruled: "a link with no lens supplied should default to public view." There are two ways to
+build that.
 
-**A. Only a blank list or `everyone` means everyone; no lens option keeps today's default
-(recommended).** A plain `web3://…/whitepapers/bitcoin.pdf` keeps serving the `system` account's
-copy. Everyone is always something a person chose.
+**B2. Today's defaults first, then everyone (drafted, recommended).** The official copy keeps
+winning where there is one, and everything else becomes visible by default.
 
-**B. No lens option also means everyone.** Simplest to say, and closest to James's point about API
-calls. But every plain link and every SDK read without lenses would then show whatever anyone
-placed last, so one junk placement would replace the official file on all default links.
+**B1. Everyone only.** The simplest to say. But every plain link then serves whatever anyone
+placed last, even over the `system` account's file. For a web page served through `web3://` that
+means anyone can replace the page.
 
-This one is James's call (section 11). The design is written for A; B is a small change to the
-router's default and the SDK's default, not a different design.
+This is James's call (section 11). The difference between the two is the default list in the
+router, the Explorer and the SDK, not a different design.
 
 ## 7. Measurements
 
@@ -459,9 +541,8 @@ Checked against live Sepolia (read-only, block 12,265,358): the probe's code was
 `eth_call` without deploying it. The newest-file walk found the one placement at
 `/whitepapers/bitcoin.pdf` (by `0x11Cb…9912`, 2026-06-24) through the author check, which matches
 that account's own slot, and the listing check kept all 40 file anchors in `/whitepapers`. So the
-file readers in section 8.1 exist on the live contracts. Rule 8a needs only `hasActiveEdge`, which
-the file walk used in this check. The tag scan that rule 8b would need was **not** exercised on
-live Sepolia (no `nsfw` tag was found there).
+file readers in section 8.1 exist on the live contracts. No `nsfw` tag was found on live Sepolia,
+so there are no old votes of that kind to catch up there.
 
 What they mean:
 
@@ -474,8 +555,14 @@ What they mean:
 - The cost no longer grows with how busy a path is. It grows with how far the caller asks to look.
 - "Look-ahead" in the table is the probe's own limit: how many entries of one list it read. The
   build uses one budget per call instead (rule 13).
-- The tag rows other than the first measure a scan of an item's tags. Rule 8a does not scan; it
-  is the 33,000 row. The scan rows are what rule 8b would cost.
+- The tag rows measure the rules that were set aside (section 6.4). The first one, 33,000, is
+  also the cost of the fallback for an item whose old tags are not counted yet.
+- **The vote counter has not been measured.** Estimates, for the contracts PR to replace: a tag
+  write costs about 13,000 to 15,000 gas more than today (one call to the counter and one
+  storage update), and about 32,000 more for the first vote ever on an item and tag name (a new
+  storage slot). Where the newer storage prices of EIP-8037 apply, a new slot costs about five
+  times as much, so that first vote is the expensive case. Reading a count is one call and one
+  storage read.
 - The listing row measured a looser check than this design now uses (section 8.2). Deciding each
   file row with the full walk is estimated at about twice that; the contracts PR measures it.
 
@@ -489,6 +576,7 @@ A new internal library (working name `EveryoneLens`). It reads only:
   `getActiveEdgeUID`
 - `EFSIndexer.getReferencingAttestationCount`, `getReferencingAttestations`
 - `EAS.getAttestation`
+- the vote counter's `votes` (section 8.9)
 
 **Newest file in force** at a path anchor `A`, for records of one schema, from `cursor`, with
 `budget` records to spend:
@@ -514,9 +602,14 @@ Both loops draw on the one budget, so a call opens at most `budget` records howe
 are arranged. Cursor positions count from the old end of lists that only grow, so a continued
 walk never repeats or skips a record.
 
-**Everyone's voice on a tag** (rule 8a): `hasActiveEdge(item, tagDefinition)`, one storage read.
-That reader counts PINs as well as TAGs, so a file that someone placed at the tag's own path
-counts as tagged too. There is no scan, no cursor and no "unknown".
+**Everyone's voice on a tag** (rule 8): one call to the vote counter, `votes(item, tagDefinition)`
+(section 8.9). The tag applies when the tag is counted, at least one account has voted, and yes
+is not less than no. There is no scan, no cursor and no "unknown".
+
+For a tag that was put on the item before the counter existed and has not been counted yet, the
+voice is the kernel's `hasActiveEdge(item, tagDefinition)`: any live tag of that name applies.
+That reader counts PINs as well as TAGs and takes no notice of the number, so it errs toward
+hiding.
 
 What an account can do against this, and why it is accepted:
 
@@ -526,7 +619,8 @@ What an account can do against this, and why it is accepted:
   answers "unknown" and the caller continues from the cursor. A plain link cannot continue, so it
   shows the second not-found message (section 8.3) until someone saves a new file, which goes in
   front.
-- Tag any item so that a filter hides it under Everyone (rule 8a). One attestation per item.
+- Vote on any item's tag. One address is one vote. A lone flag hides an item under a filter
+  until two accounts object, and a person with many addresses has many votes (section 14).
 
 Neither gives more power than rule 3 already gives everyone: one new record changes what Everyone
 shows. A lens is the defence; Everyone has none by design.
@@ -542,10 +636,25 @@ shows. A lens is the defence; Everyone has none by design.
 | `getDirectoryPageByAddressList`                                                                                                                                | Blank `attesters` returns every child anchor, newest first (the same rows as the existing unscoped `getDirectoryPage`), with its existing numeric cursor. This older function has no schema to test with, so it is wider than rule 7: it also returns anchors with nothing in force.                                                                     |
 | `everyoneDefaultBudget()` → `budget`                                                                                                                           | **New.** The budget used when a caller passes zero. Proposed: 256, set by the gas test (below).                                                                                                                                                                                                                                                          |
 | `everyoneReaderVersion()` → `1`                                                                                                                                | **New.** A constant. One cheap call tells a client whether a chain's view has these readers; an older view reverts.                                                                                                                                                                                                                                      |
+| `tagVerdict(item, tagDefinition, attesters, thenEveryone, minWeight)` → `(applies, decidedBy)`                                                                 | **New.** Rule 8 for one record and one tag name. The listings run the same code, so a filter in a listing and a filter in a client agree.                                                                                                                                                                                                                |
 | `getDataMirrors`, `getDataMirrorsAllAttesters`                                                                                                                 | Unchanged. Callers pass the winner as the attester.                                                                                                                                                                                                                                                                                                      |
 
-No tag reader is added. Under rule 8a Everyone's voice is the kernel's existing
-`EdgeResolver.hasActiveEdge(item, tagDefinition)`, which a client can call directly.
+`tagVerdict` is the rule; the vote counter holds the numbers. A client that wants to show the
+counts reads them from the counter (section 8.9).
+
+What `tagVerdict` returns:
+
+- `applies`: whether the tag applies to this record for this lens list.
+- `decidedBy`, a small enum, so a screen can say why:
+  - `Nobody` (0): no lens has the tag and, with Everyone on, nobody has voted. Does not apply.
+  - `LensYes` (1): a lens in the list has the tag with a number at or above `minWeight`.
+  - `LensNo` (2): no lens says yes and a lens in the list has the tag with a number below 0.
+    Everyone was not asked.
+  - `Vote` (3): Everyone's vote decided, from the counter.
+  - `Uncounted` (4): Everyone decided by the fallback, because the tag's old votes on this item
+    are not counted yet.
+- With `thenEveryone` false and a list of accounts, only the first three can come back, and the
+  answer is the same as today's.
 
 What `resolvePlacement` returns:
 
@@ -584,9 +693,11 @@ Listing details:
   file twice.
 - A file row is kept when the library finds a file in force at it. This is the same walk the
   resolver uses, so at one block a listed row and a click on it agree.
-- Hiding follows rule 8. The lenses' tags count as today (ADR-0054). The records asked are the
-  row's anchor, each file record a lens has placed there (as today), and Everyone's file from
-  the walk above.
+- Hiding follows rule 8, through the same code as `tagVerdict`. The records asked are the row's
+  anchor, each file record a lens has placed there (as today), and Everyone's file from the walk
+  above. Each record is judged on its own, and the row is hidden when the tag applies to any of
+  them, as today (ADR-0054). The filter's threshold (`minWeights`) is for the lenses' tags; the
+  vote goes by the sign alone.
 - Without a filter, adding `everyone` to a list never removes a row. With a filter on,
   Everyone's voice counts, so it can hide one.
 - Files come from `EFSIndexer.getAnchorsBySchema` (newest first), with the same opaque cursor.
@@ -605,8 +716,9 @@ Listing details:
   and for a literal zero address, so it gains a way to tell them apart; a literal zero address is
   readable and matches nothing. Entries past the 20th are ignored, as today (rule 12). Lists
   without `everyone` behave exactly as today.
-- **No `lenses` option.** Unchanged: `[caller, system]`, or `[caller, address, system]` for an
-  address container.
+- **No `lenses` option.** Today's default accounts, then everyone (rule 15): `[caller, system,
+everyone]`, or `[caller, address, system, everyone]` for an address container. If James means
+  "everyone only", this becomes a blank list and nothing else in the router changes.
 - **Resolving.** `_findDataAtPath` walks the lenses as today, then calls the library with the
   default budget when Everyone is on. Intermediate-folder whiteout checks keep using the
   lenses only.
@@ -617,7 +729,8 @@ Listing details:
 - **Not found.** Two distinct bodies, matching the view's outcomes: "Not Found: nobody has a file
   placed here" (`Nothing`), and "Not Found: no file in force among the newest entries checked"
   (`Unknown`). A whiteout keeps the response it has today.
-- **Tags.** The router does not filter by tags today and does not start to.
+- **Tags.** The router does not filter by tags today and does not start to. A link serves the
+  winner's file whatever the crowd has voted; filters are the client's job.
 - **Size.** The router is 18,634 bytes of 24,576 today; the probe's whole scan was about 5,000
   bytes including parts the router does not need. A size test guards the limit.
 
@@ -628,7 +741,8 @@ Lens state:
 - `utils/efs/containers.ts` `defaultLensesForContainer` and `components/explorer/ExplorerClient.tsx`
   (lines ~125–175, 247–342): the lens state becomes `{ accounts, everyone }` plus a separate
   "could not resolve" error. `?lenses=` with no value is blank, which is everyone. The word
-  `everyone` in the list sets the flag.
+  `everyone` in the list sets the flag. With no `lenses` option at all, the default list now ends
+  in everyone (rule 15).
 - `components/explorer/PathBar.tsx` (lines ~161, 248–311): per-row remove, the "Then everyone"
   row, Add, Reset to default, the chip label. Today Clear and an empty Apply both delete the
   option; blank must become a state the UI can produce.
@@ -660,8 +774,8 @@ Reads:
   `FileBrowser.tsx` (line ~505) builds the set of tagged records, and `dataUIDMap` finds each
   row's file record. With a blank list both return nothing today, so an include filter would
   show no files. Under Everyone each row's record comes from `resolveWinner`, and a row is
-  included when a lens has the tag (as today) or `EdgeResolver.hasActiveEdge(record, tag)` is
-  true (rule 8a).
+  included when `EFSFileView.tagVerdict` says the tag applies (rule 8). The client does not
+  rebuild the rule.
 - Budgets: the Explorer passes zero, which is the view's default. On `Unknown`, or a listing page
   that ended early, it continues from the returned cursor (section 5).
 - `FileBrowser.tsx` (lines ~555, 1354): remove the silent fallbacks to the connected wallet when
@@ -678,10 +792,25 @@ Reads:
 - Sorts, list editions, redirects and every write stay as they are. `writerIsTopLens` stays false
   for a blank list.
 
-Second step (can be cut from the first PR): the "Other versions at this path" list, from
+Voting (section 5):
+
+- `components/explorer/TagModal.tsx` writes a tag with the number 1 today. It becomes the voting
+  panel. "Apply" writes the TAG with +65,535 and "Not apply" with −65,535. "Remove my vote"
+  revokes the account's tag. "Advanced" takes a number from −65,536 to 65,535. A second vote by
+  the same account replaces its first; the resolver already works that way.
+- For each tag the panel reads `votes(item, tag)` from the counter and shows the share of yes,
+  the two counts and the average. It shows the connected account's own vote from that account's
+  active tag.
+- When the counter says the tag is not counted yet, the panel says so and shows no numbers. Its
+  "Count votes" button calls the counter's `catchUp` for that item and tag from the connected
+  wallet (section 8.9).
+- Under Everyone the panel lists every tag name anyone has used on the item, from the
+  resolver's `getEdgeDefinitions`, not only the lenses' tags.
+
+Second step (can be cut from the first build): the "Other versions at this path" list, from
 `getFilesAtPath` with a blank list.
 
-### 8.5 Outside servers (Explorer, its own PR)
+### 8.5 Outside servers (Explorer)
 
 Today the Explorer fetches an `https://` mirror as soon as a file or a folder's `README.md` is
 opened. The server learns the visitor's IP address and what they opened. Under Everyone that
@@ -701,8 +830,9 @@ server is chosen by a stranger. James's rule covers every mode.
   `NEXT_PUBLIC_SWARM_GATEWAY` (`utils/efs/swarmDownload.ts`, no default). A visitor cannot change
   it today. So the same gate asks once per gateway host before the first load through it, for
   example "IPFS files load through dweb.link, which sees your IP address and which file you
-  open. [Use dweb.link]". The answer is remembered on this device. A setting for the person's
-  own gateway is the follow-up (section 11). `magnet:` has no fetch today.
+  open. [Use dweb.link]". The answer is remembered on this device. Whether to add this step now
+  is open (section 11). A setting for the person's own gateways is separate work, as James said
+  (section 2). `magnet:` has no fetch today.
 - **Previewed HTML can also call out today.** The HTML preview frames in `FileBrowser.tsx` (lines
   ~2385 and ~2569) use `sandbox="allow-scripts"` with no content policy, so a page's own scripts
   and images can contact any server. They get the same kind of content policy `PdfJsFrame.tsx`
@@ -711,7 +841,8 @@ server is chosen by a stranger. James's rule covers every mode.
 - The builder checks every other place fetched bytes are shown (images, SVG, audio, video, list
   previews) for the same leak and lists what was found in the PR.
 
-This part needs no contract and can ship before the rest.
+This part needs no contract. It could ship on its own, but James asked for one piece, so it
+ships with the rest (section 10).
 
 ### 8.6 SDK (for the v1 SDK dev's own design)
 
@@ -729,8 +860,13 @@ This part needs no contract and can ship before the rest.
 - `placementUID` is the record to cite for where an answer came from. Do not rebuild the winner
   from kernel readers in TypeScript (section 6.1 B).
 - At one block, a file row in an Everyone listing and `resolvePlacement` on it agree.
-- Under rule 8a there is no tag reader to add: Everyone's voice on a tag is
-  `EdgeResolver.hasActiveEdge(item, tagDefinition)`.
+- Tags under Everyone: call `tagVerdict` for the rule and the counter's `votes` for the numbers
+  (section 8.9). Do not rebuild rule 8 in TypeScript. When `counted` is false the numbers are
+  not ready for that item and tag, and must not be shown as zero.
+- A vote is a TAG with a number. The Explorer's Apply and Not apply write +65,535 and −65,535.
+  The SDK's tag write needs to take a number if it does not already.
+- With no lens option, the router and the Explorer now default to today's accounts and then
+  everyone (rule 15, open). The SDK's own default list stays the SDK's design.
 - `everyoneReaderVersion()` tells the SDK whether a deployment's view can read Everyone. Against
   an older view a blank list should be a clear "this deployment cannot read Everyone" error.
 - Fetching later chunks under Everyone must use the winner's address as the lens (section 8.3).
@@ -750,10 +886,22 @@ This part needs no contract and can ship before the rest.
 - **A new ADR**, "A blank lens list means everyone" (it takes the next free number when the build
   starts): the rules in section 4 and the alternatives in section 6. It supersedes in part
   ADR-0031 (an explicit blank list showed nothing), ADR-0039 and ADR-0053 (same point for the
-  default chain and a removed `system`). Their Status lines get the usual one-line note; their
-  bodies are not edited.
-- `specs/overview.md` (Lenses, Read flow), `specs/04-Core-Workflows.md`,
-  `specs/03-Onchain-Indexing-Strategy.md` (view list), `docs/CHAINS.md` (after a deploy).
+  default chain and a removed `system`), and ADR-0016 and ADR-0039 again for rule 15 (the default
+  list now ends in everyone). Their Status lines get the usual one-line note; their bodies are
+  not edited.
+- **A second new ADR**, "Tag votes are counted on chain": the counter and the resolver's call to
+  it (section 8.9), rule 8, and the alternatives in section 6.4. It supersedes in part ADR-0041
+  section 4 and ADR-0054, where they say the kernel takes no notice of a tag's number, and the
+  line in `specs/02-Data-Models-and-Schemas.md` that leaves running averages off chain. James's
+  instruction is in section 2. Two things it does not change: a tag is active while it is not
+  revoked, whatever its number (the "Active TAG" invariant in `AGENTS.md`), and a lens's own
+  tags are still judged by their number as in ADR-0042.
+- Both ADRs are written before the code, because the resolver is a kernel contract
+  (`docs/agent-workflow.md`).
+- `specs/overview.md` (Lenses, Read flow, core contracts), `specs/02-Data-Models-and-Schemas.md`
+  (Tags: a tag is a vote; the counter), `specs/03-Onchain-Indexing-Strategy.md` (the resolver's
+  call, the counter, the view list), `specs/04-Core-Workflows.md`, `docs/CHAINS.md` (after a
+  deploy).
 - `docs/FUTURE_WORK.md`: the 2026-06-14 entry is closed with a pointer. Its warning that "empty =
   all is a footgun" still stands at the contract level: code that passes an empty array by mistake
   now gets everyone's data where it used to get a revert. James's ruling accepts that. What limits
@@ -761,23 +909,119 @@ This part needs no contract and can ship before the rest.
 
 ### 8.8 Devnet, Sepolia, and old links
 
-- **Nothing breaks.** The kernel contracts hold the data and sit behind upgradeable proxies owned
-  by the Safe. Their addresses do not change and this work does not touch them. The router and the
-  file view hold no data and were deliberately deployed without proxies (`docs/CHAINS.md`:
-  "stateless, redeployable"). New code for them means new addresses; the old ones stay on chain
-  and keep working over the same data.
+- **What is replaced and what is upgraded.** The router and the file view hold no data and were
+  deliberately deployed without proxies (`docs/CHAINS.md`: "stateless, redeployable"). New code
+  for them means new addresses; the old ones stay on chain and keep working over the same data.
+  The tag resolver (`EdgeResolver`) holds data and sits behind a proxy owned by the Safe. It
+  keeps its address and gets new code, which takes a Safe transaction. The vote counter is new
+  and gets its own proxy, owned by the Safe (section 8.9). `EFSIndexer` and the schemas are not
+  touched.
 - **What changes for callers.** The Explorer and the SDK point at the new addresses. A `web3://`
   link carries the router's address, so an old link keeps its old behaviour (blank shows nothing)
   and new links use the new router. Stable link names that survive a router change are ADR-0060
   (proposed, not adopted) and are not part of this work.
 - **Shared testing happens on the devnet first.** Before relying on it, check what is deployed
   there: in August it ran its own addresses and not Sepolia's layout.
-- **Sepolia comes last,** once the work is merged and James says to deploy:
-  `yarn deploy:efs-views --network sepolia` from a funded plain account, `yarn readback:sepolia`
-  before and after, then `docs/CHAINS.md`, the `11155111` block of `deployedContracts.ts` and
-  `deployments/sepolia/*.json` in one commit (`yarn check:deployments`). WHITEOUT stays off there.
-  Before any real deploy, `push-to-client.js` should stop writing into the sibling `client` repo by
-  default (PM's request).
+- **A new chain needs no catch-up.** On the devnet and a local chain the counter is wired in
+  from the first block, so every tag is counted from its first vote.
+- **Sepolia comes last,** once the work is merged. Each step below is a deployment and waits for
+  James's own yes:
+  1. `yarn readback:sepolia`, to record the state before.
+  2. Deploy the vote counter and its proxy from a funded plain account, with the Safe as owner.
+  3. The Safe upgrades `EdgeResolver` and, in the same transaction, gives it the counter's
+     address. From that block on, every tag made or removed is reported to the counter.
+  4. `yarn deploy:efs-views --network sepolia` from a plain account, for the new view and router.
+  5. Run the catch-up for tags that existed before step 3. Anyone can run it, and it can be left
+     partly done (section 8.9).
+  6. `yarn readback:sepolia` again, then `docs/CHAINS.md`, the `11155111` block of
+     `deployedContracts.ts` and `deployments/sepolia/*.json` in one commit
+     (`yarn check:deployments`).
+- WHITEOUT stays off on Sepolia. Before any real deploy, `push-to-client.js` should stop writing
+  into the sibling `client` repo by default (PM's request).
+- Old tags need no reset. James's upload script can be run again at any time, but the counts do
+  not depend on it.
+
+### 8.9 Vote counter (new contract) and the tag resolver upgrade
+
+Working name `TagVotes`.
+
+**What it keeps.** For every item and tag name (the tag's definition), one storage slot:
+
+- `yes`: how many accounts' current tag on the item has a number of 0 or more;
+- `no`: how many have a number below 0;
+- `total`: the sum of those numbers, each cut to −65,536…65,535 first;
+- whether this item and tag name are **counted** (below).
+
+The slot holds two 64-bit counts and a 96-bit total. The total cannot overflow, because every
+number is cut to the range before it is added.
+
+**What it answers.** `votes(item, tagDefinition)` → `(counted, yes, no, total)`. One call and one
+storage read, however many accounts voted. The share of yes is `yes ÷ (yes + no)` and the average
+is `total ÷ (yes + no)`; the reader works both out. The 50% rule is not in the counter. It is in
+the view (`tagVerdict`), so the rule can change without touching the counts.
+
+**The resolver reports every change.** `EdgeResolver` gains one call to the counter, in two
+places:
+
+- When it accepts a TAG, it passes the item, the definition, the new number, whether this
+  account already had a tag there and that tag's number, and whether anything was ever attached
+  to this item under this definition before. It already holds all of these.
+- When a TAG is removed and it was the account's current one, it passes the item, the definition
+  and the number being withdrawn.
+
+| What happened                              | `yes` / `no`                            | `total`      |
+| ------------------------------------------ | --------------------------------------- | ------------ |
+| An account's first tag on the item         | +1 on the side of its sign              | + number     |
+| The account tags again with another number | moves sides only if the sign changed    | − old, + new |
+| The account removes its tag                | −1 on its side                          | − number     |
+| A tag is removed that was already replaced | nothing (the resolver ignores it today) | nothing      |
+
+PINs are not reported. Only `EdgeResolver` can report. The resolver does not judge a number; it
+passes old and new numbers on, and a tag stays active while it is not revoked.
+
+**A failed count fails the tag.** The call is a plain call. If the counter fails, the tag or the
+removal fails with it. The other choice is a call that swallows failures, and it is unsafe here:
+a sender could give a removal just too little gas for the counter's part, so the vote would leave
+the resolver and stay in the count for good. A count that can drift silently is worse than a
+tag that fails loudly. If the counter itself has a fault, the Safe replaces its code; the proxy
+makes that possible without touching the resolver again.
+
+**Proxy.** The counter sits behind its own upgradeable proxy owned by the Safe, the same pattern
+as the resolvers (ADR-0048), so its address never changes. `EdgeResolver` is given that address
+once, in the one-time setup step of its upgrade. It gets no owner and no setter.
+
+**Old tags: "counted" and catch-up.**
+
+- An item and tag name are **counted from the first vote** when nothing was ever attached to the
+  item under that definition before. The resolver knows this from a flag it already keeps
+  (`_hasEdgeDef`). On a new chain that is every case.
+- Where there is older history, the pair starts **not counted**. Reports for it are not added,
+  `votes` answers `counted = false`, and rule 8 uses the fallback (any live tag applies).
+- `catchUp(item, tagDefinition, maxSteps)` counts the old votes. Anyone can call it and the
+  caller pays. It walks the item's TAG records in the indexer
+  (`getReferencingAttestations(item, TAG schema)`; for an address, `getIncomingAttestations`),
+  adds each one that is still its author's current tag for this item and name
+  (`getActiveEdgeUID`), saves its place between calls, and marks the pair counted when it
+  reaches the end. This is the "anyone pays for a share of the work" pattern of
+  `EFSSortOverlay.processItems`.
+- **Votes that arrive during a catch-up.** A new vote from an account with none on the pair goes
+  to the end of the item's list, where the walk will reach it. A changed or removed vote
+  restarts that pair's walk, because the walk cannot tell whether it had already counted the old
+  one. A pair whose list fits in one call, which is the normal case, is caught up in one
+  transaction and cannot be interrupted.
+- A script finds every item and tag name with old tags (from the indexer's list of all TAG
+  records) and calls `catchUp` for each. It can stop and resume. Each pair becomes ready on its
+  own, so there is no single start-up step that could be too big.
+- **Reset, or a new counting rule.** The counter has a version number. Raising it in an upgrade
+  marks every pair not counted, and each is then counted again from the records by the same
+  catch-up. That is how a new version gets its data ready over old tags, in chunks.
+
+**Every TAG is a vote,** whatever its definition. That includes the folder-visibility tags an
+upload writes (their definition is a schema UID). The builder measures what that adds to an
+upload and may leave schema-UID definitions out (section 13).
+
+**What it does not do.** It does not know who voted (the resolver does), keeps nothing per
+voter, weighs nobody, and does not stop one person voting from many addresses.
 
 ## 9. Testing
 
@@ -798,10 +1042,32 @@ Contracts:
   a record of another schema, and an address target.
 - A continuation runs the lens walk again: a cursor cannot skip a lens's file or a whiteout.
 - A winner with no mirror serves nothing and does not fall through.
-- Tags (rule 8a): an untagged item shows; a tag from anyone hides it, whatever its number;
-  removing the tag shows it again; a busy folder costs the same one read; a lens's tag is still
-  judged by its number; every voice is asked about the anchor, the lenses' files and Everyone's
-  file.
+- Tags (rule 8): no votes shows; one yes hides; one yes and one no hides; one yes and two no
+  shows; a removed vote no longer counts; a lens's yes applies whatever the crowd says; a
+  lens's no keeps the crowd out; one lens's yes beats another lens's no; an uncounted tag uses
+  the fallback; `tagVerdict` and a listing agree; a list without `everyone` behaves exactly as
+  today; every voice is asked about the anchor, the lenses' files and Everyone's file; a busy
+  item costs the same one read.
+- Vote counter, each row of the table in section 8.9: a first tag, a change on one side, a
+  change of side, a removal, a new tag after a removal, and the removal of a tag that was
+  already replaced (nothing changes).
+- Vote counter, edges: −65,537 and 65,536 are cut to the range; zero is a yes.
+- **Recount (the main property):** for generated runs of tags, changes and removals by several
+  accounts, the counter's numbers equal a count made from scratch out of the resolver's records,
+  after every step.
+- Counted and not counted: a first-ever pair starts counted; a pair with older history does not,
+  its reports are not added, and after `catchUp` it equals the from-scratch count.
+- Catch-up over several calls: a changed or removed vote in the middle restarts it; a new vote
+  in the middle is counted once; the result equals the from-scratch count. Address targets catch
+  up from the address's received records.
+- Only the resolver can report. Anyone can call `catchUp`. A failing counter makes the tag or
+  the removal fail.
+- Raising the counter's version marks every pair not counted, and catch-up restores them.
+- **The resolver upgrade:** a storage-layout check of the new `EdgeResolver` code against the
+  deployed one, and the same upgrade rehearsed on a fork of Sepolia, with pins, tags and
+  listings read before and after and found identical.
+- Gas for a tag and a removal with the counter against the same without it, including the first
+  vote on a pair; contract size for `EdgeResolver`.
 - Router: no option, blank, `everyone`, account then `everyone`, entries after `everyone`, an
   unreadable entry alone (must not widen), an unreadable entry before `everyone` (400), a literal
   zero address before `everyone` (served), `everyone` as the 21st entry (ignored), address
@@ -823,25 +1089,35 @@ Contracts:
 
 Explorer:
 
-- Unit tests for the lens state (blank, `everyone`, unreadable), `resolveWinner`, the name order,
+- Unit tests for the lens state (blank, `everyone`, unreadable, no option), `resolveWinner`, the name order,
   the hooks, an include filter under Everyone, the sidebar's exclude tags, and the fallback on a
   chain whose view has no `everyoneReaderVersion()`.
 - The outside-server gate: no request leaves before the click, for a file, a `README.md` and a
   download; no request reaches a gateway before its one-time approval, and the answer is
   remembered; the HTML frame cannot reach the network.
-- The preview on a local chain with two wallets placing different files at one path, with
-  screenshots of View everyone, the notice, the mixed list, the Overview and the file details.
+- The voting panel: Apply, Not apply, Remove my vote and a typed number each write what section
+  8.4 says; the counts, share and average match the counter; an uncounted tag shows no numbers
+  and "Count votes" fixes it.
+- The preview on a local chain with three wallets: two place different files at one path, one
+  flags a file `nsfw`, its uploader objects (still hidden), the third objects (shown again).
+  Screenshots of View everyone, the notice, the mixed list, the Overview, the file details and
+  the voting panel.
 
 ## 10. Order of work
 
-1. This design, approved. Then the new ADR and the spec changes.
-2. Explorer PR for outside servers (section 8.5). It needs no contract and can go first.
-3. Contracts PR: library, view, router, tests. Regenerates the local-chain block of
-   `deployedContracts.ts` (the pin check requires it in the same commit).
-4. Explorer PR for Everyone, verified on a local chain.
-5. Shared testing on the devnet.
-6. Sepolia deploy of the views when James says, and the address commit.
-7. SDK slice, designed and built by the v1 SDK dev.
+James asked for one piece, tested and judged as a whole.
+
+1. This design, approved. Then the two new ADRs and the spec changes, before any code.
+2. One build on one branch: the vote counter, the resolver change, the library, the view and the
+   router, with their tests; then the Explorer (Everyone, the voting panel, outside servers).
+   Review can be split into parts, but nothing merges to `main` until the whole thing works on a
+   local chain. The local-chain block of `deployedContracts.ts` is regenerated in the same
+   commit as the contracts (the pin check requires it).
+3. The whole flow on a local chain with three wallets (section 9), with screenshots.
+4. The devnet, for James to try.
+5. Sepolia when James says, in the order given in section 8.8.
+6. SDK slice, designed and built by the v1 SDK dev. It can start once the view's and the
+   counter's function signatures are fixed.
 
 PR #69 is closed with a pointer here; its one line (always send the lens option to the router) is
 replaced by "resolve the winner first".
@@ -850,30 +1126,46 @@ replaced by "resolve the winner first".
 
 **Settled by James** (his words are in section 2): blank means everyone; the word is `everyone`;
 the newest file wins; no fixed limits, the caller chooses; the button is "View everyone" and
-filters still apply; Everyone applies to every read and acts like a lens, first data wins;
-counting and averaging come later as a separate mode; the Overview follows normal rules; names go
-ENS, then EFS name, then address; no request to an outside server without approval; devnet first,
-Sepolia when ready.
+filters still apply; Everyone applies to every read and acts like a lens; the Overview follows
+normal rules; names go ENS, then EFS name, then address; no request to an outside server without
+approval; devnet first, Sepolia when ready.
+
+Settled later the same day: votes on tags are counted on chain, as a yes count, a no count and
+the total; the counting is a new contract that the tag resolver calls; half or more yes applies
+a tag under Everyone; a lens's own tag wins over the crowd; old tags may be reset or ignored
+(this design catches them up, so no reset is needed); the counter sits behind a proxy and gets
+its data ready in chunks that anyone can pay for; the buttons are Apply and Not apply with the
+largest numbers behind them, and an Advanced field for a number; it is built in one piece; a
+link with no lens option shows the public view; the kernel rule against reading a tag's number
+is superseded; a setting for the person's own gateways is separate work.
 
 **Still open:**
 
-1. **No lens option at all.** Keep today's default, so only a blank list or `everyone` means
-   everyone (A, recommended), or make "no option" mean everyone too (B)? See 6.5.
-2. **Which tags hide under Everyone.** Any tag of that name from anyone (rule 8a, drafted and
-   recommended), or only the newest one, judged by its number (rule 8b)? James's "first data we
-   find wins" reads most naturally as 8b, and the first two drafts had it. Two reviews changed
-   the recommendation: under 8b whoever uploads a thing can cancel a flag on it (PM), and 8b
-   needs a scan that slows down as a folder gets busy (builder's check). See 6.4.
-3. **IPFS, Arweave and Swarm gateways.** James's rule assumed a person can choose their own node.
-   In the Explorer today the gateway is fixed when the site is built, and the IPFS and Arweave
-   defaults are public gateways. Drafted, on the PM's recommendation: ask once for each gateway
-   host, naming it, and remember the answer on the device; a "my gateway" setting follows later.
-   This is the closest reading of "No outbound HTTP calls anywhere unless the user approves", and
-   it costs one click per gateway, not one per file. The alternative is to leave gateway loads as
-   they are in this step, because a file's author cannot choose the host.
+1. **What "public view" means for a link with no lens option.** Today's default accounts first
+   and then everyone (drafted, recommended), or everyone only? Under "everyone only" a
+   stranger's upload replaces the `system` account's file on every plain link to that path. See
+   rule 15 and section 6.5. The Explorer's start state follows the same answer.
+2. **IPFS, Arweave and Swarm gateways.** In the Explorer today the gateway is fixed when the site
+   is built, and the IPFS and Arweave defaults are public gateways. Drafted, on the PM's
+   recommendation: the first time a file needs a gateway, the Explorer names it, says what it
+   will see, and asks; the answer is remembered on the device, so it is one click per gateway
+   and not one per file. The alternative is to leave gateway loads as they are until the
+   separate gateway-settings work.
 
 **Calls made here that James can overrule:**
 
+- A lens that voted no keeps Everyone out for that tag, the same way a lens's file comes before
+  Everyone's (rule 8).
+- The crowd rule is fixed at "half or more" in the view. A caller cannot ask for another share
+  yet.
+- Apply and Not apply write +65,535 and −65,535. Numbers are cut to −65,536…65,535 before they
+  enter the total.
+- A failed count fails the tag, so a faulty counter stops tagging until the Safe fixes it. The
+  other choice lets counts drift (section 8.9).
+- Every TAG is a vote, including the folder-visibility tags an upload writes.
+- Old tags are caught up, not reset. Until someone runs the catch-up for an item, any old tag of
+  that name on it applies.
+- The outside-server work ships with the rest and not ahead of it.
 - Redirects, sorts, lists and their editions, and names for things other than addresses stay
   lens-only in this first step.
 - The default budget (256 records, tested against a 10M gas ceiling), and no option in a link to
@@ -888,48 +1180,47 @@ Sepolia when ready.
 - "Other versions at this path" as a second step.
 - Closing #69.
 
-## 12. Later: the "public" mode, and how this design leaves room for it
+## 12. Later: the rest of the "public" mode
 
-James's longer plan is a browsable public view of the whole database with community moderation:
-tags carry a signed number, so many accounts can say yes or no, and a client can use the count or
-an average. He also recalls designing an on-chain count of positive and negative tags with a
-running average. The PM traced it. The count is in the v2 tag design: for each place and thing,
-the v2 index keeps its authors and how many of them currently say yes (planning
-`Reviews/2026-11-25-tag-model-spec.md`, "Counts"). No running average has been designed; the v2
-discussion leaves "the first, an average, a count of taggers" to the app
-(`Reviews/2026-11-25-tag-discussion-round-3.md`). v1 has neither. Its kernel keeps each account's
-own tag and number, and whether anyone has an active edge on an item, and its spec leaves
-aggregation to indexers and clients (`specs/02-Data-Models-and-Schemas.md`, Tags).
+James's longer plan is a browsable public view of the whole database with community moderation.
+This design now holds its first step: votes are counted on chain, and under Everyone half or
+more yes applies a tag (rule 8, section 8.9).
 
-What this design does so that mode can come later without breaking anything:
+For the record, the PM traced the earlier design work. A count is in the v2 tag design: for each
+place and thing, the v2 index keeps its authors and how many of them currently say yes (planning
+`Reviews/2026-11-25-tag-model-spec.md`, "Counts"). v2 has no count of "no", no average and no
+crowd rule; its discussion leaves "the first, an average, a count of taggers" to the app
+(`Reviews/2026-11-25-tag-discussion-round-3.md`). So v1 goes further here than v2 has designed,
+and what is learned can feed v2. The numbers' width (−65,536 to 65,535) and "the sign is the
+stance, zero is yes" are taken from v2 so the two agree.
 
-- `everyone` keeps the meaning given in section 4. A crowd mode gets its own word, so no existing
-  link changes meaning.
-- Rule 8a reads no numbers from strangers. When a count by sign exists, the crowd mode can read
-  them properly, and nothing stored today has to change.
-- The view returns facts (who, when, which number). Deciding what to show stays in the client's
-  filter, where a new rule needs no redeploy.
-- The readers are in redeployable contracts. A kernel count, if added, is a separate upgrade
-  through the Safe, and a new view can read it.
+What this design does so that the rest can come later without breaking anything:
+
+- `everyone` keeps the meaning given in section 4.
+- The 50% rule is in the view and not in the counter. A different rule (a higher share, a
+  minimum number of votes, weights) is a new view, or a new counter version behind the same
+  address. The tags people have written do not change.
+- The counter returns plain numbers. An app that wants its own rule reads them and applies it.
+- The counter can be reset and counted again from the tags, in chunks (section 8.9).
 
 Ideas recorded for that work, none decided:
 
-- **Count accounts by sign; do not average raw numbers.** With an average, one account posting
-  +1,000,000 outweighs a thousand −1s.
-- **One vote is a majority when nobody else has voted,** which is the usual state. A trusted voice
-  ahead of the crowd (a lens, the EFS defaults, the file's author) settles an item with one tag.
-- **Let filters pick the winner:** show the newest file that passes the filters. One `spam` tag on
-  a vandal's version then brings the previous good one back.
+- **One person, many addresses.** Counting per address is the weak point of this first version.
+  Weighting votes by a web of trust that starts from the viewer, or by proof-of-personhood
+  attestations, is the usual answer.
+- **One vote is a majority when nobody else has voted,** which is the usual state. A minimum
+  number of votes before the crowd can hide anything, or a trusted voice ahead of the crowd (a
+  lens, the EFS defaults, the file's author), would soften that.
+- **Let filters pick the winner:** show the newest file that passes the filters. One `spam` vote
+  on a vandal's version then brings the previous good one back.
 - **Cheap moderation:** a bot can publish its whole label list as one file, or sign labels
   off-chain, and clients subscribe, the way ad-block lists work.
-- **Weight votes** by a web of trust that starts from the viewer, or by proof-of-personhood
-  attestations.
 - **An operator blocklist** for whoever hosts an Explorer, for content that is illegal and not
   just unwanted.
 - **Names:** a first-come EFS name invites squatting and lookalike characters; icons (ENS avatar,
   EFS picture, generated icon) follow the same order as names.
 - Smaller: remember an approved host; a "my gateway" setting; a budget option in links; stable
-  link names (ADR-0060).
+  link names (ADR-0060); a share other than half chosen by the caller.
 
 Prior art worth reading before that design (pointers from memory, not checked against sources):
 Bluesky's labelers and "stackable moderation"; Masnick's "Protocols, Not Platforms"; filter lists
@@ -951,14 +1242,41 @@ curation (token-curated registries, Kleros Curate); Douceur, "The Sybil Attack" 
 - How a self-given name is marked on screen.
 - Whether the Explorer keeps the previous lens list to restore after View everyone, or returns to
   the default.
+- The counter's names, its storage layout, how a catch-up's place is stored, and how the
+  resolver hands over the old number.
+- Whether tags whose definition is a schema UID (folder visibility) are counted, after measuring
+  what they add to an upload. If they are counted, `yes + no > 0` is the TAG-only "anyone has
+  made this folder visible" answer the kernel lacked (section 8.2, listing details).
+- How the catch-up script finds the items and tag names with old tags, and how `catchUp` pages
+  an address's received records, which have no count reader today.
+- A catch-up that survives a changed vote without starting again, if restarts prove a nuisance.
+- The deploy and upgrade scripts for the counter and for `EdgeResolver`, following the existing
+  Safe upgrade path.
 
 ## 14. Limits and risks
 
 - Everyone is unfiltered by lenses. Anyone can make their file the newest at any path with one
   upload. That is the feature; the notice says so, `fromEveryone` lets apps mark it, and filters
   and lenses are the defence.
-- Under rule 8a anyone can hide any item from the filtered Everyone view with one tag, and only
-  that account can undo it. A viewer can switch the filter off or use a list without `everyone`.
+- **One person with many addresses has many votes.** Under Everyone, with a filter on, a few
+  addresses can hide any item or out-vote a flag. A lens is the defence: a lens's yes or no
+  comes before the crowd. A viewer can also switch the filter off or use a list without
+  `everyone`. This is accepted for a first version.
+- One flag hides an item under a filter until two accounts object, because half or more applies.
+- With no lens option, a plain link now serves a stranger's file at any path where the default
+  accounts have none, and the router does not filter by tags (rule 15).
+- **The tag resolver is upgraded on live Sepolia.** A mistake there touches every pin and tag.
+  The guards are the storage-layout check, the rehearsal on a fork, and the readback before and
+  after (section 9). It takes a Safe transaction.
+- A fault in the counter stops every tag and tag removal until the Safe replaces its code
+  (section 8.9). Pins are not affected.
+- Every tag costs more gas than today. The figures in section 7 are estimates and the first
+  vote on an item and tag name is the expensive case.
+- Tags from before the counter are not counted until someone runs the catch-up for that item.
+  Until then any old tag of that name applies, whatever its number. An item with a very long tag
+  list can have its catch-up delayed by someone who keeps changing a vote; each delay costs them
+  a transaction.
+- The average can be pulled by a few large numbers. It is shown and never decides.
 - Under Everyone the top of a popular path belongs to whoever wrote last. "Other versions" is the
   way back until the public mode exists.
 - An old record put back does not return to the top (rule 4).
