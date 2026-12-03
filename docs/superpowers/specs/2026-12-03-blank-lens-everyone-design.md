@@ -629,8 +629,11 @@ charges.
   IPFS addresses. One new file in one new folder is six transactions and 49,005,660 gas.
 - Every transaction fits Sepolia's block (200,000,000 gas). Two need a gas limit above 2^24
   (16,777,216): the seven-record batch and a full chunk. The simulation, which applies the
-  chain's validity rules, accepts them with a higher limit. A real wallet has not been tried
-  (section 14).
+  chain's validity rules, accepts them with a higher limit.
+- Sepolia mines such transactions every day. In blocks 12,265,862 to 12,265,901, 77 of 5,587
+  transactions carried a gas limit above 2^24, and the largest (65,131,473) succeeded using
+  53,837,619 gas. The v2 PM's scan of 400 blocks found the same. What has not been tried is a
+  wallet (section 14).
 - Sepolia has no `data` transport record, so the Explorer's inline path for small files is off
   there and every on-chain upload stores its bytes as contract code.
 - **The devnet charges the older prices.** It is anvil 1.10.0 on a fork of Sepolia from before
@@ -1377,17 +1380,18 @@ curation (token-curated registries, Kleros Curate); Douceur, "The Sybil Attack" 
 - **A vote is a full tag write, and v1's tag write is heavy.** It costs about 1.0M to 1.3M gas
   on the older prices and about 4.7M on Sepolia today, with or without the counter. A lighter
   way to vote is not part of this work.
-- **Uploads on Sepolia cost several times more gas since its price change, and a real wallet
-  has not been tried.** This is outside this design, but votes and uploads meet the same chain.
-  A simulation against live Sepolia (section 7) puts a small on-chain upload into one new folder
+- **Uploads on Sepolia cost several times more gas since its price change, and a wallet has not
+  been tried.** This is outside this design, but votes and uploads meet the same chain. A
+  simulation against live Sepolia (section 7) puts a small on-chain upload into one new folder
   at about 56M gas over eight transactions, and a full 24,000-byte chunk at about 37M. Each
   fits the block. Two of them, the seven-record batch (about 17.0M) and a full chunk, need a gas
-  limit above 2^24. The chain's rules allow that, because the 2^24 cap is on execution gas and
-  the rest is storage gas. A wallet or RPC provider that still cuts every gas limit at 2^24
-  would make those two fail, and every upload with them. The Explorer sets no gas limit of its
-  own and takes the wallet's estimate. One real upload on Sepolia would settle it; that is a
-  write to Sepolia and waits for James's yes. If it fails, the fix is small: split the batch in
-  two and use smaller chunks on chains with these prices.
+  limit above 2^24. The chain allows that, because the 2^24 cap is on execution gas and the rest
+  is storage gas, and Sepolia mines such transactions every day (section 7). No v1 code sets or
+  cuts a gas limit; the Explorer takes the wallet's estimate. The one thing not known is whether
+  MetaMask offers a limit above 2^24 or cuts it. That can be seen without sending anything:
+  start a 24,000-byte upload in the Explorer on Sepolia, read the gas limit on the wallet's
+  confirmation screen, and reject it. If the wallet cuts the limit, the fix is small: split the
+  batch in two and use smaller chunks on chains with these prices. It is held until that check.
 - **In Sepolia ETH all of this is close to free today,** because the base fee there sits at its
   floor (about 20 wei). A full re-run of the content upload (90 files) is about 4 billion gas,
   about 0.0000001 ETH at that fee. At a base fee of 1 gwei it would be about 4 ETH.
