@@ -313,16 +313,42 @@ shows at a path. A lens is the defence; Everyone has none by design.
 The three constants are named, documented and covered by a gas test. If the measured worst case is
 above 20M gas the builder lowers `EVERYONE_RECORD_READS`. Raising any of them needs a question to James.
 
+**One call at a time.** A single Everyone read may use most of that budget. A client must not fold
+several of them into one `eth_call`. viem's `batch.multicall` does exactly that with concurrent
+reads, through Multicall3: N reads become one call that costs N times the gas, and nodes cap a
+single call (geth's default is 50M gas). Callers send Everyone reads one per call, or in small
+groups sized from the gas test. This holds for `resolvePlacement`, for `getFilesAtPath` with a
+blank list and for `getDirectoryPageEveryone`.
+
 ### 8.2 `EFSFileView` (new deployment)
 
-| Function                                                                                                              | Change                                                                                                                                                                                                                                                                                                                                                                             |
-| --------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `resolvePlacement(anchor, schema, attesters, thenEveryone)` → `(dataUID, attester, placedAt, fromEveryone, complete)` | **New.** The one resolver clients call. Lens walk as in `getFilesAtPath` today (including the whiteout terminal), then the library when `attesters` is blank or `thenEveryone` is true.                                                                                                                                                                                            |
-| `getFilesAtPath(anchor, attesters, schema, cursor, maxItems)`                                                         | Blank `attesters` no longer reverts. It returns everyone's files at the path, one item per file in force, **newest placement first**, so the first item is always the winner. Within the rule 10 limits; `item.attester` is the placement's author. The return type does not change; a caller that needs `complete` reads it from `resolvePlacement`, which scans the same window. |
-| `getDirectoryPageEveryone(parent, anchorSchema, attesters, excludeTagDefs, minWeights, cursor, maxItems)`             | **New.** Everyone's listing (rule 7). `attesters` are the real accounts in the list and may be blank: what they would list is always listed, and hiding and whiteouts are honoured from them and from each item's own author.                                                                                                                                                      |
-| `getDirectoryPageFiltered`, `getDirectoryPageBySchemaAndAddressList`                                                  | Blank `attesters` no longer reverts; it is the Everyone listing with no real accounts.                                                                                                                                                                                                                                                                                             |
-| `getDirectoryPageByAddressList`                                                                                       | Blank `attesters` returns every child anchor, newest first (the same rows as the existing unscoped `getDirectoryPage`), with its existing numeric cursor.                                                                                                                                                                                                                          |
-| `getDataMirrors`, `getDataMirrorsAllAttesters`                                                                        | Unchanged. Callers pass the winner as the attester.                                                                                                                                                                                                                                                                                                                                |
+| Function                                                                                                                                     | Change                                                                                                                                                                                                                                                                                                                                                                             |
+| -------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `resolvePlacement(anchor, schema, attesters, thenEveryone)` → `(outcome, dataUID, attester, placementUID, placedAt, fromEveryone, complete)` | **New.** The one resolver clients call. Lens walk as in `getFilesAtPath` today (including the whiteout terminal), then the library when `attesters` is blank or `thenEveryone` is true. The result is described below the table.                                                                                                                                                   |
+| `getFilesAtPath(anchor, attesters, schema, cursor, maxItems)`                                                                                | Blank `attesters` no longer reverts. It returns everyone's files at the path, one item per file in force, **newest placement first**, so the first item is always the winner. Within the rule 10 limits; `item.attester` is the placement's author. The return type does not change; a caller that needs `complete` reads it from `resolvePlacement`, which scans the same window. |
+| `getDirectoryPageEveryone(parent, anchorSchema, attesters, excludeTagDefs, minWeights, cursor, maxItems)`                                    | **New.** Everyone's listing (rule 7). `attesters` are the real accounts in the list and may be blank: what they would list is always listed, and hiding and whiteouts are honoured from them and from each item's own author.                                                                                                                                                      |
+| `getDirectoryPageFiltered`, `getDirectoryPageBySchemaAndAddressList`                                                                         | Blank `attesters` no longer reverts; it is the Everyone listing with no real accounts.                                                                                                                                                                                                                                                                                             |
+| `getDirectoryPageByAddressList`                                                                                                              | Blank `attesters` returns every child anchor, newest first (the same rows as the existing unscoped `getDirectoryPage`), with its existing numeric cursor.                                                                                                                                                                                                                          |
+| `getDataMirrors`, `getDataMirrorsAllAttesters`                                                                                               | Unchanged. Callers pass the winner as the attester.                                                                                                                                                                                                                                                                                                                                |
+| `everyoneReaderVersion()` → `1`                                                                                                              | **New.** A constant. One cheap call tells a client whether a chain's view has these readers; an older view reverts. The Explorer's per-chain check (section 5) and the SDK's deployment check both use it.                                                                                                                                                                         |
+
+What `resolvePlacement` returns:
+
+- `outcome`, a small enum (`uint8` in the ABI), so no caller has to guess from zeros:
+  - `Nothing` (0): every lens was tried and, with Everyone on, the whole list at the path was
+    scanned. Nothing is in force.
+  - `Found` (1): the other fields describe the winner.
+  - `WhitedOut` (2): a real account in the list has a whiteout here (ADR-0055). The search stopped
+    there and Everyone was not asked. This is a deliberate deletion; a client must not report it
+    as "not found".
+  - `Unknown` (3): a limit was reached before any placement in force was found. More may exist. A
+    client must not report "nothing here".
+- `placementUID`: the PIN that placed the winner. The library already has it (section 8.1, step
+  6). Clients use it to say where an answer came from, without rebuilding it from kernel readers.
+- `complete`: false when a limit cut the Everyone scan. It is always true for `Nothing` and
+  `WhitedOut` and always false for `Unknown`. For `Found` it can be either: false means a newer
+  placement may sit outside the window.
+- `fromEveryone`: true when Everyone supplied the winner and no lens did.
 
 Listing details:
 
@@ -331,7 +357,8 @@ Listing details:
   exists in the kernel, so Everyone accepts either.
 - A file anchor is kept when any of its newest `EVERYONE_LIST_TAIL = 32` targets has an active edge.
   This check is cheaper and looser than the resolver, so a listed file can still resolve to nothing
-  (for example when only a TAG is active). That is accepted; the file view says "nothing in force".
+  (for example when only a TAG is active). That is accepted: `resolvePlacement` answers `Nothing`
+  or `Unknown`, and the file view says so. A row in an Everyone listing is not a promise.
 - A file is hidden when a real account in the list, or that copy's own author, has an exclude tag on
   any of those in-force targets. A folder is hidden when a real account, or the folder anchor's
   creator, has one on the folder. This is the same "any copy" union the lens listing uses today
@@ -362,8 +389,9 @@ Listing details:
 - **Next-chunk link.** When the file came from Everyone, the `web3-next-chunk` link carries
   `lenses=<winner's address>` instead of the original value. Otherwise a newer placement arriving
   between chunk requests would splice two files. For lens-resolved files the link is unchanged.
-- **Not found.** Two distinct bodies: "Not Found: nobody has a file placed here", and, when the scan
-  was incomplete, "Not Found: no file in force among the most recent placements checked".
+- **Not found.** Two distinct bodies, matching the view's outcomes: "Not Found: nobody has a file
+  placed here" (`Nothing`), and "Not Found: no file in force among the most recent placements
+  checked" (`Unknown`). A whiteout keeps the response it has today.
 - **Size.** The router is 18,634 bytes of 24,576 today; the probe's whole scan was about 5,000
   bytes including parts the router does not need. A size test guards the limit.
 
@@ -384,7 +412,13 @@ Reads:
 
 - One helper, `resolveWinner(anchor, lensState)`, calls `EFSFileView.resolvePlacement` once. It
   replaces the three hand-written lens walks: `utils/efs/swarmDownload.ts` `readAuthorClaim`,
-  `MirrorsPanel.tsx` `resolveDataUID`, and the walk in `TagModal.tsx`.
+  `MirrorsPanel.tsx` `resolveDataUID`, and the walk in `TagModal.tsx`. It passes the four
+  outcomes on, so the file view can say "deleted by a lens" and "could not check everything"
+  apart from "nothing here".
+- Everyone reads go one per `eth_call` (section 8.1). The Explorer's client does not batch reads
+  today (`services/web3/wagmiConfig.tsx` sets no `batch`); keep it so for these readers, and do not
+  put them in an explicit `multicall` as the sort and list panes do for their own reads.
+- The per-chain check for the new readers is one call to `everyoneReaderVersion()`.
 - **Opening a file under Everyone:** resolve the winner first, then run today's single-lens path
   with the winner as the only lens (`utils/efs/fetchFileContent.ts`, the fingerprint check, the
   mirrors panel). The download, the claim lookup and later chunks then all name the same author, so
@@ -407,11 +441,17 @@ Second slice (can be cut): the "Other versions at this path" list, from `getFile
 
 ### 8.5 SDK (for the v1 SDK dev's own design)
 
-- A blank lens list is everyone: `getFilesAtPath(anchor, [])`, first item wins. A list ending in
-  `everyone` uses `resolvePlacement`.
-- Results carry `fromEveryone`, so an app can mark files that no chosen lens vouched for, and
-  `complete`.
-- Do not rebuild the winner from kernel readers in TypeScript (section 6.1 B).
+- Resolve with `resolvePlacement` for every Everyone read, a blank list and a list ending in
+  `everyone` alike. Only it returns `outcome`, `complete`, `fromEveryone` and the placement record.
+  `getFilesAtPath` with a blank list is for listing the copies at a path.
+- `fromEveryone` lets an app mark files that no chosen lens vouched for. `outcome` keeps a deletion
+  by a lens (`WhitedOut`) and a scan cut short (`Unknown`) apart from "nothing here".
+- `placementUID` is the record to cite for where an answer came from. Do not rebuild the winner, or
+  its placement, from kernel readers in TypeScript (section 6.1 B).
+- Send Everyone reads one per call, never through the multicall batch (section 8.1).
+- A row in an Everyone listing may resolve to `Nothing` or `Unknown` when opened (section 8.2).
+- `everyoneReaderVersion()` tells the SDK whether a deployment's view can read Everyone. Against an
+  older view a blank list should be a clear "this deployment cannot read Everyone" error.
 - After the Sepolia redeploy the view and router addresses change; the SDK's pinned addresses and
   its `web3://` examples follow.
 - Fetching later chunks under Everyone must use the winner's address as the lens (section 8.3).
@@ -458,6 +498,8 @@ Contracts:
 - Router chunks: a multi-chunk file under Everyone; the next-chunk link names the winner; a newer
   placement between chunk requests does not change the file being served.
 - Whiteout above `everyone` ends the search; a blank list ignores whiteouts.
+- `resolvePlacement`: each of the four outcomes, with `complete` as section 8.2 states it;
+  `placementUID` equals what `getActivePin` reports for the winner; `everyoneReaderVersion()` is 1.
 - **Agreement:** for generated states, `EFSRouter` and `EFSFileView.resolvePlacement` name the same
   DATA and author, and `getFilesAtPath(anchor, [])` lists that placement first.
 - Listings: blank on each listing function; a mixed list never lists less than its lenses alone;
@@ -490,7 +532,11 @@ replaced by "resolve the winner first".
 2. **Hiding under View all.** Keep hiding `system`- and `nsfw`-tagged items (recommended, and what
    the 2026-06-14 note said), or show literally everything? If kept, the tags that count are those
    from the Explorer's default accounts and from each item's own author. A stranger's tag never
-   hides someone else's file.
+   hides someone else's file. For the choice: James's v2 ruling of 2026-11-25 calls "View all
+   /nsfw/ or /cypherpunk/ anyone has ever tagged" important for censorship resistance. Hiding by
+   default does not take that away. It is a default of the Explorer's filter drawer, where `nsfw`
+   and `system` are set to "exclude" today and a person can switch either off, and nothing is
+   removed on chain.
 3. **Sepolia.** Agree in principle to redeploy the router and file view at new addresses once the
    work is reviewed? The final yes is still asked at deploy time.
 
