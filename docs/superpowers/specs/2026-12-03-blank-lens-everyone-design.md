@@ -488,12 +488,14 @@ were weighed:
 
 - **Only what Everyone supplied (drafted, rule 8).** Rows a lens supplies are judged by the
   lenses, as today. Adding `everyone` to a list then never removes a row, and strangers cannot
-  hide the default accounts' content.
-- _Everything, whenever no lens has voted._ This is v2's rule: its public tier answers when
-  nobody in the lens has a stance. One tag from any account then hides a default account's
-  folder or file from every default visitor, until two accounts vote no or a default account
-  votes no on that record. On Sepolia each vote costs about 4.7M gas, and the defence has to
-  be repeated for every record and tag name.
+  hide the default accounts' content. v2's tag design agrees on the principle: "Only lens
+  authors can hide things" (planning `Reviews/2026-11-25-tag-model-spec.md`, 3.2).
+- _Everything, whenever no lens has voted._ This carries v2's lens-first order (3.1 of the same
+  spec) over to filters. v2 itself never lets its public tier hide anything; there a stranger's
+  yes can only add a row. One tag from any account would then hide a default account's folder
+  or file from every default visitor, until two accounts vote no or a default account votes no
+  on that record. On Sepolia each vote costs about 4.7M gas, and the defence has to be
+  repeated for every record and tag name.
 - _Everything, once a minimum number of accounts has voted._ The caller would choose the
   number. It only raises the price a little, because addresses are free.
 
@@ -1360,9 +1362,10 @@ is superseded; a setting for the person's own gateways is separate work.
    separate gateway-settings work.
 3. **May the crowd hide what a lens supplies?** Drafted: no. With a list that ends in everyone,
    the crowd's vote is asked only about files and folders that Everyone supplied (rule 8,
-   section 6.4). The alternative asks the crowd about everything no lens has voted on, which is
-   v2's rule. Then one tag from any account hides a default account's folder or file from every
-   default visitor until it is out-voted. The question only arises under "defaults, then
+   section 6.4). The alternative asks the crowd about everything no lens has voted on. Then one
+   tag from any account hides a default account's folder or file from every default visitor
+   until it is out-voted. v2's tag design agrees with the draft: there, strangers cannot hide
+   what a lens shows (its tag spec, 3.2). The question only arises under "defaults, then
    everyone" in point 1. Under "everyone only" there are no lenses, and the crowd decides
    everywhere.
 
