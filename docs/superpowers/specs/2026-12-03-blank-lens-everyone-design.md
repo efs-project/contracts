@@ -606,6 +606,38 @@ prices (a new slot costs 22,100 gas). Sepolia does not; see below the table.**
   caught up in two calls with a new vote arriving before the catch-up.
 - The probe's counter is a minimal one. The contracts PR measures the real one.
 
+**An upload on Sepolia today, without this design** (read-only simulation against live Sepolia
+on 2026-12-03, blocks 12,265,865 to 12,265,890, from a new account; nothing sent). It is here
+because a vote and an upload are the same kind of write, and both depend on what Sepolia now
+charges.
+
+| Transaction of a 4,096-byte on-chain upload into one new folder | Gas on Sepolia |
+| --------------------------------------------------------------- | -------------- |
+| New folder record                                               | 4,020,456      |
+| File bytes stored as contract code (one 4,096-byte chunk)       | 6,543,264      |
+| Chunk manager contract                                          | 812,612        |
+| DATA record                                                     | 1,069,738      |
+| MIRROR, three key records and three properties (one batch)      | 16,969,828     |
+| File record                                                     | 4,099,648      |
+| Placement pin and three property pins (one batch)               | 15,761,495     |
+| Two visibility tags                                             | 6,973,247      |
+| **Total, eight transactions**                                   | **56,250,288** |
+
+- A full 24,000-byte chunk of file bytes is 37,323,833 gas on Sepolia, against 5,244,489 on the
+  older prices. The same upload with a 24,000-byte file totals 87,030,857.
+- The content upload script (contracts PR #48, not merged) stores no bytes on chain; it records
+  IPFS addresses. One new file in one new folder is six transactions and 49,005,660 gas.
+- Every transaction fits Sepolia's block (200,000,000 gas). Two need a gas limit above 2^24
+  (16,777,216): the seven-record batch and a full chunk. The simulation, which applies the
+  chain's validity rules, accepts them with a higher limit. A real wallet has not been tried
+  (section 14).
+- Sepolia has no `data` transport record, so the Explorer's inline path for small files is off
+  there and every on-chain upload stores its bytes as contract code.
+- **The devnet charges the older prices.** It is anvil 1.10.0 on a fork of Sepolia from before
+  the change. One write to a new storage slot costs 43,106 gas there and 126,105 on Sepolia; a
+  24,000-byte code deploy costs 5,244,489 there and 37,622,322 on Sepolia (gas estimates, same
+  day).
+
 ## 8. The design, part by part
 
 ### 8.1 Shared library: newest from anyone
@@ -965,7 +997,10 @@ ships with the rest (section 10).
   and new links use the new router. Stable link names that survive a router change are ADR-0060
   (proposed, not adopted) and are not part of this work.
 - **Shared testing happens on the devnet first.** Before relying on it, check what is deployed
-  there: in August it ran its own addresses and not Sepolia's layout.
+  there: in August it ran its own addresses and not Sepolia's layout, and on 2026-12-03 its
+  router and file view were not at the addresses `deployedContracts.ts` lists for it. It needs a
+  fresh deploy for this work in any case. The devnet tests behaviour; it charges the older
+  prices, so it does not test gas on Sepolia (section 7).
 - **A new chain needs no catch-up.** On the devnet and a local chain the counter is wired in
   from the first block, so every tag is counted from its first vote.
 - **Sepolia comes last,** once the work is merged. Each step below is a deployment and waits for
@@ -1121,9 +1156,14 @@ Contracts:
   listings read before and after and found identical.
 - Gas for a tag and a removal with the counter against the same without it, including the first
   vote on a pair; contract size for `EdgeResolver`.
-- The same writes priced on Sepolia's rules before the Sepolia step: on a chain that runs the
-  Glamsterdam prices, or by a read-only estimate against Sepolia with the new code placed by a
-  state override. Nothing is sent.
+- The same writes priced on Sepolia's rules before the Sepolia step, by a read-only gas estimate
+  or simulation against live Sepolia with the new code placed by a state override. Nothing is
+  sent. This is the only reliable way today. A local chain and the devnet charge the older
+  prices (section 7), and the v2 PM reports that anvil 1.8.3 accepts `--hardfork amsterdam` but
+  still charges the prague prices. So a pass on a local chain or the devnet says nothing about
+  gas on Sepolia.
+- Every write the Explorer sends in this design is checked against 2^24 gas on Sepolia's prices.
+  A vote is one tag and stays far below it (about 4.7M).
 - Router: no option, blank, `everyone`, account then `everyone`, entries after `everyone`, an
   unreadable entry alone (must not widen), an unreadable entry before `everyone` (400), a literal
   zero address before `everyone` (served), `everyone` as the 21st entry (ignored), address
@@ -1337,12 +1377,28 @@ curation (token-curated registries, Kleros Curate); Douceur, "The Sybil Attack" 
 - **A vote is a full tag write, and v1's tag write is heavy.** It costs about 1.0M to 1.3M gas
   on the older prices and about 4.7M on Sepolia today, with or without the counter. A lighter
   way to vote is not part of this work.
-- **Uploads on Sepolia since its price change are not known to have been tried.** A new slot
-  has cost five times as much there since 2026-10-06, so an upload into new folders costs
-  several times what it did. The Explorer's upload sets no fixed gas limit and takes the
-  wallet's estimate, which is the right behaviour. Whether a large upload still fits one
-  transaction there has not been checked. It should be tried before anyone relies on it, and it
-  matters for the devnet only if the devnet runs the same prices.
+- **Uploads on Sepolia cost several times more gas since its price change, and a real wallet
+  has not been tried.** This is outside this design, but votes and uploads meet the same chain.
+  A simulation against live Sepolia (section 7) puts a small on-chain upload into one new folder
+  at about 56M gas over eight transactions, and a full 24,000-byte chunk at about 37M. Each
+  fits the block. Two of them, the seven-record batch (about 17.0M) and a full chunk, need a gas
+  limit above 2^24. The chain's rules allow that, because the 2^24 cap is on execution gas and
+  the rest is storage gas. A wallet or RPC provider that still cuts every gas limit at 2^24
+  would make those two fail, and every upload with them. The Explorer sets no gas limit of its
+  own and takes the wallet's estimate. One real upload on Sepolia would settle it; that is a
+  write to Sepolia and waits for James's yes. If it fails, the fix is small: split the batch in
+  two and use smaller chunks on chains with these prices.
+- **In Sepolia ETH all of this is close to free today,** because the base fee there sits at its
+  floor (about 20 wei). A full re-run of the content upload (90 files) is about 4 billion gas,
+  about 0.0000001 ETH at that fee. At a base fee of 1 gwei it would be about 4 ETH.
+- **The Sepolia deploys in this work also need a gas limit above 2^24.** Contract code costs
+  about 1,570 gas a byte there (37.6M for 24,000 bytes, section 7). The new `EdgeResolver` code
+  is about 12.5 KB, and the router and the file view are about 17 KB and 16 KB before this
+  work adds to them. That is about 20M to 27M gas for each, worked out and not measured. Each
+  deploy is estimated against live Sepolia before it is sent, and the sender must accept that
+  gas limit.
+- **The devnet does not show Sepolia's gas.** It charges the older prices (section 7). Gas for
+  the Sepolia step comes from estimates against live Sepolia (section 9).
 - Tags from before the counter are not counted until someone runs the catch-up for that item.
   Until then any old tag of that name applies, whatever its number. An item with a very long tag
   list can have its catch-up delayed by someone who keeps changing a vote; each delay costs them
