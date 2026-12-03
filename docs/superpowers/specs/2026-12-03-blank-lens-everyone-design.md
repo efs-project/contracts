@@ -738,6 +738,11 @@ This part needs no contract and can ship before the rest.
   refuses `https://` and `http://` mirrors by default with a typed "needs approval" error that
   names the host, and fetches only the hosts the caller approves. Its existing `allowHosts` is
   only the exception list of its private-address guard and does not carry this rule.
+- If James adopts the gateway rule (rule 14), the SDK applies it to its own built-in gateways
+  too. The SDK dev reports that it fetches IPFS and Arweave through default gateways today
+  (`ipfs.io` and `dweb.link`, `arweave.net`) with no approval step, and that Swarm has no
+  default. Whether those defaults stay as the app developer's choice, or the app must name its
+  gateways as it does for Swarm, is for the SDK's own design.
 
 ### 8.7 Documents
 
