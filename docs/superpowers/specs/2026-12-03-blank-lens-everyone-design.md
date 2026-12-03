@@ -34,7 +34,7 @@ in the list still decides on its own, as today.
 What gets built: a new stateless `EFSRouter` and `EFSFileView`, a new vote counter contract, and
 one upgrade of the tag resolver (`EdgeResolver`) so that it tells the counter about every tag made
 or removed. The schemas are not touched. On Sepolia the upgrade is a Safe transaction. A typical
-Everyone read costs about 0.2M gas (section 7).
+Everyone read costs about 0.2M gas, and counting adds about 2% to the cost of a tag (section 7).
 
 Two points are still open for James (section 11).
 
@@ -557,14 +557,43 @@ What they mean:
   build uses one budget per call instead (rule 13).
 - The tag rows measure the rules that were set aside (section 6.4). The first one, 33,000, is
   also the cost of the fallback for an item whose old tags are not counted yet.
-- **The vote counter has not been measured.** Estimates, for the contracts PR to replace: a tag
-  write costs about 13,000 to 15,000 gas more than today (one call to the counter and one
-  storage update), and about 32,000 more for the first vote ever on an item and tag name (a new
-  storage slot). Where the newer storage prices of EIP-8037 apply, a new slot costs about five
-  times as much, so that first vote is the expensive case. Reading a count is one call and one
-  storage read.
+- The vote counter was measured in a third probe run (below).
 - The listing row measured a looser check than this design now uses (section 8.2). Deciding each
   file row with the full walk is estimated at about twice that; the contracts PR measures it.
+
+**The vote counter (third probe run).** A copy of `EdgeResolver` with the call added, and a
+minimal counter behind a transparent proxy, were run next to the unchanged contracts on a local
+chain. Gas is the whole transaction, from its receipt.
+
+| Case                                                        | Today     | With the counter | Added  |
+| ----------------------------------------------------------- | --------- | ---------------- | ------ |
+| A tag: first vote ever on the item and tag name             | 1,273,968 | 1,308,878        | 34,910 |
+| A tag: a second account votes on the same item and name     | 1,011,331 | 1,028,946        | 17,615 |
+| The account changes its vote                                | 595,835   | 614,089          | 18,254 |
+| The account removes its vote                                | 188,074   | 205,241          | 17,167 |
+| Upload's visibility tags, one new folder                    | 1,038,146 | 1,073,059        | 34,913 |
+| Upload's visibility tags, two new folder levels             | 1,887,158 | 1,947,996        | 60,838 |
+| Upload's visibility tags, one existing folder (new account) | 761,451   | 779,059          | 17,608 |
+| Upload's visibility tags, two existing folders              | 1,338,568 | 1,364,796        | 26,228 |
+| Upload's visibility tags, three existing folders            | 1,981,862 | 2,016,688        | 34,826 |
+
+- The counter adds about 17,000 to 18,000 gas to a vote, and about 35,000 to the first vote ever
+  on an item and tag name. That is 2% to 3.5% of what the same write costs today. Later tags in
+  one transaction pay less (about 9,000 each, or 26,000 for a first vote), because the counter
+  is already loaded.
+- An upload pays it once per visibility tag it writes: one for each folder the account has not
+  tagged before. The rows above are that step of an upload on its own.
+- Where the newer storage prices of EIP-8037 apply, a first vote would add about 123,000 and a
+  later vote about 25,000. This is worked out from the price table and not measured. The tag
+  write itself grows by much more there, because it creates many new slots of its own.
+- Catch-up costs about 30,500 gas for each TAG record on the item, whatever its tag name. A
+  call capped at 16.7M gas covers about 500 records.
+- Size: the call adds 436 bytes to `EdgeResolver` (12,023 to 12,459 of 24,576). The probe's
+  counter is 4,316 bytes.
+- The same run checked the counting itself against a hand count: a change of side, the removal
+  of a tag that was already replaced, numbers cut at both ends, zero as a yes, and an old item
+  caught up in two calls with a new vote arriving before the catch-up.
+- The probe's counter is a minimal one. The contracts PR measures the real one.
 
 ## 8. The design, part by part
 
@@ -1030,8 +1059,8 @@ once, in the one-time setup step of its upgrade. It gets no owner and no setter.
   catch-up. That is how a new version gets its data ready over old tags, in chunks.
 
 **Every TAG is a vote,** whatever its definition. That includes the folder-visibility tags an
-upload writes (their definition is a schema UID). The builder measures what that adds to an
-upload and may leave schema-UID definitions out (section 13).
+upload writes (their definition is a schema UID). In the probe that adds 2% to 3.5% to that step
+of an upload (section 7). The builder may still leave schema-UID definitions out (section 13).
 
 **What it does not do.** It does not know who voted (the resolver does), keeps nothing per
 voter, weighs nobody, and does not stop one person voting from many addresses.
@@ -1168,7 +1197,10 @@ is superseded; a setting for the person's own gateways is separate work.
 **Calls made here that James can overrule:**
 
 - A lens that voted no keeps Everyone out for that tag, the same way a lens's file comes before
-  Everyone's (rule 8).
+  Everyone's (rule 8). v2's tag design has the same order: its public tier answers only when
+  nobody in the lens has a stance (planning `Reviews/2026-11-25-tag-model-spec.md`, 3.1). The
+  two differ among lenses: v2 lets the first lens with a stance decide, and v1 keeps today's
+  rule that any lens's yes applies (ADR-0054).
 - The crowd rule is fixed at "half or more" in the view. A caller cannot ask for another share
   yet.
 - Apply and Not apply write +65,535 and −65,535. Numbers are cut to −65,536…65,535 before they
@@ -1285,8 +1317,8 @@ curation (token-curated registries, Kleros Curate); Douceur, "The Sybil Attack" 
   after (section 9). It takes a Safe transaction.
 - A fault in the counter stops every tag and tag removal until the Safe replaces its code
   (section 8.9). Pins are not affected.
-- Every tag costs more gas than today. The figures in section 7 are estimates and the first
-  vote on an item and tag name is the expensive case.
+- Every tag costs more gas than today: about 2% more for a vote and about 3.5% more for the
+  first vote on an item and tag name, measured in a probe (section 7).
 - Tags from before the counter are not counted until someone runs the catch-up for that item.
   Until then any old tag of that name applies, whatever its number. An item with a very long tag
   list can have its catch-up delayed by someone who keeps changing a vote; each delay costs them
