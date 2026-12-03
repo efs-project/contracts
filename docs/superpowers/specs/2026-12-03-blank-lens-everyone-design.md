@@ -731,8 +731,9 @@ Sepolia when ready.
 James's longer plan is a browsable public view of the whole database with community moderation:
 tags carry a signed number, so many accounts can say yes or no, and a client can use the count or
 an average. He also recalls designing an on-chain count of positive and negative tags with a
-running average. That is not in the live v1 kernel (it keeps only whether anyone has an active
-edge on an item, not which way each account's tag points). A search of the planning vault's
+running average. That is not in the live v1 kernel: it keeps each account's own tag and number,
+and whether anyone has an active edge on an item, but no count of yes and no across accounts. A
+search of the planning vault's
 designs, brainstorms and decisions log did not find that note; his v2 ruling T-4 (signed number,
 the sign is the stance) and ADR-0041 ("vote weight") are the nearest records.
 
