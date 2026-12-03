@@ -535,3 +535,60 @@ test("clearFetchFileContentCache prevents in-flight reads from repopulating stal
     globalThis.fetch = originalFetch;
   }
 });
+
+test("onMirrorUri hears the chosen mirror before its bytes are fetched, and only on a real mirror fetch", async () => {
+  const ipfsUri = "ipfs://bafyearly/example.txt";
+  const events: string[] = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () => {
+    events.push("fetch");
+    return {
+      ok: true,
+      headers: { get: (name: string) => (name.toLowerCase() === "content-type" ? "text/plain" : null) },
+      arrayBuffer: async () => new TextEncoder().encode("early").buffer,
+    };
+  }) as any;
+
+  try {
+    const mirrorClient = {
+      chain: { id: 31337 },
+      readContract: async () => [
+        200n,
+        "0x",
+        [
+          {
+            key: "Content-Type",
+            value: `message/external-body; access-type=URL; URL="${ipfsUri}"; content-type="text/plain"`,
+          },
+        ],
+      ],
+    };
+    const args = {
+      routerAddress: `0x${"1".repeat(40)}` as `0x${string}`,
+      routerAbi: [],
+      publicClient: mirrorClient as any,
+      lensAddresses: [`0x${"a".repeat(40)}`],
+      resourcePath: ["docs", "early.txt"],
+      onMirrorUri: (uri: string) => events.push(`uri:${uri}`),
+    };
+
+    await fetchFileContent(args);
+    assert.deepEqual(events, [`uri:${ipfsUri}`, "fetch"]);
+
+    // A cache hit fetches nothing and doesn't report a URI; the caller starts its own lookup.
+    events.length = 0;
+    const cached = await fetchFileContent(args);
+    assert.equal(cached.mirrorUri, ipfsUri);
+    assert.deepEqual(events, []);
+
+    // An on-chain body has no mirror to report.
+    const onchainClient = {
+      chain: { id: 31337 },
+      readContract: async () => [200n, "0x6869", [{ key: "Content-Type", value: "text/plain" }]],
+    };
+    await fetchFileContent({ ...args, publicClient: onchainClient as any, resourcePath: ["docs", "onchain2.txt"] });
+    assert.deepEqual(events, []);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

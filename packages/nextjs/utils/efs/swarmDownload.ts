@@ -339,17 +339,30 @@ export async function checkMirrorBytes(
   args: { fileAnchor: string; lenses: readonly string[]; uri: string; bytes: Uint8Array },
   timeoutMs = 20_000,
 ): Promise<CheckOutcome> {
-  if (!reader) return "lookup-failed";
+  const claim = await lookupAuthorClaim(reader, args, timeoutMs);
+  return claim ? outcomeOf(claim, args.bytes) : "lookup-failed";
+}
+
+/**
+ * The claim half of `checkMirrorBytes`, for callers that can start it before the bytes arrive (so
+ * the chain lookup overlaps the download). Never throws: null means the lookup failed, which
+ * `outcomeOf`'s callers treat as `lookup-failed`.
+ */
+export async function lookupAuthorClaim(
+  reader: ClaimReader | null,
+  args: { fileAnchor: string; lenses: readonly string[]; uri: string },
+  timeoutMs = 20_000,
+): Promise<AuthorClaim | null> {
+  if (!reader) return null;
   try {
-    const claim = await withTimeout(
+    return await withTimeout(
       readAuthorClaim(reader, { fileAnchor: args.fileAnchor, lenses: args.lenses, uri: args.uri }),
       timeoutMs,
       "The fingerprint lookup timed out.",
     );
-    return outcomeOf(claim, args.bytes);
   } catch (e) {
     console.warn("Fingerprint lookup failed", e);
-    return "lookup-failed";
+    return null;
   }
 }
 

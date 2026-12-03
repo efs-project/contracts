@@ -140,8 +140,10 @@ with an active placement PIN) and requires the mirror among that author's active
 mirrors in the window the router scans (the author's newest 500 entries). It
 then reads **that author's** `contentHash` PROPERTY (specs/10 §2.2: base16, or
 base32 accepted on read) and checks the fetched bytes before showing them. The
-file preview waits for the chain reader rather than show bytes it couldn't check
-yet:
+file preview starts that lookup as soon as the router names the mirror, so it
+runs alongside the download, and waits for the chain reader rather than show
+bytes it couldn't check yet. The badges appear in the side preview and in
+fullscreen:
 
 - **match** → shown through the normal preview for the file's type, badged
   **Fingerprint matches** (it proves the bytes are the publisher's, not that
@@ -159,7 +161,8 @@ open* (anything but a mismatch is shown), because live Sepolia already holds 67
 curated files whose `contentHash` is a legacy bare-`0x` keccak claim, and such a
 claim is not evidence of tampering. Swarm *fails closed* (only a verified copy is
 shown), because there is no legacy Swarm content to break. Both go through one
-shared check (`checkMirrorBytes`) and one policy (`mirrorAction`) in
+shared check (`checkMirrorBytes`, or its halves `lookupAuthorClaim` +
+`outcomeOf`) and one policy (`mirrorAction`) in
 `packages/nextjs/utils/efs/swarmDownload.ts`.
 
 **Swarm in the v1 Explorer.** A MIRROR with a public `bzz://<64 lowercase hex>`

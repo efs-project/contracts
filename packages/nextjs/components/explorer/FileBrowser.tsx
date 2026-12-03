@@ -44,15 +44,17 @@ import { computeExcludesPending, tagsRootGateDecision } from "~~/utils/efs/exclu
 import { clearFetchFileContentCache, fetchFileContent as fetchFileContentUtil } from "~~/utils/efs/fetchFileContent";
 import { SORT_OVERLAY_ABI } from "~~/utils/efs/sortOverlay";
 import {
+  type CheckOutcome,
   SwarmDownloadOnly,
   type SwarmSelection,
-  checkMirrorBytes,
   currentSwarmSelection,
+  lookupAuthorClaim,
   mirrorAction,
   mirrorKind,
+  outcomeOf,
   swarmReadScope,
 } from "~~/utils/efs/swarmDownload";
-import { TRANSPORT_LABELS, resolveGatewayUrl } from "~~/utils/efs/transports";
+import { TRANSPORT_LABELS, detectTransport, resolveGatewayUrl } from "~~/utils/efs/transports";
 import { safeDownloadName } from "~~/utils/markdown/downloadName";
 import { MAX_RENDER_BYTES } from "~~/utils/markdown/limits";
 import { looksLikePdf, sniffContent } from "~~/utils/markdown/sniff";
@@ -890,6 +892,22 @@ export const FileBrowser = ({
       // Router-read + chunk-reassembly + external-mirror logic now lives in the
       // pure util (utils/efs/fetchFileContent.ts), shared with the Overview hook.
       // Cancellation (fetchId) and all setState stay here in the component.
+      // The fingerprint lookup needs only the mirror URI, so it starts as soon as the router names
+      // the mirror and runs while the gateway download does. It waits for the chain reader rather
+      // than treat "not loaded yet" as a failed lookup, and stops waiting if the download fails.
+      let downloadFailed = false;
+      const startClaimLookup = (uri: string) =>
+        (async () => {
+          let reader = claimReaderRef.current;
+          for (let waited = 0; !reader && waited < 15_000; waited += 100) {
+            await new Promise(resolve => setTimeout(resolve, 100));
+            if (fetchId !== fetchIdRef.current || downloadFailed) return null;
+            reader = claimReaderRef.current;
+          }
+          return lookupAuthorClaim(reader, { fileAnchor: item.uid, lenses: lensAddresses, uri });
+        })();
+      let claimLookup: ReturnType<typeof startClaimLookup> | null = null;
+
       const { bytes, contentType, transport, source, mirrorUri } = await fetchFileContentUtil({
         chainId: targetNetwork.id,
         routerAddress: efsRouter.address as `0x${string}`,
@@ -897,6 +915,12 @@ export const FileBrowser = ({
         publicClient,
         lensAddresses,
         resourcePath: [...currentPathNames, item.name],
+        onMirrorUri: uri => {
+          if (detectTransport(uri) !== "data" && resolveGatewayUrl(uri)) claimLookup = startClaimLookup(uri);
+        },
+      }).catch((e: unknown) => {
+        downloadFailed = true;
+        throw e;
       });
 
       // Discard results from a superseded fetch (user clicked a different file).
@@ -912,18 +936,9 @@ export const FileBrowser = ({
       let checked: Verification | null = null;
       // Only bytes actually fetched over HTTP(S) can be checked (a magnet: mirror is never fetched).
       if (source === "mirror" && mirrorUri && resolveGatewayUrl(mirrorUri)) {
-        let reader = claimReaderRef.current;
-        for (let waited = 0; !reader && waited < 15_000; waited += 100) {
-          await new Promise(resolve => setTimeout(resolve, 100));
-          if (fetchId !== fetchIdRef.current) return;
-          reader = claimReaderRef.current;
-        }
-        const outcome = await checkMirrorBytes(reader, {
-          fileAnchor: item.uid,
-          lenses: lensAddresses,
-          uri: mirrorUri,
-          bytes,
-        });
+        // A cache hit doesn't call onMirrorUri, so the lookup starts here instead.
+        const claim = await (claimLookup ?? startClaimLookup(mirrorUri));
+        const outcome: CheckOutcome = claim ? outcomeOf(claim, bytes) : "lookup-failed";
         if (fetchId !== fetchIdRef.current) return;
         if (outcome === "mismatch" || mirrorAction(mirrorKind(mirrorUri), outcome) === "refuse") {
           setFetchError({
@@ -2435,9 +2450,21 @@ export const FileBrowser = ({
               <XMarkIcon className="w-6 h-6" />
             </button>
 
-            {/* File name */}
-            <div className="absolute top-4 left-1/2 -translate-x-1/2 text-white/70 text-sm font-medium">
-              {selectedFile.name}
+            {/* File name, with the same transport and fingerprint badges as the side preview.
+                Clicks here must not reach the backdrop, which closes the viewer. */}
+            <div
+              className="absolute top-4 left-1/2 -translate-x-1/2 max-w-[60vw] flex flex-col items-center gap-1"
+              onClick={e => e.stopPropagation()}
+            >
+              <div className="text-white/70 text-sm font-medium truncate max-w-full">{selectedFile.name}</div>
+              {fileContent && !isFileLoading && fileContentType && (
+                <div className="flex gap-1.5 items-center">
+                  <span className="badge badge-sm badge-outline text-white/70">
+                    {TRANSPORT_LABELS[fileTransportType as keyof typeof TRANSPORT_LABELS] || fileTransportType}
+                  </span>
+                  {verification && <VerificationBadge state={verification} />}
+                </div>
+              )}
             </div>
 
             {/* Gallery nav arrows */}
