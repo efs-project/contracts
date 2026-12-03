@@ -140,8 +140,10 @@ with an active placement PIN) and requires the mirror among that author's active
 mirrors in the window the router scans (the author's newest 500 entries). It
 then reads **that author's** `contentHash` PROPERTY (specs/10 §2.2: base16, or
 base32 accepted on read) and checks the fetched bytes before showing them. The
-file preview waits for the chain reader rather than show bytes it couldn't check
-yet:
+file preview starts that lookup as soon as the router names the mirror, so it
+runs alongside the download, and waits for the chain reader rather than show
+bytes it couldn't check yet. The badges appear in the side preview and in
+fullscreen:
 
 - **match** → shown through the normal preview for the file's type, badged
   **Fingerprint matches** (it proves the bytes are the publisher's, not that
@@ -159,7 +161,8 @@ open* (anything but a mismatch is shown), because live Sepolia already holds 67
 curated files whose `contentHash` is a legacy bare-`0x` keccak claim, and such a
 claim is not evidence of tampering. Swarm *fails closed* (only a verified copy is
 shown), because there is no legacy Swarm content to break. Both go through one
-shared check (`checkMirrorBytes`) and one policy (`mirrorAction`) in
+shared check (`checkMirrorBytes`, or its halves `lookupAuthorClaim` +
+`outcomeOf`) and one policy (`mirrorAction`) in
 `packages/nextjs/utils/efs/swarmDownload.ts`.
 
 **Swarm in the v1 Explorer.** A MIRROR with a public `bzz://<64 lowercase hex>`
@@ -185,17 +188,21 @@ isn't a bare origin is refused with a visible message. There is no default. Plai
   copy, never to a plain-http (local) Bee, whose `/bzz/` shares the node's API origin.
 
 The request carries the browser's `Origin`, so the gateway learns the reader's
-IP address, the root and the Explorer's origin. Any mirror
-containing a 128-hex-digit run (an encrypted Swarm reference carries its key),
-however disguised, is hidden there and kept out of error messages, as is any
-Swarm link that isn't a public root. The value stays public on chain and in the
+IP address, the root and the Explorer's origin. Any mirror that may carry a Swarm
+decryption key (an encrypted reference is 128 hex digits, the second half its
+key) is hidden in the Mirrors list and kept out of error messages, by the same
+rule as the v1 SDK's `containsSwarmKey` (sdk ADR-0022): after deleting tab/LF/CR,
+also scanning the parsed URL, and decoding each run of `%XX` escapes as UTF-8, any
+token with 128 or more hex digits counts; `data:` is exempt. A mirror with a tab
+or line break is hidden too (what is stored differs from what a browser fetches),
+as is any Swarm link that isn't a public root. The value stays public on chain and in the
 debug pages; the Explorer only avoids echoing it. A Bee reference is a locator,
 not a hash claim or a retention guarantee.
 
 **Writing Swarm links.** The paste flows accept `bzz://<64 hex>/` only, and only
 where the chain has a `/transports/swarm` anchor (any attester can create one; the
-name is then permanent). No written URI may contain a key-shaped token or
-hidden/quote characters. "Fetch Info" computes the size and fingerprint from the
+name is then permanent). No written URI may carry a key by that rule, a tab or
+line break, or hidden/quote characters. "Fetch Info" computes the size and fingerprint from the
 gateway copy. The router ranks `bzz://` with `https://` (lowest tier, the
 author's newest such mirror wins), so adding a Swarm mirror after an HTTPS one
 makes the file Swarm-served.

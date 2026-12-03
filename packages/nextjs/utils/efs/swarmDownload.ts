@@ -96,7 +96,66 @@ export class SwarmDownloadOnly extends Error {
 // Stripped before matching so a disguised scheme or key can't slip past by spelling.
 const DISGUISE =
   /["'\\\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/g;
-const KEY_SHAPED = /[0-9a-f]{128}/i;
+
+/** Hex digits an encrypted Swarm reference carries (32-byte address + 32-byte decryption key). */
+const SWARM_KEY_HEX_DIGITS = 128;
+
+/**
+ * True when `uri` may carry a Swarm decryption key: some token of it (a host label, path segment,
+ * query value or reference) holds 128 or more hex digits after decoding escape runs. The same rule
+ * as the v1 SDK's `containsSwarmKey` (sdk ADR-0022; shared vectors in sdk PR #12), so the Explorer,
+ * the SDK and v2 agree on what counts as a key:
+ * 1. tab, LF and CR are deleted first, as URL parsers do (`<64 hex>\n<64 hex>` is fetched joined);
+ * 2. the parsed `new URL(…).href` is scanned too (IDNA maps full-width hex in a host to ASCII);
+ * 3. each run of `%XX` escapes is decoded as UTF-8 (`decodeEscapeRuns`);
+ * 4. `data:` is exempt: its payload is the file, not a locator.
+ * Deliberately broad: an unrelated 128-hex token (a SHA-512 filename) is refused too, because a
+ * published key can never be withdrawn.
+ */
+export function containsSwarmKey(uri: string): boolean {
+  const trimmed = uri.trim();
+  if (/^data:/i.test(trimmed)) return false;
+  const joined = trimmed.replace(/[\t\n\r]/g, "");
+  const forms = [joined];
+  try {
+    forms.push(new URL(joined).href);
+  } catch {
+    // Not a parseable URL: the raw form alone.
+  }
+  return forms.some(form =>
+    decodeEscapeRuns(form)
+      .split(/[/?#&=.@:;,+\s]+/)
+      .some(token => (token.match(/[0-9a-f]/gi) ?? []).length >= SWARM_KEY_HEX_DIGITS),
+  );
+}
+
+/**
+ * Decode each run of `%XX` escapes as UTF-8. Valid text decodes exactly as decodeURIComponent would;
+ * bytes that aren't text (a key escaped as its raw bytes, overlong forms) stay counted as the two hex
+ * digits each escape writes. Unlike a whole-URI decode this can't throw, so one malformed escape
+ * elsewhere changes nothing.
+ */
+function decodeEscapeRuns(text: string): string {
+  return text.replace(/(?:%[0-9a-fA-F]{2})+/g, run => {
+    const bytes = Uint8Array.from(run.slice(1).split("%"), hex => Number.parseInt(hex, 16));
+    try {
+      return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    } catch {
+      return Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+    }
+  });
+}
+
+/**
+ * Whether a URI may carry a key, as written or with quotes and invisible characters stripped. The
+ * second scan makes the Explorer stricter than the SDK rule (a vertical tab or zero-width character
+ * between the halves still counts here): it only ever hides or refuses more, never less.
+ */
+function mayCarryKey(uri: string): boolean {
+  return containsSwarmKey(uri) || containsSwarmKey(uri.replace(DISGUISE, ""));
+}
+
+const HAS_LINE_BREAK = /[\t\n\r]/;
 
 export const HIDDEN_SWARM_LINK = "Private Swarm link (hidden)";
 
@@ -106,15 +165,17 @@ export function isSwarmUri(uri: string): boolean {
 }
 
 /**
- * What the Explorer may show for a mirror URI. An encrypted Swarm reference is 128 hex digits and
- * carries its decryption key, so any URI containing that shape — any scheme, gateway URLs included —
- * is hidden, as are Swarm links that aren't a plain public root. The value stays public on chain;
- * this only keeps the Explorer's file views from echoing it.
+ * What the Explorer may show for a mirror URI. A URI that may carry a Swarm decryption key
+ * (`containsSwarmKey`, any scheme, gateway URLs included) is hidden, as is one with a tab or line
+ * break (what is stored differs from what a browser would fetch) and a Swarm link that isn't a plain
+ * public root. The value stays public on chain; this only keeps the Explorer's file views from
+ * echoing or linking it.
  */
 export function mirrorDisplay(uri: string): { label: string; hidden: boolean; swarm: boolean } {
   const plain = uri.replace(DISGUISE, "");
   const swarm = /^\s*bzz:/i.test(plain);
-  if (KEY_SHAPED.test(plain)) return { label: HIDDEN_SWARM_LINK, hidden: true, swarm };
+  if (mayCarryKey(uri)) return { label: HIDDEN_SWARM_LINK, hidden: true, swarm };
+  if (HAS_LINE_BREAK.test(uri)) return { label: "Link with a hidden line break (not shown)", hidden: true, swarm };
   if (swarm && !PUBLIC_ROOT.test(uri))
     return { label: "Swarm link the Explorer can't open (hidden)", hidden: true, swarm };
   return { label: uri, hidden: false, swarm };
@@ -128,10 +189,11 @@ export function mirrorDisplay(uri: string): { label: string; hidden: boolean; sw
  */
 export function mirrorWriteProblem(uri: string): string | null {
   const plain = uri.replace(DISGUISE, "");
-  if (KEY_SHAPED.test(plain))
+  if (mayCarryKey(uri))
     return isSwarmUri(uri)
       ? "This link seems to contain a private Swarm key. Adding it would publish the key for good. Use the public link (bzz://…/) instead."
       : "This link contains a long code that may be a private key. Links added here are public for good.";
+  if (HAS_LINE_BREAK.test(uri)) return "This link contains a tab or line break. Remove it and paste the link again.";
   if (plain !== uri) return "This link contains hidden or quote characters. Remove them and paste it again.";
   if (isSwarmUri(uri) && !PUBLIC_ROOT.test(uri)) return "Only plain public Swarm links (bzz://<64 hex>/) can be added.";
   return null;
@@ -277,17 +339,30 @@ export async function checkMirrorBytes(
   args: { fileAnchor: string; lenses: readonly string[]; uri: string; bytes: Uint8Array },
   timeoutMs = 20_000,
 ): Promise<CheckOutcome> {
-  if (!reader) return "lookup-failed";
+  const claim = await lookupAuthorClaim(reader, args, timeoutMs);
+  return claim ? outcomeOf(claim, args.bytes) : "lookup-failed";
+}
+
+/**
+ * The claim half of `checkMirrorBytes`, for callers that can start it before the bytes arrive (so
+ * the chain lookup overlaps the download). Never throws: null means the lookup failed, which
+ * `outcomeOf`'s callers treat as `lookup-failed`.
+ */
+export async function lookupAuthorClaim(
+  reader: ClaimReader | null,
+  args: { fileAnchor: string; lenses: readonly string[]; uri: string },
+  timeoutMs = 20_000,
+): Promise<AuthorClaim | null> {
+  if (!reader) return null;
   try {
-    const claim = await withTimeout(
+    return await withTimeout(
       readAuthorClaim(reader, { fileAnchor: args.fileAnchor, lenses: args.lenses, uri: args.uri }),
       timeoutMs,
       "The fingerprint lookup timed out.",
     );
-    return outcomeOf(claim, args.bytes);
   } catch (e) {
     console.warn("Fingerprint lookup failed", e);
-    return "lookup-failed";
+    return null;
   }
 }
 

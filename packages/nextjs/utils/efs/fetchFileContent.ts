@@ -35,6 +35,13 @@ export interface FetchFileArgs {
    * just to decide it's too large. Exceeding it throws `FileTooLargeError`.
    */
   maxBytes?: number;
+  /**
+   * Called with the mirror URI the router chose, before any bytes are fetched, so a caller can start
+   * work that only needs the URI (the fingerprint lookup) in parallel. Called for every non-Swarm
+   * mirror, including inline `data:` mirrors and ones with no gateway (`magnet:`) where nothing is
+   * fetched; callers filter. Not called for on-chain bodies, Swarm links or cache hits.
+   */
+  onMirrorUri?: (uri: string) => void;
 }
 
 /** Thrown by `fetchFileContent` when a `maxBytes` cap is exceeded. */
@@ -220,6 +227,7 @@ export async function fetchFileContent(args: FetchFileArgs): Promise<FetchedFile
           if (isSwarmUri(externalUri)) throw new SwarmDownloadOnly(externalUri, ctParam?.[1] ?? null);
           transport = detectTransport(externalUri);
           mirrorUri = externalUri;
+          args.onMirrorUri?.(externalUri);
           // `data:` mirrors are inline bytes stored in the MIRROR attestation
           // itself. Treat them as editable EFS-managed content, unlike external
           // IPFS/Arweave/HTTPS/etc. redirects.
