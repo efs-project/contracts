@@ -418,10 +418,11 @@ Second slice (can be cut): the "Other versions at this path" list, from `getFile
 
 ### 8.6 Documents
 
-- **ADR-0072** "A blank lens list means everyone": the rules in section 4, the limits, and the
-  alternatives in section 6. It supersedes in part ADR-0031 (an explicit blank list showed nothing),
-  ADR-0039 and ADR-0053 (same point for the default chain and a removed `system`). Their Status
-  lines get the usual one-line note; their bodies are not edited.
+- **A new ADR**, "A blank lens list means everyone" (it takes the next free number when the build
+  starts): the rules in section 4, the limits, and the alternatives in section 6. It supersedes in
+  part ADR-0031 (an explicit blank list showed nothing), ADR-0039 and ADR-0053 (same point for the
+  default chain and a removed `system`). Their Status lines get the usual one-line note; their
+  bodies are not edited.
 - `specs/overview.md` (Lenses, Read flow), `specs/04-Core-Workflows.md`,
   `specs/03-Onchain-Indexing-Strategy.md` (view list), `docs/CHAINS.md` (after deploy).
 - `docs/FUTURE_WORK.md`: the 2026-06-14 entry is closed with a pointer. Its warning that "empty =
@@ -472,7 +473,7 @@ screenshots of View all, the notice, the mixed list and the file details.
 
 ## 10. Order of work
 
-1. This design, approved. Then ADR-0072 and the spec changes.
+1. This design, approved. Then the new ADR and the spec changes.
 2. Contracts PR: library, view, router, tests. Regenerates the local-chain block of
    `deployedContracts.ts` (the pin check requires it in the same commit).
 3. Explorer PR, verified on a local chain. Sepolia is unaffected until step 4 (View all stays hidden).
