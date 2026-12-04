@@ -1,30 +1,61 @@
 /**
- * Telling "this folder has no more children" apart from "the read failed".
+ * Reading every child of one folder, for a walk that must not under-collect.
  *
- * `EFSIndexer.getChildren` (and `EFSFileView.getDirectoryPage` on top of it) reverts
- * with `InvalidOffset()` when asked for a page that starts at or past the end of a
- * non-empty folder. A paged walk hits that exactly when the child count is a multiple
- * of the page size, so the revert is a normal end-of-list signal there. Every OTHER
- * failure (RPC down, rate limit, timeout) is not: a walk that treats it as the end
- * under-collects, and a delete built on that walk removes part of a folder and
- * reports the whole thing gone.
+ * A folder delete revokes what a walk of the subtree found and then tells the person the
+ * folder is gone. If the walk stops early it removes part of the folder and reports all
+ * of it removed. So the walk pages by the indexer's child count and stops exactly there:
+ * it never asks for a page past the end, and never treats a failed read as "no more
+ * children". (Using `getChildren`'s `InvalidOffset()` revert as the end-of-list signal is
+ * not safe: viem's fallback transport can answer a revert with a dead endpoint's error.)
  */
-import { toFunctionSelector } from "viem";
 
-/** 4-byte selector of `InvalidOffset()`, as it appears in raw revert data. */
-export const INVALID_OFFSET_SELECTOR = toFunctionSelector("InvalidOffset()");
+/** Children per page; `EFSFileView.getDirectoryPage` serves up to this many per call. */
+export const DIRECTORY_PAGE = 500n;
 
-/** True only for the indexer's `InvalidOffset()` revert, anywhere in the error's cause chain. */
-export function isPastEndOfDirectory(error: unknown): boolean {
-  const seen = new Set<unknown>();
-  for (let e: any = error; e && typeof e === "object" && !seen.has(e); e = e.cause) {
-    seen.add(e);
-    // viem decoded it against an ABI that declares the error.
-    if (e.data && typeof e.data === "object" && e.data.errorName === "InvalidOffset") return true;
-    // The ABI in use did not declare it (the view re-throws the indexer's error): raw data.
-    for (const raw of [e.raw, e.data, e.signature]) {
-      if (typeof raw === "string" && raw.toLowerCase().startsWith(INVALID_OFFSET_SELECTOR)) return true;
-    }
+/** The most children of one folder a walk reads (50 pages). Larger folders are refused. */
+export const MAX_FOLDER_CHILDREN = 25_000n;
+
+/** A walk that cannot vouch for a complete list. Its message is meant for the person. */
+export class FolderWalkError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "FolderWalkError";
   }
-  return false;
+}
+
+/**
+ * Every child of one folder, in page order. `readCount` gives the indexer's child count
+ * (`EFSIndexer.getChildrenCount`); `readPage(start, length)` one page of it. A read error
+ * propagates unchanged. Throws a `FolderWalkError`, before reading any page, for a folder
+ * over `MAX_FOLDER_CHILDREN`; and after reading, for a page that comes back short before
+ * the end or a count that changed during the walk (a child added meanwhile shifts the
+ * pages, so one could be missed).
+ */
+export async function readFolderChildren<T>(
+  readCount: () => Promise<bigint>,
+  readPage: (start: bigint, length: bigint) => Promise<readonly T[]>,
+): Promise<T[]> {
+  const count = await readCount();
+  if (count > MAX_FOLDER_CHILDREN) {
+    throw new FolderWalkError(
+      `A folder here has ${count} items, more than the ${MAX_FOLDER_CHILDREN} the Explorer can remove at once, so nothing was removed. Delete what is inside it first.`,
+    );
+  }
+  const children: T[] = [];
+  for (let start = 0n; start < count; start += DIRECTORY_PAGE) {
+    const want = count - start < DIRECTORY_PAGE ? count - start : DIRECTORY_PAGE;
+    const page = await readPage(start, DIRECTORY_PAGE);
+    // A folder's children are ANCHORs, which can't be revoked, so every window is full: a short
+    // page means the read was wrong, not that the folder ended.
+    if (BigInt(page.length) < want) {
+      throw new FolderWalkError(
+        "Could not read everything inside this folder, so nothing was removed. Try again.",
+      );
+    }
+    children.push(...page.slice(0, Number(want)));
+  }
+  if ((await readCount()) !== count) {
+    throw new FolderWalkError("This folder changed while it was being read, so nothing was removed. Try again.");
+  }
+  return children;
 }

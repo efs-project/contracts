@@ -372,6 +372,18 @@ Currently you must know attester addresses to query. An `attestersInFolder(uid, 
 
 Deleting a list or file revokes the user's placement PIN, but the standard non-lens listing comes from `getDirectoryPage`, which returns the permanent anchor regardless of whether any placement PIN is active. The `deletedListAnchors` session-local suppression hides the dead card only until a refresh / folder navigation clears it; the card then returns and `openList()` can only report the placement missing. **Systemic to the standard raw-anchor view** (dead _file_ anchors behave identically) — not list-specific. Proper fix: filter the standard list/file path by an active placement PIN at render time (an RPC-per-anchor fanout — fold into "Dev-UI: batch / cache PIN resolution" above), or persist suppression (localStorage) until an active placement is re-observed. Ephemeral debug UI; **deferred per maintainer de-scoping of debug-UI polish (2026-05-31)** — future agents can pick this up. Flagged repeatedly by Codex on PR #20.
 
+### Explorer write paths: gaps left after PR #73 (2026-12-04)
+
+PR #73 stopped three writes from reporting success that didn't happen (New Folder on a taken name, reverted storage deploys, a folder delete over a partial scan). Its bug hunt and review left these open; each is Ephemeral debug UI.
+
+- **Paste Link / Add Mirror accept `web3://` URIs the router can't serve** (a path or query after the address, another chain). The router now redirects those (PR #74); the paste flow could warn first.
+- **Mirrors panel "Upload File" doesn't compare the bytes with the file's `contentHash`.** A person can attach a mirror of different bytes to a file.
+- **Create and tag writes aren't gated when the wallet is outside the lens list.** The Overview editor has such a gate; New Folder, upload and Tag don't, so a write can land in a lens the page isn't showing.
+- **A failed ancestor-visibility step during upload is still swallowed** (`uploadOnchainFile.ts`, the ancestor walk).
+- **New Folder writes no ancestor-walk TAGs.** Upload tags every untagged generic ancestor (overview, upload step 7); New Folder tags only the new folder. A folder made inside one that only another lens shows can't be reached from root under the person's own lens. Predates PR #73.
+- **Two tabs creating the same folder name** both read "new" and both send an ANCHOR; the second reverts as a duplicate and shows an error (the first tab finishes and the folder shows). One tab can't do this any more (a synchronous submit lock). A fix: after an ANCHOR failure, look the name up again and go on to the TAG.
+- **Test gap:** `scanSubtree` (FileBrowser), the Mirrors panel upload and the modal's `exists` branch run only in the browser. Pulling `scanSubtree` into a plain module like `createFolder` would let its cap and failure paths be unit-tested.
+
 ### Runtime-switchable NetworkChip (auto-probe local + dropdown switcher)
 
 The current `NetworkChip` in the header is **read-only**: it displays the active chain + RPC URL inferred from `NEXT_PUBLIC_HARDHAT_RPC_URL` at build time and a copy button, but doesn't let the user switch. A future enhancement: (a) on first visit, probe `http://127.0.0.1:8545` with a short-timeout `eth_chainId` call — if reachable, prefer local; otherwise use the build-time devnet URL. (b) Dropdown with "Local / Devnet / Custom URL…" that saves preference to localStorage and reloads. Requires bootstrapping wagmi config from localStorage before `scaffold.config.ts` evaluates, so this is a refactor rather than a tack-on. Alpha ships without it because the build-time env var covers the two primary deploy targets (local + devnet) unambiguously.

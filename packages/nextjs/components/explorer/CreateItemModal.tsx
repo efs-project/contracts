@@ -671,7 +671,21 @@ export const CreateItemModal = ({
     }
   };
 
+  // One submit at a time. `isSubmitting` is state, so it disables the button only after a
+  // re-render, and Enter in the name field doesn't check it at all: a second press during the
+  // balance read used to start a second write (two ANCHORs, one reverting as a duplicate).
+  const submitLockRef = useRef(false);
   const handleSubmit = async () => {
+    if (submitLockRef.current) return;
+    submitLockRef.current = true;
+    try {
+      await submitItem();
+    } finally {
+      submitLockRef.current = false;
+    }
+  };
+
+  const submitItem = async () => {
     if (!currentAnchorUID || !newName || !walletClient || !publicClient || !internalType) return;
     if (!ensureWalletChain(walletClient, targetNetwork.id, targetNetwork.name)) return;
     const nameError = validateAnchorName(newName);
@@ -752,6 +766,8 @@ export const CreateItemModal = ({
           // Nothing was written, so say so plainly instead of reporting a creation.
           notification.info(`A folder named "${nfcName}" already exists here. Nothing was written.`);
           handleClose();
+          // The listing may predate it (another tab, another device): refresh it anyway.
+          onFolderCreated?.(newAnchorUID, nfcName);
           ops.complete(opId, "Folder already exists; nothing was written.");
           return;
         }
@@ -759,7 +775,7 @@ export const CreateItemModal = ({
         notification.success(
           outcome.kind === "created"
             ? "Folder created successfully."
-            : `A folder named "${nfcName}" already existed; it is now shown in your view.`,
+            : `A folder named "${nfcName}" was already here; it is now listed under your account.`,
         );
         handleClose();
 

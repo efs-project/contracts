@@ -2,9 +2,10 @@
  * createFolder — plain async seam for "+ Add → Folder" (no React).
  *
  * A folder a person can see is two records, not one:
- *   1. the generic ANCHOR — permanent, and unique per (parent, name) across ALL
- *      accounts, so the name may already be taken by anyone, including this
- *      account before it deleted the folder;
+ *   1. the generic ANCHOR (forSchema 0) — permanent, and unique per (parent, name,
+ *      forSchema) across ALL accounts, so the folder name may already be taken by
+ *      anyone, including this account before it deleted the folder (a file of the
+ *      same name is a different anchor and doesn't take it);
  *   2. this account's visibility TAG on that anchor (ADR-0038 / ADR-0041): a folder
  *      is listed for a lens iff that lens has an active
  *      TAG(definition = DATA schema, refUID = folder).

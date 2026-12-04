@@ -48,7 +48,7 @@ export function deployedAddress(
     const why = receipt.status === "success" ? "created no contract" : "reverted";
     const tx = receipt.transactionHash ? ` (${receipt.transactionHash})` : "";
     throw new Error(
-      `${what} was not deployed: its transaction ${why}${tx}. The upload stopped; no file record was written.`,
+      `${what} was not deployed: its transaction ${why}${tx}. The upload stopped before anything was attested.`,
     );
   }
   return receipt.contractAddress;

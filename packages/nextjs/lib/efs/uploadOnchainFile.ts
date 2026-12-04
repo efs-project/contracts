@@ -725,18 +725,9 @@ export async function uploadOnchainFile(args: UploadOnchainFileArgs): Promise<Up
     mirrorUri = dataUri;
     transportAnchorUID = dataTransportUID;
   } else {
-    // On-chain SSTORE2. The chunk deploys are independent, so we fire them back-to-
-    // back (one wallet popup each, sequential confirmations) and await all receipts
-    // in PARALLEL — N chunks mine in ~1–2 blocks instead of N×~12s of sequential
-    // receipt waits.
-    // AGENT-NOTE: pipelining assumes the wallet preserves SUBMISSION nonce order
-    // (MetaMask serializes eth_sendTransaction approvals + assigns sequential nonces,
-    // and chunk addresses are collected in submission order = the order the manager
-    // needs). A signer that reorders/fee-bumps a middle tx could strand later nonces;
-    // a future non-MetaMask SDK port should revisit this.
-    // Look the transport anchor up BEFORE any deploy: without it the MIRROR cannot be
-    // attested, and every chunk and the manager would be gas spent on bytes no record
-    // points at.
+    // On-chain SSTORE2. Look the transport anchor up BEFORE any deploy: without it the
+    // MIRROR cannot be attested, and every chunk and the manager would be gas spent on
+    // bytes no record points at.
     transportAnchorUID = await resolveTransportAnchor({
       publicClient,
       indexerAddress,
@@ -751,6 +742,14 @@ export async function uploadOnchainFile(args: UploadOnchainFileArgs): Promise<Up
       `Uploading ${Math.round(bytes.length / 1024) || 1}KB in ${totalChunks} chunk${totalChunks > 1 ? "s" : ""} via SSTORE2…`,
     );
 
+    // The chunk deploys are independent, so we fire them back-to-back (one wallet popup
+    // each, sequential confirmations) and await all receipts in PARALLEL — N chunks mine
+    // in ~1–2 blocks instead of N×~12s of sequential receipt waits.
+    // AGENT-NOTE: pipelining assumes the wallet preserves SUBMISSION nonce order
+    // (MetaMask serializes eth_sendTransaction approvals + assigns sequential nonces,
+    // and chunk addresses are collected in submission order = the order the manager
+    // needs). A signer that reorders/fee-bumps a middle tx could strand later nonces;
+    // a future non-MetaMask SDK port should revisit this.
     const chunkHashes: `0x${string}`[] = [];
     for (let i = 0; i < bytes.length; i += CHUNK_SIZE) {
       checkCancelled();
