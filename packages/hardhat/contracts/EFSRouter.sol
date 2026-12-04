@@ -254,7 +254,7 @@ contract EFSRouter is IDecentralizedApp {
         string memory chunkIndexStr = "";
         for (uint i = 0; i < params.length; i++) {
             if (_stringsEqual(params[i].key, "lenses")) {
-                lenses = _parseAddressList(params[i].value);
+                lenses = _appendLenses(lenses, _parseAddressList(params[i].value));
                 lensesExplicit = true;
             } else if (_stringsEqual(params[i].key, "chunk")) {
                 chunkIndexStr = params[i].value;
@@ -458,7 +458,13 @@ contract EFSRouter is IDecentralizedApp {
                 if (!successAddr || addrData.length < 32) {
                     return (500, bytes("Chunk reading failed"), new KeyValue[](0));
                 }
-                targetContract = abi.decode(addrData, (address));
+                // Decode as a word: abi.decode(…, (address)) reverts the whole request on a
+                // word with dirty upper bytes, which a malformed store can return.
+                uint256 chunkWord = abi.decode(addrData, (uint256));
+                if (chunkWord > type(uint160).max) {
+                    return (500, bytes("Chunk reading failed"), new KeyValue[](0));
+                }
+                targetContract = address(uint160(chunkWord));
 
                 if (chunkIdx + 1 < totalChunks) {
                     headers = new KeyValue[](2);
@@ -570,7 +576,23 @@ contract EFSRouter is IDecentralizedApp {
             parsed *= 16;
             parsed += nibble;
         }
+        // Only spaces may follow the 40 digits. `0x<40 hex>ff` is not that address (ADR-0019).
+        for (uint i = offset + 40; i < addrBytes.length; i++) {
+            if (addrBytes[i] != 0x20) return address(0);
+        }
         return address(parsed);
+    }
+
+    /// @dev Append `more` to `list`, keeping at most MAX_LENSES entries. A repeated `lenses`
+    ///      key extends the list in order instead of replacing it.
+    function _appendLenses(address[] memory list, address[] memory more) private pure returns (address[] memory) {
+        uint256 n = list.length + more.length;
+        if (n > MAX_LENSES) n = MAX_LENSES;
+        address[] memory out = new address[](n);
+        for (uint256 i = 0; i < n; i++) {
+            out[i] = i < list.length ? list[i] : more[i - list.length];
+        }
+        return out;
     }
 
     function _parseAddressList(string memory addrListStr) private pure returns (address[] memory) {
@@ -676,6 +698,11 @@ contract EFSRouter is IDecentralizedApp {
     ///      on the right chain (EIP-6860). See ADR-0058. Malformed/absurd suffixes
     ///      degrade to local-serve (the address parser then 500s a bad address),
     ///      never a revert.
+    ///      Only the store itself is served locally: after the address and optional
+    ///      `:chainId`, at most one trailing `/` may follow. A path or query
+    ///      (`web3://<site>/logo.png`) names a resource the target contract serves
+    ///      through its own ERC-5219 `request()`; extcodecopy would return its
+    ///      bytecode, so such a mirror is redirected for the client to resolve.
     function _web3UriServesLocally(string memory uri) private view returns (bool) {
         bytes memory u = bytes(uri);
         if (u.length < 49) return true; // too short to carry a suffix; address parser handles it
@@ -686,22 +713,23 @@ contract EFSRouter is IDecentralizedApp {
         // (or extract a shared `_web3AddrEnd` if either ever changes prefix handling).
         uint256 offset = 7; // past "web3://"
         if (u[offset] == "0" && (u[offset + 1] == "x" || u[offset + 1] == "X")) offset += 2;
-        uint256 afterAddr = offset + 40;
+        uint256 i = offset + 40;
 
-        // No `:chainId` suffix → mirror is on this chain by convention → serve locally.
-        if (afterAddr >= u.length || u[afterAddr] != ":") return true;
-
-        uint256 chainId = 0;
-        bool anyDigit = false;
-        for (uint256 i = afterAddr + 1; i < u.length; i++) {
-            bytes1 c = u[i];
-            if (c < "0" || c > "9") break; // stop at a non-digit (e.g. a trailing "/path")
-            chainId = chainId * 10 + (uint8(c) - 48);
-            anyDigit = true;
-            if (chainId > type(uint64).max) return false; // absurd → not this chain (no overflow revert)
+        if (i < u.length && u[i] == ":") {
+            uint256 chainId = 0;
+            bool anyDigit = false;
+            for (i = i + 1; i < u.length; i++) {
+                bytes1 c = u[i];
+                if (c < "0" || c > "9") break; // stop at a non-digit (e.g. a trailing "/path")
+                chainId = chainId * 10 + (uint8(c) - 48);
+                anyDigit = true;
+                if (chainId > type(uint64).max) return false; // absurd → not this chain (no overflow revert)
+            }
+            // ":" with no digits is malformed and is served locally, as before.
+            if (anyDigit && chainId != block.chainid) return false;
         }
-        if (!anyDigit) return true; // ":" with no digits → malformed; serve locally
-        return chainId == block.chainid;
+        // No suffix (EFS convention: this chain) or this chain's id: local, unless a path follows.
+        return i >= u.length || (u[i] == "/" && i + 1 == u.length);
     }
 
     /// @dev Produce a lowercased copy of a string's ASCII A–F range plus the `X` used in the
@@ -1369,20 +1397,27 @@ contract EFSRouter is IDecentralizedApp {
                 else if (_startsWith(uri, "magnet:")) priority = 3;
                 else priority = 4; // https:// and anything else
 
-                if (priority < bestPriority) {
-                    if (priority == 0) {
-                        address candidate = _parseContractFromWeb3URI(uri);
-                        if (candidate == address(0)) continue; // malformed web3:// — skip
-                        // Skip a DEAD same-chain store: if this mirror would be served
-                        // on-chain here (same chain, see _web3UriServesLocally) but the
-                        // target has no code, picking it would 500 — so fall through and
-                        // let a good lower-priority mirror (ar://ipfs://https://) from the
-                        // same attester serve instead, honoring multi-mirror redundancy
-                        // (ADR-0058). A cross-chain web3:// keeps its top priority (it's
-                        // client-redirected, not extcodecopy'd here).
-                        if (_web3UriServesLocally(uri) && candidate.code.length == 0) continue;
-                        return (uri, true); // web3:// is highest — done
+                if (priority == 0) {
+                    address candidate = _parseContractFromWeb3URI(uri);
+                    if (candidate == address(0)) continue; // malformed web3:// — skip
+                    if (_web3UriServesLocally(uri)) {
+                        // Skip a DEAD same-chain store: picking it would 500, so let another
+                        // mirror from the same attester serve instead, honoring multi-mirror
+                        // redundancy (ADR-0058).
+                        if (candidate.code.length == 0) continue;
+                        return (uri, true); // a live store this router reads itself — done
                     }
+                    // A web3:// the client must resolve (another chain, or a path on the
+                    // target) keeps top priority, but an older same-chain store found
+                    // further on still wins: the router serves those bytes itself, so they
+                    // open in any web3:// client. Keep the newest such redirect as fallback.
+                    if (bestPriority != 0) {
+                        bestPriority = 0;
+                        best = uri;
+                    }
+                    continue;
+                }
+                if (priority < bestPriority) {
                     bestPriority = priority;
                     best = uri;
                 }

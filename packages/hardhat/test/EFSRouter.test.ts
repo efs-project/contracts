@@ -945,6 +945,52 @@ describe("EFSRouter Web3 Capabilities", function () {
       expect(statusCodeRev).to.equal(200);
       expect(Buffer.from(ethers.getBytes(bodyRev)).toString()).to.equal("User 1 Data");
     });
+
+    /** Two impersonated authors, each with their own bytes at /ideas/<name>. */
+    async function twoAuthorsAt(name: string): Promise<[string, string]> {
+      const authors = ["0x3333333333333333333333333333333333333333", "0x4444444444444444444444444444444444444444"];
+      const fileAnchorUID = await createFileAnchor(ideasUID, name);
+      for (const [i, addr] of authors.entries()) {
+        await ethers.provider.send("hardhat_impersonateAccount", [addr]);
+        const signer = await ethers.getSigner(addr);
+        await owner.sendTransaction({ to: addr, value: ethers.parseEther("1.0") });
+        const store = ethers.getAddress(`0x00000000000000000000000000000000000000a${i}`);
+        await setCode(store, "0x00" + Buffer.from(`Author ${i + 1} Data`).toString("hex"));
+        const dataUID = await createData(`Author ${i + 1} Data`, signer);
+        await addProperty(dataUID, "contentType", "text/plain", signer);
+        await addMirror(dataUID, onchainTransportUID, `web3://${store}`, signer);
+        await pinAtPath(dataUID, fileAnchorUID, signer);
+      }
+      return [authors[0], authors[1]];
+    }
+
+    it("Should extend the lens list, in order, when the lenses key repeats", async function () {
+      const [a1, a2] = await twoAuthorsAt("repeated-key.txt");
+      // Before: each repeat replaced the list, so this served author 2 and skipped author 1.
+      const [status, body] = await router.request(
+        ["ideas", "repeated-key.txt"],
+        [
+          { key: "lenses", value: a1 },
+          { key: "lenses", value: a2 },
+        ],
+      );
+      expect(status).to.equal(200);
+      expect(Buffer.from(ethers.getBytes(body)).toString()).to.equal("Author 1 Data");
+    });
+
+    it("Should match no one for a lens with characters after its 40 hex digits (ADR-0019)", async function () {
+      const [a1] = await twoAuthorsAt("trailing-lens.txt");
+      // Before: the first 40 digits were read and the rest ignored, so `<a1>ff` served a1's file.
+      const [status] = await router.request(["ideas", "trailing-lens.txt"], [{ key: "lenses", value: `${a1}ff` }]);
+      expect(status).to.equal(404);
+      // Spaces around an address are still fine.
+      const [spaced, body] = await router.request(
+        ["ideas", "trailing-lens.txt"],
+        [{ key: "lenses", value: ` ${a1}  ` }],
+      );
+      expect(spaced).to.equal(200);
+      expect(Buffer.from(ethers.getBytes(body)).toString()).to.equal("Author 1 Data");
+    });
   });
 
   describe("Edge Cases", function () {
@@ -1471,6 +1517,95 @@ describe("EFSRouter Web3 Capabilities", function () {
       const ct = headers.find((h: any) => h.key === "Content-Type"); // eslint-disable-line @typescript-eslint/no-explicit-any
       expect(ct.value).to.contain("message/external-body");
       expect(ct.value).to.contain('URL="ipfs://QmFallbackGood"');
+    });
+
+    it("Should redirect a same-chain web3:// mirror that names a path, not serve the target's bytecode", async function () {
+      // The target is a contract (say an ERC-5219 site), and the mirror names one of its
+      // resources. extcodecopy would return the contract's own code as the file.
+      const site = ethers.getAddress("0x00000000000000000000000000000000000000E5");
+      await setCode(site, "0x00" + Buffer.from("SITE BYTECODE").toString("hex"));
+      const { chainId } = await ethers.provider.getNetwork();
+
+      const cases: [string, string][] = [
+        ["path.png", `web3://${site}/logo.png`],
+        ["path-chain.png", `web3://${site}:${chainId}/logo.png`],
+        ["query.png", `web3://${site}?x=1`],
+      ];
+      for (const [name, uri] of cases) {
+        const anchor = await createFileAnchor(ideasUID, name);
+        const dataUID = await createData(name);
+        await addProperty(dataUID, "contentType", "image/png");
+        await addMirror(dataUID, onchainTransportUID, uri);
+        await pinAtPath(dataUID, anchor);
+
+        const [status, body, headers] = await router.request(["ideas", name], ownerParams());
+        expect(status, uri).to.equal(200);
+        expect(ethers.getBytes(body).length, uri).to.equal(0);
+        const ct = headers.find((h: any) => h.key === "Content-Type"); // eslint-disable-line @typescript-eslint/no-explicit-any
+        expect(ct.value, uri).to.contain("message/external-body");
+        expect(ct.value, uri).to.contain(`URL="${uri}"`);
+      }
+
+      // The store itself, with or without one trailing slash, is still served here.
+      for (const [name, uri] of [
+        ["bare.bin", `web3://${site}`],
+        ["slash.bin", `web3://${site}/`],
+        ["slash-chain.bin", `web3://${site}:${chainId}/`],
+      ]) {
+        const anchor = await createFileAnchor(ideasUID, name);
+        const dataUID = await createData(name);
+        await addProperty(dataUID, "contentType", "application/octet-stream");
+        await addMirror(dataUID, onchainTransportUID, uri);
+        await pinAtPath(dataUID, anchor);
+        const [status, body] = await router.request(["ideas", name], ownerParams());
+        expect(status, uri).to.equal(200);
+        expect(Buffer.from(ethers.getBytes(body)).toString(), uri).to.equal("SITE BYTECODE");
+      }
+    });
+
+    it("Should serve an older same-chain store before a newer cross-chain web3:// mirror", async function () {
+      const local = ethers.getAddress("0x00000000000000000000000000000000000000E6");
+      await setCode(local, "0x00" + Buffer.from("local bytes").toString("hex"));
+      const fileAnchorUID = await createFileAnchor(ideasUID, "both-chains.txt");
+      const dataUID = await createData("both-chains");
+      await addProperty(dataUID, "contentType", "text/plain");
+      await addMirror(dataUID, onchainTransportUID, `web3://${local}`); // older
+      await addMirror(dataUID, onchainTransportUID, `web3://${local}:1`); // newer, chain 1
+      await pinAtPath(dataUID, fileAnchorUID);
+
+      // Before: the newest web3:// won outright, so this was an empty redirect to chain 1.
+      const [status, body] = await router.request(["ideas", "both-chains.txt"], ownerParams());
+      expect(status).to.equal(200);
+      expect(Buffer.from(ethers.getBytes(body)).toString()).to.equal("local bytes");
+
+      // With only the cross-chain mirror active, it is still the answer (a redirect).
+      const onlyCross = await createFileAnchor(ideasUID, "cross-only.txt");
+      const crossData = await createData("cross-only");
+      await addProperty(crossData, "contentType", "text/plain");
+      await addMirror(crossData, ipfsTransportUID, "ipfs://QmLowerTier");
+      await addMirror(crossData, onchainTransportUID, `web3://${local}:1`);
+      await pinAtPath(crossData, onlyCross);
+      const [, , headers] = await router.request(["ideas", "cross-only.txt"], ownerParams());
+      const ct = headers.find((h: any) => h.key === "Content-Type"); // eslint-disable-line @typescript-eslint/no-explicit-any
+      expect(ct.value).to.contain(`URL="web3://${local}:1"`);
+    });
+
+    it("Should answer 500, not revert, when a store's chunkAddress() word has dirty upper bytes", async function () {
+      // Answers every call with one 32-byte word: chunkCount() reads it as a huge count,
+      // and chunkAddress(0) as an address with bits above 160 set.
+      const word = "ff".repeat(12) + "00".repeat(19) + "61";
+      const store = ethers.getAddress("0x00000000000000000000000000000000000000E7");
+      await setCode(store, "0x7f" + word + "600052" + "60206000f3");
+
+      const fileAnchorUID = await createFileAnchor(ideasUID, "dirty-word.bin");
+      const dataUID = await createData("dirty-word");
+      await addProperty(dataUID, "contentType", "application/octet-stream");
+      await addMirror(dataUID, onchainTransportUID, `web3://${store}`);
+      await pinAtPath(dataUID, fileAnchorUID);
+
+      const [status, body] = await router.request(["ideas", "dirty-word.bin"], ownerParams());
+      expect(status).to.equal(500);
+      expect(Buffer.from(ethers.getBytes(body)).toString()).to.equal("Chunk reading failed");
     });
 
     it("Should pick the DATA with the highest attestation timestamp when multiple are active", async function () {
