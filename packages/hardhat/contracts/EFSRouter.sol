@@ -827,21 +827,22 @@ contract EFSRouter is IDecentralizedApp {
         return (uint8(f), u);
     }
 
-    // Parses a string to uint256
-    function _parseUint(string memory str) private pure returns (uint256) {
+    /// @dev Decimal string → uint256, non-reverting: empty or any non-digit byte → 0, and an
+    ///      oversized decimal saturates to `type(uint256).max` (same rule as
+    ///      `EFSBytesStore._parseUint`). Without the saturation a long all-digit `?chunk=`
+    ///      value (78+ digits) overflows checked arithmetic and reverts the whole `request()`
+    ///      eth_call; the caller bounds-checks the index and answers 404 instead.
+    function _parseUint(string memory str) private pure returns (uint256 result) {
         bytes memory strBytes = bytes(str);
         if (strBytes.length == 0) return 0;
-        uint256 result = 0;
         for (uint i = 0; i < strBytes.length; i++) {
             uint8 b = uint8(strBytes[i]);
-            if (b >= 48 && b <= 57) {
-                result = result * 10 + (b - 48);
-            } else {
-                // Invalid character, default to 0 to prevent revert on malformed query strings
-                return 0;
-            }
+            // Invalid character: default to 0 to prevent a revert on malformed query strings.
+            if (b < 48 || b > 57) return 0;
+            uint256 digit = b - 48;
+            if (result > (type(uint256).max - digit) / 10) return type(uint256).max;
+            result = result * 10 + digit;
         }
-        return result;
     }
 
     // uint256 to string helper

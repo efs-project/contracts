@@ -990,6 +990,45 @@ describe("EFSRouter Web3 Capabilities", function () {
       expect(Buffer.from(ethers.getBytes(body)).toString()).to.equal("chunk zero data");
     });
 
+    it("Should answer 404, not revert, for an all-digit chunk index longer than a uint256", async function () {
+      const c0 = "0x0000000000000000000000000000000000000061";
+      await setCode(c0, "0x00" + Buffer.from("data").toString("hex"));
+
+      const EFSBytesStore = await ethers.getContractFactory("EFSBytesStore");
+      const chunkedFile = await EFSBytesStore.deploy([c0], "application/octet-stream");
+      await chunkedFile.waitForDeployment();
+
+      const fileAnchorUID = await createFileAnchor(ideasUID, "huge-index.bin");
+      const dataUID = await createData("huge-index-content");
+      await addProperty(dataUID, "contentType", "application/octet-stream");
+      await addMirror(dataUID, onchainTransportUID, `web3://${await chunkedFile.getAddress()}`);
+      await pinAtPath(dataUID, fileAnchorUID);
+
+      // 2^256 has 78 digits; 80 nines overflowed checked arithmetic in _parseUint and reverted the
+      // whole request() call. The parser now saturates, and the bounds check answers 404.
+      const [statusCode] = await router.request(
+        ["ideas", "huge-index.bin"],
+        ownerParams({ key: "chunk", value: "9".repeat(80) }),
+      );
+      expect(statusCode).to.equal(404);
+
+      // The index was parsed before the router knew the target's kind, so a plain (unchunked)
+      // SSTORE2 target reverted too. It ignores ?chunk= and serves the whole file.
+      const plain = "0x0000000000000000000000000000000000000062";
+      await setCode(plain, "0x00" + Buffer.from("plain").toString("hex"));
+      const plainAnchor = await createFileAnchor(ideasUID, "huge-index-plain.bin");
+      const plainData = await createData("huge-index-plain");
+      await addProperty(plainData, "contentType", "application/octet-stream");
+      await addMirror(plainData, onchainTransportUID, `web3://${plain}`);
+      await pinAtPath(plainData, plainAnchor);
+      const [plainStatus, plainBody] = await router.request(
+        ["ideas", "huge-index-plain.bin"],
+        ownerParams({ key: "chunk", value: "9".repeat(80) }),
+      );
+      expect(plainStatus).to.equal(200);
+      expect(Buffer.from(ethers.getBytes(plainBody)).toString()).to.equal("plain");
+    });
+
     it("Should return 500 when only mirror has a malformed web3:// URI (no valid address)", async function () {
       // A malformed web3:// URI is filtered out in _getBestMirrorURI before committing.
       // hadMirrors=true (the mirror existed) but best="" → router returns 500, not 404.
