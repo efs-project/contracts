@@ -8,7 +8,8 @@ import { Cog6ToothIcon, StopIcon } from "@heroicons/react/24/outline";
 import { useSortDiscovery } from "~~/hooks/efs/useSortDiscovery";
 import { useDeployedContractInfo, useScaffoldWriteContract } from "~~/hooks/scaffold-eth";
 import { useTargetNetwork } from "~~/hooks/scaffold-eth/useTargetNetwork";
-import { createExternalFileReference, uploadOnchainFile } from "~~/lib/efs/uploadOnchainFile";
+import { createFolder } from "~~/lib/efs/createFolder";
+import { type AttestFn, createExternalFileReference, uploadOnchainFile } from "~~/lib/efs/uploadOnchainFile";
 import { useBackgroundOps } from "~~/services/store/backgroundOps";
 import { type ClassifiedContainer, childAnchorParent } from "~~/utils/efs/containers";
 import { EDGE_RESOLVER_ABI, getEdgeResolverAddress } from "~~/utils/efs/edgeResolver";
@@ -670,7 +671,21 @@ export const CreateItemModal = ({
     }
   };
 
+  // One submit at a time. `isSubmitting` is state, so it disables the button only after a
+  // re-render, and Enter in the name field doesn't check it at all: a second press during the
+  // balance read used to start a second write (two ANCHORs, one reverting as a duplicate).
+  const submitLockRef = useRef(false);
   const handleSubmit = async () => {
+    if (submitLockRef.current) return;
+    submitLockRef.current = true;
+    try {
+      await submitItem();
+    } finally {
+      submitLockRef.current = false;
+    }
+  };
+
+  const submitItem = async () => {
     if (!currentAnchorUID || !newName || !walletClient || !publicClient || !internalType) return;
     if (!ensureWalletChain(walletClient, targetNetwork.id, targetNetwork.name)) return;
     const nameError = validateAnchorName(newName);
@@ -721,86 +736,47 @@ export const CreateItemModal = ({
 
     try {
       if (internalType === "Folder") {
-        const encodedName = ethers.AbiCoder.defaultAbiCoder().encode(["string", "bytes32"], [nfcName, ethers.ZeroHash]);
+        // Folder creation lives in the `createFolder` seam: it ends with THIS account's
+        // visibility TAG active, whether or not the name's anchor already existed, and
+        // reports what it actually wrote. (It used to skip the TAG when the anchor was
+        // already there, and to toast success when the TAG failed — both left a folder
+        // that confirmed on chain and never showed in the listing.)
+        if (!indexer) throw new Error("Indexer contract is not available on this network.");
+        const edgeResolverAddress = await getEdgeResolverAddress(targetNetwork.id);
+        if (!edgeResolverAddress) throw new Error("Could not find EdgeResolver address.");
+        const outcome = await createFolder({
+          name: nfcName,
+          parentAnchorUID: currentAnchorUID as `0x${string}`,
+          anchorParent: anchorParent(),
+          account: walletClient.account.address,
+          publicClient,
+          attest: attest as unknown as AttestFn,
+          indexerAddress: indexer.address as `0x${string}`,
+          indexerAbi: indexer.abi as Abi,
+          edgeResolverAddress,
+          edgeResolverAbi: EDGE_RESOLVER_ABI as unknown as Abi,
+          anchorSchemaUID: anchorSchemaUID as `0x${string}`,
+          tagSchemaUID: tagSchemaUID as `0x${string}`,
+          dataSchemaUID: dataSchemaUID as `0x${string}`,
+          onProgress: msg => ops.log(opId, msg),
+        });
+        const newAnchorUID = outcome.anchorUID;
 
-        let newAnchorUID: `0x${string}` | undefined;
-        if (indexer) {
-          try {
-            const existingUID = (await publicClient.readContract({
-              address: indexer.address as `0x${string}`,
-              abi: indexer.abi,
-              functionName: "resolveAnchor",
-              args: [currentAnchorUID as `0x${string}`, nfcName, ethers.ZeroHash as `0x${string}`],
-            })) as `0x${string}`;
-            if (existingUID && existingUID !== ethers.ZeroHash) {
-              newAnchorUID = existingUID;
-              ops.log(opId, "Folder already exists; reusing anchor.");
-            }
-          } catch (e) {
-            console.warn("Failed to check if anchor exists", e);
-          }
+        if (outcome.kind === "exists") {
+          // Nothing was written, so say so plainly instead of reporting a creation.
+          notification.info(`A folder named "${nfcName}" already exists here. Nothing was written.`);
+          handleClose();
+          // The listing may predate it (another tab, another device): refresh it anyway.
+          onFolderCreated?.(newAnchorUID, nfcName);
+          ops.complete(opId, "Folder already exists; nothing was written.");
+          return;
         }
 
-        if (!newAnchorUID) {
-          const parent = anchorParent();
-          const txHash = await attest(
-            {
-              functionName: "attest",
-              args: [
-                {
-                  schema: anchorSchemaUID as `0x${string}`,
-                  data: {
-                    recipient: parent.recipient,
-                    expirationTime: 0n,
-                    revocable: false,
-                    refUID: parent.refUID,
-                    data: encodedName as `0x${string}`,
-                    value: 0n,
-                  },
-                },
-              ],
-            },
-            { silent: true },
-          );
-          if (!txHash) throw new Error("No txHash returned for ANCHOR creation.");
-          const receipt = await publicClient.waitForTransactionReceipt({ hash: txHash });
-          newAnchorUID = extractUIDFromReceipt(receipt);
-          if (!newAnchorUID) throw new Error("Could not extract new Anchor UID");
-
-          // Visibility TAG — folder visibility is tag-only (ADR-0038 / ADR-0041).
-          // A folder appears in a lens-scoped listing iff at least one lens attester
-          // has an active TAG(definition=dataSchemaUID, refUID=folder). A TAG is active iff
-          // it exists and is not EAS-revoked — weight is opaque metadata (ADR-0041 §4).
-          // weight=1n is the conventional default; the kernel does not interpret it.
-          const encodedTag = ethers.AbiCoder.defaultAbiCoder().encode(["bytes32", "int256"], [dataSchemaUID, 1n]);
-          try {
-            const tagTx = await attest(
-              {
-                functionName: "attest",
-                args: [
-                  {
-                    schema: tagSchemaUID as `0x${string}`,
-                    data: {
-                      recipient: ethers.ZeroAddress,
-                      expirationTime: 0n,
-                      revocable: true,
-                      refUID: newAnchorUID,
-                      data: encodedTag as `0x${string}`,
-                      value: 0n,
-                    },
-                  },
-                ],
-              },
-              { silent: true },
-            );
-            if (!tagTx) throw new Error("Visibility TAG attestation failed.");
-            await publicClient.waitForTransactionReceipt({ hash: tagTx });
-          } catch (e) {
-            console.warn("Empty-folder visibility tag failed; folder will remain hidden until it has content.", e);
-          }
-        }
-
-        notification.success("Folder created successfully.");
+        notification.success(
+          outcome.kind === "created"
+            ? "Folder created successfully."
+            : `A folder named "${nfcName}" was already here; it is now listed under your account.`,
+        );
         handleClose();
 
         if (sortOverlayAddress && indexerAddress && currentAnchorUID && walletClient?.account && publicClient) {
@@ -882,7 +858,7 @@ export const CreateItemModal = ({
           }
         }
 
-        if (newAnchorUID) onFolderCreated?.(newAnchorUID, nfcName);
+        onFolderCreated?.(newAnchorUID, nfcName);
         ops.complete(opId, "Folder ready.");
         return;
       }
