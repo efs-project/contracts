@@ -47,11 +47,29 @@
  *
  * On a chain with a gas ceiling (`gasPolicy.ts`; Sepolia since Glamsterdam) a layer
  * can need more gas than a wallet will put in one transaction. With `maxTxGas` set
- * the engine asks the node for an estimate before each send and halves a batch that
- * is over, so a layer becomes two or more transactions sent in plan order. Parts of
- * a layer never depend on each other, so the split changes no UID threading; it
- * does add a partial-write boundary inside the layer.
+ * the engine asks the node for an estimate before each send:
+ *   - a batch estimated above `maxTxGas` is halved, so a layer becomes two or more
+ *     transactions sent in plan order;
+ *   - every batch it sends carries an explicit gas limit, the estimate + 20% and at
+ *     most 2^24 (`policyGasLimit`), so a wallet does not pad it past what it will send;
+ *   - an estimate the node could not give (timeout, rate limit) is asked again twice;
+ *     if it still fails, or the node says the batch reverts without naming a reason
+ *     (what a node's estimate cap looks like inside a resolver), a batch of several
+ *     attestations is halved too;
+ *   - it stops, sending nothing more, when the node names a revert reason, when the
+ *     account cannot pay, when a single attestation cannot be estimated, or when a
+ *     single attestation needs more than 2^24 (a single one between `maxTxGas` and
+ *     2^24 is sent: it cannot be split and a wallet can still send it).
+ * Parts of a layer never depend on each other, so the split changes no UID
+ * threading; it does add a partial-write boundary inside the layer.
  */
+import {
+  MAX_TX_GAS_LIMIT,
+  classifyEstimateError,
+  describeEstimateFailure,
+  estimateWithRetry,
+  policyGasLimit,
+} from "./gasPolicy";
 import { decodeEventLog, encodeAbiParameters, parseAbiItem, parseEventLogs } from "viem";
 import type { Account, Chain, Log, PublicClient, TransactionReceipt, WalletClient } from "viem";
 
@@ -106,12 +124,15 @@ export interface SubmitLayeredCtx {
   readonly isCancelled?: () => boolean;
   /**
    * Gas ceiling for one `multiAttest` (see `gasPolicy.ts`). When set, every batch is
-   * estimated before it is sent, and a batch whose estimate is above the ceiling is
-   * sent as two halves, each checked the same way, down to single attestations. A
-   * layer may then be several transactions. Unset = one transaction per layer and
-   * no estimate call.
+   * estimated before it is sent and sent with an explicit gas limit; a batch whose
+   * estimate is above the ceiling is sent as two halves, each checked the same way,
+   * down to single attestations. A layer may then be several transactions. Unset =
+   * one transaction per layer, no estimate call and no gas limit from the engine.
    */
   readonly maxTxGas?: bigint;
+  /** Waits before asking the node again for an estimate it could not give. Defaults to
+   * `ESTIMATE_RETRY_DELAYS_MS` (two retries); tests pass zeros. */
+  readonly estimateRetryDelaysMs?: readonly number[];
   readonly onProgress?: (msg: string) => void;
   /** Called once per mined transaction (so more than once for a layer sent in parts). */
   readonly onLayer?: (e: {
@@ -323,42 +344,64 @@ export async function submitLayered(
       // Name the part only when the layer really went out in more than one transaction.
       const label = part.length === layerAtts.length ? `layer ${layer}` : `layer ${layer} (part ${sentInLayer + 1})`;
 
+      // Set only under a gas ceiling: the explicit limit this part is sent with.
+      let gas: bigint | undefined;
       if (ctx.maxTxGas !== undefined) {
-        let estimate: bigint;
+        let estimate: bigint | undefined;
+        let failure: unknown;
         try {
-          estimate = await ctx.publicClient.estimateContractGas({
-            address: ctx.easAddress,
-            abi: EAS_MULTIATTEST_ABI,
-            functionName: "multiAttest",
-            args: [requests],
-            value: 0n,
-            account: ctx.account,
-          });
+          estimate = await estimateWithRetry(
+            () =>
+              ctx.publicClient.estimateContractGas({
+                address: ctx.easAddress,
+                abi: EAS_MULTIATTEST_ABI,
+                functionName: "multiAttest",
+                args: [requests],
+                value: 0n,
+                account: ctx.account,
+              }),
+            ctx.estimateRetryDelaysMs,
+          );
         } catch (cause) {
-          // Without a size the batch could be one the wallet cannot send, so stop here.
-          // Nothing was broadcast, so a retry is safe.
+          failure = cause;
+        }
+        const halve = () => {
+          const mid = Math.ceil(part.length / 2);
+          // Both halves go back to the FRONT, first half first, so parts stay in plan order.
+          pending.unshift(part.slice(0, mid), part.slice(mid));
+        };
+        if (estimate === undefined) {
+          // A node that will not estimate a batch this big, or hits its estimate cap
+          // inside a resolver (a revert with no reason), may take a smaller one.
+          const kind = classifyEstimateError(failure);
+          if (part.length > 1 && (kind === "unavailable" || kind === "reverted")) {
+            halve();
+            continue;
+          }
+          // Nothing was broadcast for this part, so a retry is safe.
           throw new LayeredWriteError(
             layer,
             new Map(resolved),
-            `submitLayered: ${label} was not sent (gas estimate failed: ${
-              cause instanceof Error ? cause.message : String(cause)
-            }).`,
+            `submitLayered: ${label} was not sent (${describeEstimateFailure(failure)}).`,
           );
         }
-        if (estimate > ctx.maxTxGas) {
-          if (part.length === 1) {
-            // One attestation cannot be split. Sending it would only fail later, in the
-            // wallet or on chain, with a less useful message.
-            throw new LayeredWriteError(
-              layer,
-              new Map(resolved),
-              `submitLayered: ${label} was not sent (one attestation needs about ${estimate} gas, above this chain's limit of ${ctx.maxTxGas} per transaction).`,
-            );
-          }
-          const mid = Math.ceil(part.length / 2);
-          pending.unshift(part.slice(0, mid), part.slice(mid));
+        if (estimate > ctx.maxTxGas && part.length > 1) {
+          halve();
           continue;
         }
+        if (estimate > MAX_TX_GAS_LIMIT) {
+          // One attestation cannot be split. Sending it would only fail later, in the
+          // wallet or on chain, with a less useful message.
+          throw new LayeredWriteError(
+            layer,
+            new Map(resolved),
+            `submitLayered: ${label} was not sent (one attestation needs about ${estimate} gas, more than a wallet can send in one transaction: ${MAX_TX_GAS_LIMIT}).`,
+          );
+        }
+        gas = policyGasLimit(estimate);
+        // The estimate took a round trip: honour a Stop pressed meanwhile before the
+        // wallet prompt opens.
+        if (ctx.isCancelled?.()) throw new Error(SUBMIT_CANCELLED);
       }
 
       sentInLayer += 1;
@@ -378,6 +421,7 @@ export async function submitLayered(
           value: 0n,
           account: ctx.account,
           chain: ctx.chain,
+          ...(gas !== undefined ? { gas } : {}),
         });
       } catch (cause) {
         // No tx broadcast → safe to retry; nothing landed in this transaction.

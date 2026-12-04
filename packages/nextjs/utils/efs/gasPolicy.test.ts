@@ -25,7 +25,26 @@ registerHooks({
   },
 });
 
-const { DEFAULT_GAS_POLICY, gasPolicyFor, maxOnchainBytes } = await import("../../lib/efs/gasPolicy.ts");
+const {
+  DEFAULT_GAS_POLICY,
+  MAX_TX_GAS_LIMIT,
+  classifyEstimateError,
+  estimateWithRetry,
+  gasPolicyFor,
+  maxOnchainBytes,
+  mirrorUriGasProblem,
+  onchainSizeProblem,
+  policyGasFor,
+  policyGasLimit,
+} = await import("../../lib/efs/gasPolicy.ts");
+const {
+  ContractFunctionExecutionError,
+  ContractFunctionRevertedError,
+  EstimateGasExecutionError,
+  ExecutionRevertedError,
+  InsufficientFundsError,
+  encodeErrorResult,
+} = await import("viem");
 
 const TX_GAS_CAP = 2n ** 24n; // EIP-7825
 
@@ -52,4 +71,127 @@ test("Sepolia keeps every upload transaction under the 2^24 cap, with room to sp
   assert.ok(managerDeployGas <= policy.maxTxGas, `manager deploy ${managerDeployGas}`);
   assert.equal(maxOnchainBytes(policy), policy.chunkSize * policy.maxChunks);
   assert.ok(policy.inlineMaxBytes < DEFAULT_GAS_POLICY.inlineMaxBytes);
+});
+
+test("Sepolia caps a mirror URI at 3,000 UTF-8 bytes; other chains only at MirrorResolver's 8,192", () => {
+  const sepolia = gasPolicyFor(11155111);
+  assert.equal(mirrorUriGasProblem("x".repeat(3_000), sepolia), null);
+  assert.match(
+    mirrorUriGasProblem("x".repeat(3_001), sepolia) ?? "",
+    /^This link is 3,001 bytes; on this network a mirror link can be at most 3,000 bytes.*Nothing was sent/,
+  );
+  // Bytes, not characters: 1,500 two-byte characters fit, 1,501 do not.
+  assert.equal(mirrorUriGasProblem("\u00e9".repeat(1_500), sepolia), null);
+  assert.match(mirrorUriGasProblem("\u00e9".repeat(1_501), sepolia) ?? "", /3,002 bytes/);
+  assert.equal(mirrorUriGasProblem("x".repeat(8_000), DEFAULT_GAS_POLICY), null);
+});
+
+test("the on-chain size refusal gives both sizes in bytes", () => {
+  const sepolia = gasPolicyFor(11155111);
+  assert.equal(onchainSizeProblem(1_175_000, sepolia), null);
+  assert.equal(
+    onchainSizeProblem(1_200_000, sepolia),
+    "File too large for on-chain upload: it is 1,200,000 bytes, and this network takes at most 1,175,000 bytes " +
+      "(125 chunks of 9,400 bytes). Use IPFS or Arweave for large files.",
+  );
+  assert.equal(onchainSizeProblem(24_000_000, DEFAULT_GAS_POLICY), null);
+  assert.match(onchainSizeProblem(24_000_001, DEFAULT_GAS_POLICY) ?? "", /at most 24,000,000 bytes \(1000 chunks/);
+});
+
+test("policyGasLimit is the estimate + 20%, never above 2^24", () => {
+  assert.equal(MAX_TX_GAS_LIMIT, TX_GAS_CAP);
+  assert.equal(policyGasLimit(10_000_000n), 12_000_000n);
+  assert.equal(policyGasLimit(13_981_013n), 16_777_215n); // just under
+  assert.equal(policyGasLimit(15_000_000n), TX_GAS_CAP); // a part at the split ceiling gets exactly 2^24
+  assert.equal(policyGasLimit(16_000_000n), TX_GAS_CAP);
+});
+
+const revertedWith = (data: `0x${string}`) =>
+  new ContractFunctionExecutionError(
+    new ContractFunctionRevertedError({ abi: [], data, functionName: "multiAttest", message: "execution reverted" }),
+    { abi: [], args: [], functionName: "multiAttest" },
+  );
+
+test("an estimate failure is told apart: a named revert, a bare revert, no funds, anything else", () => {
+  const reasonString = encodeErrorResult({
+    abi: [{ type: "error", name: "Error", inputs: [{ type: "string", name: "message" }] }],
+    errorName: "Error",
+    args: ["nope"],
+  });
+  assert.equal(classifyEstimateError(revertedWith(reasonString)), "reverted-with-reason");
+  assert.equal(classifyEstimateError(revertedWith("0xdeadbeef")), "reverted-with-reason"); // an unknown custom error
+  assert.equal(classifyEstimateError(revertedWith("0x")), "reverted");
+  const node = (message: string) =>
+    new EstimateGasExecutionError(new ExecutionRevertedError({ message }) as never, { account: undefined } as never);
+  assert.equal(
+    classifyEstimateError(node("execution reverted: Ownable: caller is not the owner")),
+    "reverted-with-reason",
+  );
+  assert.equal(classifyEstimateError(node("execution reverted")), "reverted");
+  assert.equal(classifyEstimateError(new InsufficientFundsError()), "unfunded");
+  assert.equal(classifyEstimateError(new Error("fetch failed")), "unavailable");
+  assert.equal(classifyEstimateError("429"), "unavailable");
+});
+
+test("estimateWithRetry asks again only while the node is unavailable", async () => {
+  let calls = 0;
+  const flaky = async () => {
+    calls += 1;
+    if (calls < 3) throw new Error("429 Too Many Requests");
+    return 7n;
+  };
+  assert.equal(await estimateWithRetry(flaky, [0, 0]), 7n);
+  assert.equal(calls, 3);
+
+  calls = 0;
+  await assert.rejects(
+    estimateWithRetry(async () => {
+      calls += 1;
+      throw new Error("timeout");
+    }, [0, 0]),
+    /timeout/,
+  );
+  assert.equal(calls, 3, "two retries, then the last failure");
+
+  calls = 0;
+  await assert.rejects(
+    estimateWithRetry(async () => {
+      calls += 1;
+      throw revertedWith("0xdeadbeef");
+    }, [0, 0]),
+  );
+  assert.equal(calls, 1, "a revert is not asked again");
+});
+
+test("policyGasFor: no estimate without a ceiling; under one, the padded limit or a refusal before sending", async () => {
+  let estimated = 0;
+  const estimate = (gas: bigint) => async () => {
+    estimated += 1;
+    return gas;
+  };
+  assert.equal(
+    await policyGasFor({ policy: DEFAULT_GAS_POLICY, what: "Chunk 1 of 1", estimate: estimate(1n) }),
+    undefined,
+  );
+  assert.equal(estimated, 0);
+
+  const sepolia = gasPolicyFor(11155111);
+  assert.equal(await policyGasFor({ policy: sepolia, what: "x", estimate: estimate(10_000_000n) }), 12_000_000n);
+  // A 9,400-byte chunk with nonzero bytes (measured 14,864,195) goes out at exactly 2^24.
+  assert.equal(await policyGasFor({ policy: sepolia, what: "x", estimate: estimate(14_864_195n) }), TX_GAS_CAP);
+  await assert.rejects(
+    policyGasFor({ policy: sepolia, what: "The chunk manager", estimate: estimate(TX_GAS_CAP + 1n) }),
+    /^GasRefusal: The chunk manager was not sent: it needs about 16777217 gas, more than a wallet can send in one transaction \(16777216\)\.$/,
+  );
+  await assert.rejects(
+    policyGasFor({
+      policy: sepolia,
+      what: "Chunk 2 of 3",
+      estimate: async () => {
+        throw new Error("fetch failed");
+      },
+      retryDelaysMs: [0],
+    }),
+    /^GasRefusal: Chunk 2 of 3 was not sent \(gas estimate failed: fetch failed\)\.$/,
+  );
 });

@@ -32,7 +32,7 @@
  * orphaned intermediate artifacts from the failed attempt linger. This is strictly
  * fewer partial-failure surfaces than the old ~11-independent-tx path.
  */
-import { gasPolicyFor, maxOnchainBytes } from "./gasPolicy";
+import { gasPolicyFor, mirrorUriGasProblem, onchainSizeProblem, policyGasFor } from "./gasPolicy";
 import { MOCK_CHUNKED_FILE_ABI, MOCK_CHUNKED_FILE_BYTECODE } from "./sstore2";
 import type { PlannedAttestation } from "./submitLayered";
 import { SUBMIT_CANCELLED, submitLayered } from "./submitLayered";
@@ -146,7 +146,8 @@ const MAX_ANCHOR_DEPTH = 256;
 // MirrorResolver caps the final UTF-8 URI bytes at 8192. Keep a cheap raw-byte
 // prefilter so large files never pay the base64 cost, then check the exact URI
 // byte length before choosing the inline path.
-// The raw-byte cap itself is per chain (`gasPolicy.ts`, 4096 by default).
+// The raw-byte cap itself is per chain (`gasPolicy.ts`, 4096 by default), and so is
+// any lower URI cap (`maxMirrorUriBytes`, 3,000 bytes on Sepolia).
 const MIRROR_MAX_URI_BYTES = 8192;
 
 /** Base64-encode bytes for a `data:` URI (binary-safe, chunked so a large array
@@ -341,7 +342,12 @@ async function submitFileRecordWithMirror(args: FileRecordWithMirrorArgs): Promi
   if (!mirrorUri) throw new Error("File URI is required.");
   if (fileSize < 0n) throw new Error("File size cannot be negative.");
   // Set only on a chain whose batches can be too big for one transaction.
-  const { maxTxGas } = gasPolicyFor(chainId);
+  const policy = gasPolicyFor(chainId);
+  const { maxTxGas } = policy;
+  // One MIRROR cannot be split, so a URI too long for this chain is refused here,
+  // before the first transaction, rather than after the DATA has been minted.
+  const uriProblem = mirrorUriGasProblem(mirrorUri, policy);
+  if (uriProblem) throw new Error(uriProblem);
 
   const log = (msg: string) => onProgress?.(msg);
   const checkCancelled = () => {
@@ -460,7 +466,12 @@ async function submitFileRecordWithMirror(args: FileRecordWithMirrorArgs): Promi
   // ── COMMIT STAGE (NOT cancellable): file-ANCHOR (L1) → placement + binding PINs
   //    (L2), using CONCRETE UIDs from stage A. file-ANCHOR is deferred to here so
   //    the slot is visible for the shortest window; isCancelled is intentionally
-  //    NOT passed, so the anchor→PIN gap can't be interrupted. ──
+  //    NOT passed, so the anchor→PIN gap can't be interrupted.
+  //    On a chain with a gas ceiling each layer is estimated before it is sent, and
+  //    an estimate that fails after the file ANCHOR landed (say a lagging node that
+  //    has not seen it yet reports the PIN layer as reverting) stops the upload
+  //    there: the file is not reachable yet, and re-saving it reuses the ANCHOR and
+  //    sends the PINs again. ──
   const commit: PlannedAttestation[] = [];
   if (!fileAnchorUID) {
     commit.push({
@@ -685,15 +696,11 @@ export async function uploadOnchainFile(args: UploadOnchainFileArgs): Promise<Up
   const chain = walletClient.chain;
 
   if (bytes.length === 0) throw new Error("Cannot upload an empty file.");
-  // Chunk size, chunk count and the inline cap are per chain (`gasPolicy.ts`).
+  // Chunk size, chunk count and the inline caps are per chain (`gasPolicy.ts`).
   const policy = gasPolicyFor(chainId);
-  const { chunkSize, maxChunks } = policy;
-  if (bytes.length > maxOnchainBytes(policy)) {
-    throw new Error(
-      `File too large for on-chain upload (${Math.round(bytes.length / 1024 / 1024)}MB). ` +
-        `Maximum is ~${maxOnchainBytes(policy) / 1_000_000}MB (${maxChunks} chunks). Use IPFS or Arweave for large files.`,
-    );
-  }
+  const { chunkSize } = policy;
+  const sizeProblem = onchainSizeProblem(bytes.length, policy);
+  if (sizeProblem) throw new Error(sizeProblem);
 
   const contentHash = computeContentHash(bytes);
   const fileSize = BigInt(bytes.length);
@@ -713,8 +720,8 @@ export async function uploadOnchainFile(args: UploadOnchainFileArgs): Promise<Up
   // absent.
   const candidateDataUri =
     bytes.length <= policy.inlineMaxBytes ? `data:${contentType};base64,${bytesToBase64(bytes)}` : null;
-  const dataUri =
-    candidateDataUri && utf8ByteLength(candidateDataUri) <= MIRROR_MAX_URI_BYTES ? candidateDataUri : null;
+  const maxDataUriBytes = Math.min(MIRROR_MAX_URI_BYTES, policy.maxMirrorUriBytes ?? MIRROR_MAX_URI_BYTES);
+  const dataUri = candidateDataUri && utf8ByteLength(candidateDataUri) <= maxDataUriBytes ? candidateDataUri : null;
   const dataTransportUID = dataUri
     ? await resolveTransportAnchor({
         publicClient,
@@ -743,16 +750,42 @@ export async function uploadOnchainFile(args: UploadOnchainFileArgs): Promise<Up
       `Uploading ${Math.round(bytes.length / 1024) || 1}KB in ${totalChunks} chunk${totalChunks > 1 ? "s" : ""} via SSTORE2…`,
     );
 
-    const chunkHashes: `0x${string}`[] = [];
+    const chunkBytecodes: `0x${string}`[] = [];
     for (let i = 0; i < bytes.length; i += chunkSize) {
-      checkCancelled();
       const chunk = bytes.slice(i, i + chunkSize);
       const chunkHex = toHex(chunk);
       const sizeTotal = chunk.length + 1;
       const sizeHex = sizeTotal.toString(16).padStart(4, "0");
       // SSTORE2 deploy bytecode: prefixes the data with a 0x00 STOP guard byte.
-      const bytecode = `0x61${sizeHex}80600a3d393df300${chunkHex.slice(2)}` as `0x${string}`;
-      const hash = await walletClient.sendTransaction({ data: bytecode, account, chain });
+      chunkBytecodes.push(`0x61${sizeHex}80600a3d393df300${chunkHex.slice(2)}` as `0x${string}`);
+    }
+    // On a chain with a gas ceiling every chunk is estimated BEFORE the first one is
+    // sent, so a chunk that cannot be estimated, or needs more than 2^24, stops the
+    // upload with nothing deployed. Elsewhere no estimate is made and the wallet
+    // picks each limit.
+    const chunkGas: (bigint | undefined)[] = [];
+    for (const [i, bytecode] of chunkBytecodes.entries()) {
+      checkCancelled();
+      if (policy.maxTxGas !== undefined) log(`Estimating gas for chunk ${i + 1} of ${totalChunks}…`);
+      chunkGas.push(
+        await policyGasFor({
+          policy,
+          what: `Chunk ${i + 1} of ${totalChunks}`,
+          estimate: () => publicClient.estimateGas({ account, data: bytecode }),
+        }),
+      );
+    }
+
+    const chunkHashes: `0x${string}`[] = [];
+    for (const [i, bytecode] of chunkBytecodes.entries()) {
+      checkCancelled();
+      const gas = chunkGas[i];
+      const hash = await walletClient.sendTransaction({
+        data: bytecode,
+        account,
+        chain,
+        ...(gas !== undefined ? { gas } : {}),
+      });
       chunkHashes.push(hash);
       log(`Broadcast chunk ${chunkHashes.length} of ${totalChunks}`);
     }
@@ -771,7 +804,20 @@ export async function uploadOnchainFile(args: UploadOnchainFileArgs): Promise<Up
       bytecode: MOCK_CHUNKED_FILE_BYTECODE as `0x${string}`,
       args: [chunkAddresses as readonly `0x${string}`[]],
     });
-    const managerHash = await walletClient.sendTransaction({ data: deployData, account, chain });
+    // The manager holds the chunk addresses, so it can only be estimated once they
+    // are mined. If that estimate fails the chunks stay deployed but unreferenced.
+    const managerGas = await policyGasFor({
+      policy,
+      what: "The chunk manager",
+      estimate: () => publicClient.estimateGas({ account, data: deployData }),
+    });
+    checkCancelled();
+    const managerHash = await walletClient.sendTransaction({
+      data: deployData,
+      account,
+      chain,
+      ...(managerGas !== undefined ? { gas: managerGas } : {}),
+    });
     const managerReceipt = await publicClient.waitForTransactionReceipt({ hash: managerHash });
     if (!managerReceipt.contractAddress) throw new Error("Manager deployment failed");
     checkCancelled();

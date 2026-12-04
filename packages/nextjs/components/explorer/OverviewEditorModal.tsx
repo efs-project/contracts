@@ -180,7 +180,8 @@ export const OverviewEditorModal = (props: OverviewEditorModalProps) => {
   // popups plus the system TAG. Small markdown can store inline when
   // /transports/data is seeded; older chains fall back inside the upload seam.
   // On a chain with a gas ceiling (lib/efs/gasPolicy.ts) the content layer and the
-  // PIN layer each go out as two transactions, so two more popups.
+  // PIN layer typically go out as two transactions each (the node's estimates decide),
+  // so about two more popups.
   const { chunkSize, inlineMaxBytes, maxTxGas } = gasPolicyFor(targetNetwork.id);
   const inlineEligible = encodedBytes > 0 && encodedBytes <= inlineMaxBytes;
   const fallbackStorageTxs = 1 + Math.max(1, Math.ceil(encodedBytes / chunkSize));

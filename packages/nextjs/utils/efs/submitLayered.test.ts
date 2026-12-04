@@ -1,14 +1,43 @@
-import {
-  LayeredWriteError,
-  type PlannedAttestation,
-  type RefOrUID,
-  SUBMIT_CANCELLED,
-  isSymbolicRef,
-  submitLayered,
-} from "../../lib/efs/submitLayered.ts";
+import type { PlannedAttestation, RefOrUID } from "../../lib/efs/submitLayered.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { encodeAbiParameters, encodeEventTopics, parseAbiItem } from "viem";
+import {
+  EstimateGasExecutionError,
+  ExecutionRevertedError,
+  InsufficientFundsError,
+  encodeAbiParameters,
+  encodeEventTopics,
+  parseAbiItem,
+} from "viem";
+
+// submitLayered.ts imports its siblings without a file extension (as the app does), which
+// node's own resolver does not accept; resolve those the way uploadOnchainFile.test.ts does.
+type ResolveHookContext = { parentURL?: string };
+type ResolveHookResult = { url: string; shortCircuit?: boolean };
+type NextResolve = (specifier: string, context: ResolveHookContext) => ResolveHookResult;
+type ModuleWithRegisterHooks = {
+  registerHooks(hooks: {
+    resolve: (specifier: string, context: ResolveHookContext, nextResolve: NextResolve) => ResolveHookResult;
+  }): void;
+};
+const { registerHooks } = (await import("node:module")) as unknown as ModuleWithRegisterHooks;
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    try {
+      return nextResolve(specifier, context);
+    } catch (e) {
+      if (specifier.startsWith(".") && !/\.[cm]?[jt]sx?$/.test(specifier)) {
+        return { url: new URL(`${specifier}.ts`, context.parentURL).href, shortCircuit: true };
+      }
+      throw e;
+    }
+  },
+});
+
+const { LayeredWriteError, SUBMIT_CANCELLED, isSymbolicRef, submitLayered } = await import(
+  "../../lib/efs/submitLayered.ts"
+);
+const { MAX_TX_GAS_LIMIT, policyGasLimit } = await import("../../lib/efs/gasPolicy.ts");
 
 const ZERO_UID = `0x${"0".repeat(64)}` as const;
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000" as const;
@@ -451,23 +480,41 @@ test("submitLayered passes the selected account and chain to every layer write",
 // ── maxTxGas: a layer above the chain's gas ceiling goes out in parts ──────────────
 
 type FakeRequests = readonly { schema: `0x${string}`; data: readonly unknown[] }[];
+type FakeWrite = { requests: FakeRequests; gas: bigint | undefined; hasGasKey: boolean };
+
+/** What a node's estimate failure looks like by the time viem throws it. */
+const nodeRevert = (message: string) =>
+  new EstimateGasExecutionError(new ExecutionRevertedError({ message }) as never, { account: undefined } as never);
+const namedRevert = () => nodeRevert("execution reverted: Indexer: bad parent");
+const bareRevert = () => nodeRevert("execution reverted");
+const unavailable = () => new Error("fetch failed");
 
 /**
  * A chain where every attestation costs `perAttestation` gas. `writeContract` mints
  * UIDs in the order EAS would emit them (the grouped request order), so a test can
- * check both what was sent and what was threaded forward.
+ * check both what was sent and what was threaded forward. `estimateError` decides,
+ * per estimate call, whether the node fails it instead of answering.
  */
-function makeGasCtx(perAttestation: bigint, opts: { failWriteAt?: number; failEstimate?: boolean } = {}) {
-  const writes: FakeRequests[] = [];
+function makeGasCtx(
+  perAttestation: bigint,
+  opts: {
+    failWriteAt?: number;
+    estimateError?: (size: number, call: number) => Error | undefined;
+    onEstimate?: () => void;
+  } = {},
+) {
+  const writes: FakeWrite[] = [];
   const estimates: FakeRequests[] = [];
+  const estimateAccounts: unknown[] = [];
+  let estimateCalls = 0;
   const receipts = new Map<`0x${string}`, { status: "success"; logs: ReturnType<typeof attestedLog>[] }>();
   let nextUid = 500;
   const sizeOf = (requests: FakeRequests) => requests.reduce((n, r) => n + r.data.length, 0);
   const walletClient = {
-    writeContract: async ({ args }: { args: readonly unknown[] }) => {
-      const requests = args[0] as FakeRequests;
+    writeContract: async (args: { args: readonly unknown[]; gas?: bigint }) => {
+      const requests = args.args[0] as FakeRequests;
       if (opts.failWriteAt === writes.length + 1) throw new Error("user rejected");
-      writes.push(requests);
+      writes.push({ requests, gas: args.gas, hasGasKey: "gas" in args });
       const hash = uid(20_000 + writes.length);
       receipts.set(hash, {
         status: "success",
@@ -477,16 +524,39 @@ function makeGasCtx(perAttestation: bigint, opts: { failWriteAt?: number; failEs
     },
   };
   const publicClient = {
-    estimateContractGas: async ({ args }: { args: readonly unknown[] }) => {
-      if (opts.failEstimate) throw new Error("execution reverted: BadThing()");
+    estimateContractGas: async ({ args, account }: { args: readonly unknown[]; account: unknown }) => {
+      estimateCalls += 1;
+      opts.onEstimate?.();
       const requests = args[0] as FakeRequests;
+      estimateAccounts.push(account);
+      const failure = opts.estimateError?.(sizeOf(requests), estimateCalls);
+      if (failure) throw failure;
       estimates.push(requests);
       return perAttestation * BigInt(sizeOf(requests));
     },
     waitForTransactionReceipt: async ({ hash }: { hash: `0x${string}` }) => receipts.get(hash)!,
   };
-  return { walletClient, publicClient, writes, estimates, sizeOf };
+  const sizes = () => writes.map(w => sizeOf(w.requests));
+  return {
+    walletClient,
+    publicClient,
+    writes,
+    estimates,
+    estimateAccounts,
+    estimateCalls: () => estimateCalls,
+    sizeOf,
+    sizes,
+  };
 }
+
+const gasCtx = (fake: ReturnType<typeof makeGasCtx>, extra: Record<string, unknown> = {}) => ({
+  walletClient: fake.walletClient as never,
+  publicClient: fake.publicClient as never,
+  easAddress: EAS_ADDRESS,
+  account: ACCOUNT as never,
+  estimateRetryDelaysMs: [0, 0],
+  ...extra,
+});
 
 const sevenInOneLayer = () => [
   plan({ ref: "DATA", layer: 1, schema: SCHEMA_A }),
@@ -495,48 +565,51 @@ const sevenInOneLayer = () => [
   ),
 ];
 
-test("submitLayered makes no estimate call when no gas ceiling is set", async () => {
-  const { walletClient, publicClient, writes, estimates } = makeGasCtx(9_000_000n);
-  await submitLayered(sevenInOneLayer(), {
-    walletClient: walletClient as never,
-    publicClient: publicClient as never,
-    easAddress: EAS_ADDRESS,
-    account: ACCOUNT as never,
-  });
-  assert.equal(estimates.length, 0);
-  assert.equal(writes.length, 2, "one transaction per layer");
+/** Every write carries the explicit limit: the estimate + 20%, never above 2^24. */
+function assertPolicyGas(fake: ReturnType<typeof makeGasCtx>, perAttestation: bigint) {
+  for (const w of fake.writes) {
+    assert.equal(w.gas, policyGasLimit(perAttestation * BigInt(fake.sizeOf(w.requests))));
+    assert.ok(w.gas! <= MAX_TX_GAS_LIMIT);
+  }
+}
+
+test("submitLayered makes no estimate call and sends no gas limit when no gas ceiling is set", async () => {
+  const fake = makeGasCtx(9_000_000n);
+  await submitLayered(sevenInOneLayer(), { ...gasCtx(fake) });
+  assert.equal(fake.estimateCalls(), 0);
+  assert.deepEqual(fake.sizes(), [1, 7], "one transaction per layer");
+  assert.ok(
+    fake.writes.every(w => !w.hasGasKey),
+    "the wallet picks the limit",
+  );
 });
 
-test("submitLayered keeps a layer whole when its estimate is at or under the ceiling", async () => {
-  const { walletClient, publicClient, writes, sizeOf } = makeGasCtx(2_000_000n);
-  await submitLayered(sevenInOneLayer(), {
-    walletClient: walletClient as never,
-    publicClient: publicClient as never,
-    easAddress: EAS_ADDRESS,
-    account: ACCOUNT as never,
-    maxTxGas: 14_000_000n, // exactly the 7-record layer's estimate
-  });
-  assert.deepEqual(writes.map(sizeOf), [1, 7]);
+test("submitLayered keeps a layer whole at or under the ceiling and sends it with the padded limit", async () => {
+  const fake = makeGasCtx(2_000_000n);
+  await submitLayered(sevenInOneLayer(), gasCtx(fake, { maxTxGas: 14_000_000n })); // exactly the 7-record estimate
+  assert.deepEqual(fake.sizes(), [1, 7]);
+  assert.deepEqual(
+    fake.writes.map(w => w.gas),
+    [2_400_000n, MAX_TX_GAS_LIMIT], // 14M + 20% = 16.8M, held at 2^24
+  );
 });
 
 test("submitLayered halves a layer above the ceiling and threads every part's UIDs", async () => {
-  const { walletClient, publicClient, writes, sizeOf } = makeGasCtx(2_400_000n);
+  const fake = makeGasCtx(2_400_000n);
   const onLayer: { layer: number; refs: string[] }[] = [];
   const progress: string[] = [];
   const resolved = await submitLayered(
     [...sevenInOneLayer(), plan({ ref: "pin", layer: 3, schema: SCHEMA_A, refUID: { ref: "p3" } })],
-    {
-      walletClient: walletClient as never,
-      publicClient: publicClient as never,
-      easAddress: EAS_ADDRESS,
-      account: ACCOUNT as never,
+    gasCtx(fake, {
       maxTxGas: 15_000_000n, // 7 × 2.4M = 16.8M is over; 4 × 2.4M = 9.6M is under
-      onLayer: e => onLayer.push({ layer: e.layer, refs: e.minted.map(m => m.ref) }),
-      onProgress: m => progress.push(m),
-    },
+      onLayer: (e: { layer: number; minted: { ref: string }[] }) =>
+        onLayer.push({ layer: e.layer, refs: e.minted.map(m => m.ref) }),
+      onProgress: (m: string) => progress.push(m),
+    }),
   );
 
-  assert.deepEqual(writes.map(sizeOf), [1, 4, 3, 1], "DATA, then the layer as 4 + 3, then the next layer");
+  assert.deepEqual(fake.sizes(), [1, 4, 3, 1], "DATA, then the layer as 4 + 3, then the next layer");
+  assertPolicyGas(fake, 2_400_000n);
   // Parts follow plan order; inside a part the refs follow the grouped (by schema) order.
   assert.deepEqual(onLayer, [
     { layer: 1, refs: ["DATA"] },
@@ -546,88 +619,125 @@ test("submitLayered halves a layer above the ceiling and threads every part's UI
   ]);
   assert.equal(new Set(resolved.values()).size, 9, "every ref has its own UID");
   // The next layer's refUID is the UID minted for p3 in the SECOND part.
-  const lastRequest = writes[3][0].data[0] as { refUID: `0x${string}` };
+  const lastRequest = fake.writes[3].requests[0].data[0] as { refUID: `0x${string}` };
   assert.equal(lastRequest.refUID, resolved.get("p3"));
   assert.ok(progress.includes("Submitting layer 2 (part 1): 4 of 7 attestations…"));
   assert.ok(progress.includes("Submitting layer 2 (part 2): 3 of 7 attestations…"));
 });
 
-test("submitLayered keeps halving until every part fits", async () => {
-  const { walletClient, publicClient, writes, sizeOf } = makeGasCtx(6_000_000n);
+test("submitLayered keeps halving until every part fits, and odd splits stay in plan order", async () => {
+  const even = makeGasCtx(6_000_000n);
   await submitLayered(
     ["a", "b", "c", "d"].map(ref => plan({ ref, layer: 1, schema: SCHEMA_A })),
-    {
-      walletClient: walletClient as never,
-      publicClient: publicClient as never,
-      easAddress: EAS_ADDRESS,
-      account: ACCOUNT as never,
-      maxTxGas: 15_000_000n, // two fit (12M), three do not
-    },
+    gasCtx(even, { maxTxGas: 15_000_000n }), // two fit (12M), three do not
   );
-  assert.deepEqual(writes.map(sizeOf), [2, 2]);
+  assert.deepEqual(even.sizes(), [2, 2]);
+  assertPolicyGas(even, 6_000_000n);
 
-  const tight = makeGasCtx(6_000_000n);
+  // Five, one at a time: [a b c][d e] → [a b][c] → [a][b] … sent a, b, c, d, e.
+  const odd = makeGasCtx(6_000_000n);
+  const order: string[] = [];
   await submitLayered(
-    ["a", "b", "c"].map(ref => plan({ ref, layer: 1, schema: SCHEMA_A })),
-    {
-      walletClient: tight.walletClient as never,
-      publicClient: tight.publicClient as never,
-      easAddress: EAS_ADDRESS,
-      account: ACCOUNT as never,
-      maxTxGas: 7_000_000n, // one at a time
-    },
+    ["a", "b", "c", "d", "e"].map(ref => plan({ ref, layer: 1, schema: SCHEMA_A })),
+    gasCtx(odd, {
+      maxTxGas: 7_000_000n,
+      onLayer: (e: { minted: { ref: string }[] }) => order.push(...e.minted.map(m => m.ref)),
+    }),
   );
-  assert.deepEqual(tight.writes.map(tight.sizeOf), [1, 1, 1]);
+  assert.deepEqual(odd.sizes(), [1, 1, 1, 1, 1]);
+  assert.deepEqual(order, ["a", "b", "c", "d", "e"]);
+  assertPolicyGas(odd, 6_000_000n);
 });
 
-test("submitLayered refuses a single attestation above the ceiling without sending it", async () => {
-  const { walletClient, publicClient, writes } = makeGasCtx(20_000_000n);
+test("submitLayered estimates as the account that will send", async () => {
+  const fake = makeGasCtx(1_000_000n);
+  await submitLayered(sevenInOneLayer(), gasCtx(fake, { maxTxGas: 15_000_000n }));
+  assert.equal(fake.estimateAccounts.length, 2);
+  assert.ok(fake.estimateAccounts.every(a => a === ACCOUNT));
+});
+
+test("submitLayered sends a single attestation between the ceiling and 2^24, at 2^24", async () => {
+  const fake = makeGasCtx(16_000_000n);
+  await submitLayered([plan({ ref: "big", layer: 1, schema: SCHEMA_A })], gasCtx(fake, { maxTxGas: 15_000_000n }));
+  assert.deepEqual(fake.sizes(), [1]);
+  assert.equal(fake.writes[0].gas, MAX_TX_GAS_LIMIT);
+});
+
+test("submitLayered refuses a single attestation above 2^24 without sending it", async () => {
+  const fake = makeGasCtx(20_000_000n);
   await assert.rejects(
-    submitLayered([plan({ ref: "huge", layer: 1, schema: SCHEMA_A })], {
-      walletClient: walletClient as never,
-      publicClient: publicClient as never,
-      easAddress: EAS_ADDRESS,
-      account: ACCOUNT as never,
-      maxTxGas: 15_000_000n,
-    }),
+    submitLayered([plan({ ref: "huge", layer: 1, schema: SCHEMA_A })], gasCtx(fake, { maxTxGas: 15_000_000n })),
     (e: unknown) =>
       e instanceof LayeredWriteError &&
       e.txHash === undefined &&
-      /one attestation needs about 20000000 gas, above this chain's limit of 15000000/.test(e.message),
+      /layer 1 was not sent \(one attestation needs about 20000000 gas, more than a wallet can send in one transaction: 16777216\)/.test(
+        e.message,
+      ),
   );
-  assert.equal(writes.length, 0);
+  assert.equal(fake.writes.length, 0);
 });
 
-test("submitLayered stops, without sending, when the gas estimate fails", async () => {
-  const { walletClient, publicClient, writes } = makeGasCtx(1n, { failEstimate: true });
+test("submitLayered stops, without sending or splitting, when the node names a revert reason", async () => {
+  const fake = makeGasCtx(1_000_000n, { estimateError: size => (size === 7 ? namedRevert() : undefined) });
   await assert.rejects(
-    submitLayered(sevenInOneLayer(), {
-      walletClient: walletClient as never,
-      publicClient: publicClient as never,
-      easAddress: EAS_ADDRESS,
-      account: ACCOUNT as never,
-      maxTxGas: 15_000_000n,
-    }),
+    submitLayered(sevenInOneLayer(), gasCtx(fake, { maxTxGas: 15_000_000n })),
     (e: unknown) =>
       e instanceof LayeredWriteError &&
-      e.layer === 1 &&
-      e.landed.size === 0 &&
-      /layer 1 was not sent \(gas estimate failed: execution reverted: BadThing\(\)\)/.test(e.message),
+      e.layer === 2 &&
+      e.landed.has("DATA") &&
+      /layer 2 was not sent \(the node says it would revert: Execution reverted with reason: Indexer: bad parent\.\)/.test(
+        e.message,
+      ),
   );
-  assert.equal(writes.length, 0);
+  assert.deepEqual(fake.sizes(), [1], "only layer 1 went out");
+  assert.equal(fake.estimateCalls(), 2, "the named revert was not asked again or split");
+});
+
+test("submitLayered halves a batch the node says reverts without a reason", async () => {
+  // A node's estimate cap hit inside a resolver looks like a bare revert.
+  const fake = makeGasCtx(1_000_000n, { estimateError: size => (size > 4 ? bareRevert() : undefined) });
+  await submitLayered(sevenInOneLayer(), gasCtx(fake, { maxTxGas: 15_000_000n }));
+  assert.deepEqual(fake.sizes(), [1, 4, 3]);
+  assertPolicyGas(fake, 1_000_000n);
+});
+
+test("submitLayered asks an unavailable node twice more, then halves the batch", async () => {
+  const fake = makeGasCtx(1_000_000n, { estimateError: size => (size === 7 ? unavailable() : undefined) });
+  await submitLayered(sevenInOneLayer(), gasCtx(fake, { maxTxGas: 15_000_000n }));
+  assert.deepEqual(fake.sizes(), [1, 4, 3]);
+  // DATA (1) + the 7-record batch three times + the two halves.
+  assert.equal(fake.estimateCalls(), 6);
+});
+
+test("submitLayered stops on a single attestation the node will not estimate", async () => {
+  for (const [failure, text] of [
+    [unavailable, /\(gas estimate failed: fetch failed\)/],
+    [bareRevert, /\(the node says it would revert: Execution reverted for an unknown reason\.\)/],
+  ] as const) {
+    const fake = makeGasCtx(1_000_000n, { estimateError: () => failure() });
+    await assert.rejects(
+      submitLayered([plan({ ref: "one", layer: 1, schema: SCHEMA_A })], gasCtx(fake, { maxTxGas: 15_000_000n })),
+      (e: unknown) => e instanceof LayeredWriteError && e.landed.size === 0 && text.test(e.message),
+    );
+    assert.equal(fake.writes.length, 0);
+  }
+});
+
+test("submitLayered stops, without splitting, when the account cannot pay", async () => {
+  const fake = makeGasCtx(1_000_000n, { estimateError: () => new InsufficientFundsError() });
+  await assert.rejects(
+    submitLayered(sevenInOneLayer(), gasCtx(fake, { maxTxGas: 15_000_000n })),
+    (e: unknown) => e instanceof LayeredWriteError && /\(the account cannot pay for it: /.test(e.message),
+  );
+  assert.equal(fake.writes.length, 0);
+  assert.equal(fake.estimateCalls(), 1);
 });
 
 test("submitLayered reports the parts that landed when a later part of the layer fails", async () => {
   // Writes: DATA (1), layer 2 part 1 (2), layer 2 part 2 (3) ← rejected in the wallet.
-  const { walletClient, publicClient, writes, sizeOf } = makeGasCtx(2_400_000n, { failWriteAt: 3 });
+  const fake = makeGasCtx(2_400_000n, { failWriteAt: 3 });
   await assert.rejects(
-    submitLayered(sevenInOneLayer(), {
-      walletClient: walletClient as never,
-      publicClient: publicClient as never,
-      easAddress: EAS_ADDRESS,
-      account: ACCOUNT as never,
-      maxTxGas: 15_000_000n,
-    }),
+    submitLayered(sevenInOneLayer(), gasCtx(fake, { maxTxGas: 15_000_000n })),
     (e: unknown) =>
       e instanceof LayeredWriteError &&
       e.layer === 2 &&
@@ -635,21 +745,34 @@ test("submitLayered reports the parts that landed when a later part of the layer
       ["DATA", "m", "k1", "p1", "k2"].every(ref => e.landed.has(ref)) &&
       !e.landed.has("p2"),
   );
-  assert.deepEqual(writes.map(sizeOf), [1, 4]);
+  assert.deepEqual(fake.sizes(), [1, 4]);
 });
 
 test("submitLayered checks for cancellation before each part of a split layer", async () => {
-  const { walletClient, publicClient, writes, sizeOf } = makeGasCtx(2_400_000n);
+  const fake = makeGasCtx(2_400_000n);
   await assert.rejects(
-    submitLayered(sevenInOneLayer(), {
-      walletClient: walletClient as never,
-      publicClient: publicClient as never,
-      easAddress: EAS_ADDRESS,
-      account: ACCOUNT as never,
-      maxTxGas: 15_000_000n,
-      isCancelled: () => writes.length === 2, // after DATA and the first part
-    }),
+    submitLayered(
+      sevenInOneLayer(),
+      gasCtx(fake, {
+        maxTxGas: 15_000_000n,
+        isCancelled: () => fake.writes.length === 2, // after DATA and the first part
+      }),
+    ),
     (e: unknown) => e instanceof Error && e.message === SUBMIT_CANCELLED,
   );
-  assert.deepEqual(writes.map(sizeOf), [1, 4]);
+  assert.deepEqual(fake.sizes(), [1, 4]);
+});
+
+test("submitLayered honours a Stop pressed while the estimate was in flight", async () => {
+  let stopped = false;
+  const fake = makeGasCtx(1_000_000n, { onEstimate: () => (stopped = true) });
+  await assert.rejects(
+    submitLayered(
+      [plan({ ref: "one", layer: 1, schema: SCHEMA_A })],
+      gasCtx(fake, { maxTxGas: 15_000_000n, isCancelled: () => stopped }),
+    ),
+    (e: unknown) => e instanceof Error && e.message === SUBMIT_CANCELLED,
+  );
+  assert.equal(fake.estimateCalls(), 1);
+  assert.equal(fake.writes.length, 0, "no wallet prompt after the Stop");
 });
