@@ -9,6 +9,7 @@ import {
   UseDeployedContractConfig,
   contracts,
 } from "~~/utils/scaffold-eth/contract";
+import { hasContractCode } from "~~/utils/scaffold-eth/contractCode";
 
 type DeployedContractData<TContractName extends ContractName> = {
   data: Contract<TContractName> | undefined;
@@ -64,8 +65,8 @@ export function useDeployedContractInfo<TContractName extends ContractName>(
           address: deployedContract.address,
         });
 
-        // If contract code is `0x` => no contract deployed on that address
-        if (code === "0x") {
+        // No code at the address => no contract deployed there (viem returns `undefined` for that, not `0x`)
+        if (!hasContractCode(code)) {
           setStatus(ContractCodeStatus.NOT_FOUND);
           return;
         }
