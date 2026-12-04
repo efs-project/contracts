@@ -1036,3 +1036,264 @@ test("createExternalFileReference writes bzz:// only as a public root, and only 
   );
   assert.equal(wrote, false, "nothing may be written");
 });
+
+// ── Sepolia: a chain with a gas policy ─────────────────────────────────────────
+
+const { MAX_TX_GAS_LIMIT, policyGasLimit } = await import("../../lib/efs/gasPolicy.ts");
+const { namedRevertReply, viemEstimateError } = await import("./viemErrorFixtures.ts");
+
+type SepoliaRequest = { schema: `0x${string}`; data: readonly { refUID: `0x${string}`; data: `0x${string}` }[] };
+type SepoliaSend = { data: `0x${string}`; gas?: bigint; account: unknown };
+type SepoliaWrite = { requests: SepoliaRequest[]; gas?: bigint };
+
+const dataTransportUID = uid(6);
+const httpsTransportUID = uid(7);
+
+// Roughly what each record costs on Sepolia since Glamsterdam (measured 2026-12-03).
+const SEPOLIA_GAS_BY_SCHEMA: Record<string, bigint> = {
+  [anchorSchemaUID]: 4_000_000n,
+  [dataSchemaUID]: 1_100_000n,
+  [mirrorSchemaUID]: 2_500_000n,
+  [propertySchemaUID]: 800_000n,
+  [pinSchemaUID]: 3_900_000n,
+  [tagSchemaUID]: 3_500_000n,
+};
+const batchGas = (requests: readonly SepoliaRequest[]) =>
+  requests.reduce((gas, r) => gas + SEPOLIA_GAS_BY_SCHEMA[r.schema] * BigInt(r.data.length), 0n);
+// A deploy costs about 1,559 gas per byte of init code + 0.21M (measured, see gasPolicy.ts).
+const deployGas = (data: `0x${string}`) => 210_000n + 1_559n * BigInt((data.length - 2) / 2);
+
+/**
+ * A Sepolia fake: estimates follow the measured costs, every send and write is
+ * recorded with the gas limit it carried. `dataTransport` seeds /transports/data;
+ * `tagParent` makes the parent an untagged folder under root, so the ancestor walk
+ * sends one visibility TAG. `failEstimate` / `failDeployEstimate` fail chosen estimates.
+ */
+function makeSepoliaFake(
+  opts: {
+    dataTransport?: boolean;
+    tagParent?: boolean;
+    failEstimate?: (requests: readonly SepoliaRequest[]) => Error | undefined;
+    failDeployEstimate?: (call: number) => Error | undefined;
+  } = {},
+) {
+  const sends: SepoliaSend[] = [];
+  const writes: SepoliaWrite[] = [];
+  const deployEstimateAccounts: unknown[] = [];
+  const receipts = new Map<`0x${string}`, unknown>();
+  let nextUID = 100;
+  let nextTx = 1;
+  let nextContract = 20;
+  let deployEstimates = 0;
+
+  const walletClient = {
+    account: { address: account },
+    chain: { id: 11155111 },
+    sendTransaction: async (args: SepoliaSend) => {
+      sends.push(args);
+      const hash = tx(nextTx++);
+      receipts.set(hash, { status: "success", contractAddress: address(nextContract++), logs: [] });
+      return hash;
+    },
+    writeContract: async ({ args, gas }: { args: readonly unknown[]; gas?: bigint }) => {
+      const requests = args[0] as SepoliaRequest[];
+      writes.push({ requests, gas });
+      const hash = tx(nextTx++);
+      const logs = requests.flatMap(request => request.data.map(() => attestedLog(request.schema, uid(nextUID++))));
+      receipts.set(hash, { status: "success", logs });
+      return hash;
+    },
+  };
+
+  const publicClient = {
+    readContract: async ({ functionName, args }: { functionName: string; args?: readonly unknown[] }) => {
+      if (functionName === "rootAnchorUID") return rootUID;
+      if (functionName === "resolvePath") {
+        if (args?.[0] === rootUID && args?.[1] === "transports") return transportsUID;
+        if (args?.[0] === transportsUID && args?.[1] === "data") return opts.dataTransport ? dataTransportUID : zero;
+        if (args?.[0] === transportsUID && args?.[1] === "onchain") return onchainTransportUID;
+        if (args?.[0] === transportsUID && args?.[1] === "https") return httpsTransportUID;
+      }
+      if (functionName === "resolveAnchor") return zero;
+      if (functionName === "isActiveEdge") return false;
+      if (functionName === "getParent") return rootUID;
+      throw new Error(`unexpected readContract call: ${functionName}`);
+    },
+    estimateContractGas: async ({ args }: { args: readonly unknown[] }) => {
+      const requests = args[0] as SepoliaRequest[];
+      const failure = opts.failEstimate?.(requests);
+      if (failure) throw failure;
+      return batchGas(requests);
+    },
+    estimateGas: async ({ data, account: from }: { data: `0x${string}`; account: unknown }) => {
+      deployEstimates += 1;
+      deployEstimateAccounts.push(from);
+      const failure = opts.failDeployEstimate?.(deployEstimates);
+      if (failure) throw failure;
+      return deployGas(data);
+    },
+    waitForTransactionReceipt: async ({ hash }: { hash: `0x${string}` }) => {
+      const receipt = receipts.get(hash);
+      if (!receipt) throw new Error(`missing receipt for ${hash}`);
+      return receipt;
+    },
+  };
+
+  const base = {
+    contentType: "application/octet-stream",
+    parentAnchorUID,
+    ...(opts.tagParent ? {} : { fileAnchorRefUID: zero, fileAnchorRecipient: account }),
+    walletClient: walletClient as any,
+    publicClient: publicClient as any,
+    chainId: 11155111,
+    easAddress,
+    indexerAddress,
+    indexerAbi: [],
+    anchorSchemaUID,
+    dataSchemaUID,
+    propertySchemaUID,
+    pinSchemaUID,
+    tagSchemaUID,
+    mirrorSchemaUID,
+    edgeResolverAddress,
+    edgeResolverAbi: [],
+  };
+  const sizes = () => writes.map(w => w.requests.reduce((n, r) => n + r.data.length, 0));
+  const mirrorUris = () =>
+    writes
+      .flatMap(w => w.requests)
+      .filter(r => r.schema === mirrorSchemaUID)
+      .map(r => decodeAbiParameters([{ type: "bytes32" }, { type: "string" }], r.data[0].data)[1]);
+  return {
+    sends,
+    writes,
+    base,
+    sizes,
+    mirrorUris,
+    deployEstimateAccounts,
+    deployEstimates: () => deployEstimates,
+  };
+}
+
+// Real viem errors for a named revert, on each estimate path (see viemErrorFixtures.ts).
+const unknownAnchor = namedRevertReply("EdgeResolver: unknown anchor");
+const deployRevert = await viemEstimateError(unknownAnchor, "deploy");
+const attestRevert = await viemEstimateError(unknownAnchor, "contract");
+
+test("uploadOnchainFile on Sepolia uses the chain's chunk size, splits batches and sends every transaction with the policy gas", async () => {
+  const fake = makeSepoliaFake({ tagParent: true });
+  await uploadOnchainFile({ ...fake.base, name: "notes.bin", bytes: new Uint8Array(20_000).fill(7) });
+
+  // 20,000 bytes at 9,400 per chunk = 3 chunk deploys, then the manager. A chunk's
+  // deploy data is a 10-byte loader + a STOP byte + the bytes.
+  const chunkByteLengths = fake.sends.slice(0, 3).map(call => (call.data.length - 2) / 2 - 11);
+  assert.deepEqual(chunkByteLengths, [9_400, 9_400, 1_200]);
+  assert.equal(fake.sends.length, 4, "three chunks and one manager");
+  // Every deploy carries the estimate + 20%, held at 2^24; a full chunk is over 2^24 / 1.2.
+  for (const send of fake.sends) {
+    assert.equal(send.gas, policyGasLimit(deployGas(send.data)));
+    assert.ok(send.gas! <= MAX_TX_GAS_LIMIT);
+  }
+  assert.equal(fake.sends[0].gas, MAX_TX_GAS_LIMIT);
+  assert.ok(fake.deployEstimateAccounts.every(a => (a as { address: string }).address === account));
+
+  // DATA; the 7-record content layer as 4 + 3; the file anchor; the 4 PINs as 2 + 2;
+  // then the ancestor walk's one visibility TAG.
+  assert.deepEqual(fake.sizes(), [1, 4, 3, 1, 2, 2, 1]);
+  for (const write of fake.writes) {
+    assert.equal(write.gas, policyGasLimit(batchGas(write.requests)));
+    assert.ok(write.gas! <= MAX_TX_GAS_LIMIT);
+  }
+  assert.equal(fake.writes.at(-1)!.requests[0].schema, tagSchemaUID, "the TAG went out under the same policy");
+
+  // The placement PIN (the one that points at the DATA) is the last record of the last
+  // PIN transaction, so the file is not reachable before its properties are bound.
+  const dataUID = uid(100);
+  const pinWrites = fake.writes.filter(w => w.requests.every(r => r.schema === pinSchemaUID));
+  assert.equal(pinWrites.length, 2);
+  assert.ok(pinWrites[0].requests[0].data.every(d => d.refUID !== dataUID));
+  assert.equal(pinWrites[1].requests[0].data.at(-1)?.refUID, dataUID);
+});
+
+test("uploadOnchainFile on Sepolia estimates every chunk first, so a failed estimate deploys nothing", async () => {
+  const fake = makeSepoliaFake({ failDeployEstimate: call => (call === 2 ? deployRevert : undefined) });
+  await assert.rejects(
+    uploadOnchainFile({ ...fake.base, name: "notes.bin", bytes: new Uint8Array(20_000).fill(7) }),
+    /^GasRefusal: Chunk 2 of 3 was not sent \(the node says it would revert: /,
+  );
+  assert.equal(fake.sends.length, 0);
+  assert.equal(fake.writes.length, 0);
+});
+
+test("uploadOnchainFile on Sepolia stops before the manager deploy when its estimate fails", async () => {
+  // Calls 1–3 are the chunks; 4 is the manager. (A node that is unavailable is asked
+  // again after 1 s and 2 s, which gasPolicy.test.ts covers; a revert is not.)
+  const fake = makeSepoliaFake({ failDeployEstimate: call => (call >= 4 ? deployRevert : undefined) });
+  await assert.rejects(
+    uploadOnchainFile({ ...fake.base, name: "notes.bin", bytes: new Uint8Array(20_000).fill(7) }),
+    /^GasRefusal: The chunk manager was not sent \(the node says it would revert: EdgeResolver: unknown anchor\)\.$/,
+  );
+  assert.equal(fake.deployEstimates(), 4, "not asked again");
+  assert.equal(fake.sends.length, 3, "only the chunks");
+  assert.equal(fake.writes.length, 0);
+});
+
+test("uploadOnchainFile on Sepolia inlines only up to 1,024 bytes, and only as a URI under 3,000 bytes", async () => {
+  const inline = makeSepoliaFake({ dataTransport: true });
+  await uploadOnchainFile({ ...inline.base, name: "a.bin", bytes: new Uint8Array(1_024).fill(1) });
+  assert.equal(inline.sends.length, 0, "no deploys");
+  assert.match(inline.mirrorUris()[0], /^data:application\/octet-stream;base64,/);
+
+  const over = makeSepoliaFake({ dataTransport: true });
+  await uploadOnchainFile({ ...over.base, name: "b.bin", bytes: new Uint8Array(1_025).fill(1) });
+  assert.equal(over.sends.length, 2, "one chunk and the manager");
+  assert.match(over.mirrorUris()[0], /^web3:\/\//);
+
+  // A long content type can push a small file's data: URI past 3,000 bytes.
+  const longType = makeSepoliaFake({ dataTransport: true });
+  await uploadOnchainFile({
+    ...longType.base,
+    name: "c.bin",
+    contentType: `application/x-${"z".repeat(1_700)}`,
+    bytes: new Uint8Array(1_000).fill(1),
+  });
+  assert.equal(longType.sends.length, 2);
+  assert.match(longType.mirrorUris()[0], /^web3:\/\//);
+});
+
+test("uploadOnchainFile on Sepolia stops, with the file not yet reachable, when a PIN estimate fails after the anchor landed", async () => {
+  const fake = makeSepoliaFake({
+    failEstimate: requests => (requests.every(r => r.schema === pinSchemaUID) ? attestRevert : undefined),
+  });
+  await assert.rejects(
+    uploadOnchainFile({ ...fake.base, name: "notes.bin", bytes: new Uint8Array(100).fill(7) }),
+    /layer 2 was not sent \(the node says it would revert: EdgeResolver: unknown anchor\)\./,
+  );
+  assert.ok(fake.writes.some(w => w.requests.some(r => r.schema === anchorSchemaUID && r.data.length === 1)));
+  assert.ok(!fake.writes.some(w => w.requests.some(r => r.schema === pinSchemaUID)), "no PIN was sent");
+});
+
+test("createExternalFileReference on Sepolia refuses a link over 3,000 bytes before sending anything", async () => {
+  const fake = makeSepoliaFake();
+  const ok = `https://example.com/${"x".repeat(2_980)}`; // 3,000 bytes
+  const tooLong = `${ok}x`;
+  await assert.rejects(
+    createExternalFileReference({ ...fake.base, name: "page.html", mirrorUri: tooLong, transportName: "https" }),
+    /^Error: This link is 3,001 bytes; on this network a mirror link can be at most 3,000 bytes/,
+  );
+  assert.equal(fake.writes.length, 0);
+  assert.equal(fake.sends.length, 0);
+
+  await createExternalFileReference({ ...fake.base, name: "page.html", mirrorUri: ok, transportName: "https" });
+  assert.deepEqual(fake.mirrorUris(), [ok]);
+});
+
+test("uploadOnchainFile refuses a file above the chain's on-chain size limit before sending anything", async () => {
+  const fake = makeSepoliaFake();
+  await assert.rejects(
+    uploadOnchainFile({ ...fake.base, name: "big.bin", bytes: new Uint8Array(9_400 * 125 + 1) }),
+    /^Error: File too large for on-chain upload: it is 1,175,001 bytes, and this network takes at most 1,175,000 bytes \(125 chunks of 9,400 bytes\)\./,
+  );
+  assert.equal(fake.sends.length, 0);
+  assert.equal(fake.deployEstimates(), 0);
+});

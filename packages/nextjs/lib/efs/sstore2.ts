@@ -25,10 +25,13 @@ import type { Abi } from "viem";
  * therefore cap by CHUNK COUNT and derive the byte cap from it. Lifting this
  * (true 30MB+) needs a paged/batched manager — see docs/FUTURE_WORK.md
  * "Gas-test the on-chain upload cap".
+ *
+ * These are the DEFAULTS. A chain whose gas schedule cannot take them (Sepolia since
+ * Glamsterdam: a push is ~112k gas there, a 24,000-byte chunk ~37.6M) gets smaller
+ * numbers in `gasPolicy.ts`; read sizes through `gasPolicyFor(chainId)`, not here.
  */
 export const CHUNK_SIZE = 24000;
 export const MAX_CHUNKS = 1000;
-export const MAX_ONCHAIN_SIZE = MAX_CHUNKS * CHUNK_SIZE; // ~24 MB
 
 export const MOCK_CHUNKED_FILE_ABI = [
   {
