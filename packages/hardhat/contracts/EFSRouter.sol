@@ -405,7 +405,9 @@ contract EFSRouter is IDecentralizedApp {
             return (404, bytes("Not Found: No mirror available"), new KeyValue[](0));
         }
 
-        if (_startsWith(uri, "web3://") && _web3UriServesLocally(uri)) {
+        bool servesLocally = false;
+        if (_startsWith(uri, "web3://")) (servesLocally, ) = _web3UriServesLocally(uri);
+        if (servesLocally) {
             // On-chain fetch: the mirror points at an EFSBytesStore (or any
             // contract exposing the chunkCount()/chunkAddress() interface) ON THIS
             // CHAIN (no `:chainId` suffix, or one equal to block.chainid — see
@@ -414,8 +416,8 @@ contract EFSRouter is IDecentralizedApp {
             // ALSO implements ERC-5219 (resolveMode/request) so a bare web3://<store>
             // resolves in generic clients; the router doesn't need that path —
             // extcodecopy is cheaper and lens-scoped here. See ADR-0057.
-            // A web3:// mirror naming a DIFFERENT chain falls through to the
-            // off-chain redirect below (the client resolves it cross-chain).
+            // A web3:// mirror naming a DIFFERENT chain, or a path or query on its
+            // target, falls through to the redirect below for the client to resolve.
 
             // EIP-7617 Chunking Validation
             address targetContract = _parseContractFromWeb3URI(uri);
@@ -515,10 +517,10 @@ contract EFSRouter is IDecentralizedApp {
         // Any other non-empty allowlisted scheme (ipfs://, ar://, https://, magnet:,
         // ftp://, s3://, gs://, dat://, rsync://, bittorrent://, and any future
         // MirrorResolver allowlist addition) is served as an external-body redirect.
-        // Same-chain web3:// is handled above (extcodecopy); a CROSS-chain web3://
-        // mirror (`:chainId` != block.chainid) also reaches here and is delegated as
-        // a redirect to the full `web3://<addr>:<chainId>` URL — a web3://-aware
-        // client resolves it on the right chain (EIP-6860, ADR-0058). The retrieval
+        // A same-chain store is handled above (extcodecopy); a CROSS-chain web3://
+        // mirror (`:chainId` != block.chainid), or one naming a path or query on its
+        // target, also reaches here and is delegated as a redirect to the full URL —
+        // a web3://-aware client resolves it (EIP-6860, ADR-0058). The retrieval
         // is transport-agnostic — we delegate to the client rather than ever
         // returning the raw URI as the response body.
         // Single Content-Type with the actual type embedded as a parameter,
@@ -689,8 +691,8 @@ contract EFSRouter is IDecentralizedApp {
     }
 
     /// @dev Whether a `web3://` mirror should be served on-chain by THIS router via
-    ///      extcodecopy, vs. delegated to the client as a cross-chain redirect.
-    ///      Returns true when the URI carries NO `:chainId` suffix (EFS convention:
+    ///      extcodecopy, vs. delegated to the client as a redirect.
+    ///      `local` is true when the URI carries NO `:chainId` suffix (EFS convention:
     ///      the mirror lives on the router's own chain) or the suffix equals
     ///      `block.chainid`. A suffix naming a DIFFERENT chain cannot be
     ///      extcodecopy'd here — the caller falls through to the
@@ -698,14 +700,16 @@ contract EFSRouter is IDecentralizedApp {
     ///      on the right chain (EIP-6860). See ADR-0058. Malformed/absurd suffixes
     ///      degrade to local-serve (the address parser then 500s a bad address),
     ///      never a revert.
-    ///      Only the store itself is served locally: after the address and optional
-    ///      `:chainId`, at most one trailing `/` may follow. A path or query
-    ///      (`web3://<site>/logo.png`) names a resource the target contract serves
-    ///      through its own ERC-5219 `request()`; extcodecopy would return its
-    ///      bytecode, so such a mirror is redirected for the client to resolve.
-    function _web3UriServesLocally(string memory uri) private view returns (bool) {
+    ///      A path or query after the address and optional `:chainId` (`/` or `?`
+    ///      followed by at least one byte, the ERC-6860 form: `web3://<site>/logo.png`)
+    ///      names a resource the target serves through its own ERC-5219 `request()`;
+    ///      extcodecopy would return its bytecode, so such a mirror is redirected too.
+    ///      A lone trailing `/`, or any other trailing bytes, stays local as before.
+    ///      `sameChain` says whether the target is on this chain at all, so the caller
+    ///      can skip a dead one (no code) whether or not a path follows.
+    function _web3UriServesLocally(string memory uri) private view returns (bool local, bool sameChain) {
         bytes memory u = bytes(uri);
-        if (u.length < 49) return true; // too short to carry a suffix; address parser handles it
+        if (u.length < 49) return (true, true); // too short to carry a suffix; address parser handles it
 
         // AGENT-NOTE: this offset math (7 + optional 0x/0X, then 40 hex) MUST stay
         // in lockstep with _parseContractFromWeb3URI — both must locate the address
@@ -723,13 +727,15 @@ contract EFSRouter is IDecentralizedApp {
                 if (c < "0" || c > "9") break; // stop at a non-digit (e.g. a trailing "/path")
                 chainId = chainId * 10 + (uint8(c) - 48);
                 anyDigit = true;
-                if (chainId > type(uint64).max) return false; // absurd → not this chain (no overflow revert)
+                if (chainId > type(uint64).max) return (false, false); // absurd → not this chain (no overflow revert)
             }
             // ":" with no digits is malformed and is served locally, as before.
-            if (anyDigit && chainId != block.chainid) return false;
+            if (!anyDigit) return (true, true);
+            if (chainId != block.chainid) return (false, false);
         }
-        // No suffix (EFS convention: this chain) or this chain's id: local, unless a path follows.
-        return i >= u.length || (u[i] == "/" && i + 1 == u.length);
+        // No suffix (EFS convention: this chain) or this chain's id: local, unless a path or query follows.
+        if (i + 1 < u.length && (u[i] == "/" || u[i] == "?")) return (false, true);
+        return (true, true);
     }
 
     /// @dev Produce a lowercased copy of a string's ASCII A–F range plus the `X` used in the
@@ -1400,13 +1406,12 @@ contract EFSRouter is IDecentralizedApp {
                 if (priority == 0) {
                     address candidate = _parseContractFromWeb3URI(uri);
                     if (candidate == address(0)) continue; // malformed web3:// — skip
-                    if (_web3UriServesLocally(uri)) {
-                        // Skip a DEAD same-chain store: picking it would 500, so let another
-                        // mirror from the same attester serve instead, honoring multi-mirror
-                        // redundancy (ADR-0058).
-                        if (candidate.code.length == 0) continue;
-                        return (uri, true); // a live store this router reads itself — done
-                    }
+                    (bool local, bool sameChain) = _web3UriServesLocally(uri);
+                    // Skip a DEAD same-chain target, with or without a path: picking it would
+                    // 500 or send the client to empty code, so let another mirror from the same
+                    // attester serve instead, honoring multi-mirror redundancy (ADR-0058).
+                    if (sameChain && candidate.code.length == 0) continue;
+                    if (local) return (uri, true); // a live store this router reads itself — done
                     // A web3:// the client must resolve (another chain, or a path on the
                     // target) keeps top priority, but an older same-chain store found
                     // further on still wins: the router serves those bytes itself, so they
