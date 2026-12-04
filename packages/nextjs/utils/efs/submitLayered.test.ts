@@ -1,14 +1,7 @@
 import type { PlannedAttestation, RefOrUID } from "../../lib/efs/submitLayered.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import {
-  EstimateGasExecutionError,
-  ExecutionRevertedError,
-  InsufficientFundsError,
-  encodeAbiParameters,
-  encodeEventTopics,
-  parseAbiItem,
-} from "viem";
+import { encodeAbiParameters, encodeEventTopics, parseAbiItem } from "viem";
 
 // submitLayered.ts imports its siblings without a file extension (as the app does), which
 // node's own resolver does not accept; resolve those the way uploadOnchainFile.test.ts does.
@@ -38,6 +31,9 @@ const { LayeredWriteError, SUBMIT_CANCELLED, isSymbolicRef, submitLayered } = aw
   "../../lib/efs/submitLayered.ts"
 );
 const { MAX_TX_GAS_LIMIT, policyGasLimit } = await import("../../lib/efs/gasPolicy.ts");
+const { allViemEstimateErrors } = await import("./viemErrorFixtures.ts");
+// Real viem errors, built by viem's http transport from raw JSON-RPC replies.
+const viemErrors = await allViemEstimateErrors();
 
 const ZERO_UID = `0x${"0".repeat(64)}` as const;
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000" as const;
@@ -482,12 +478,15 @@ test("submitLayered passes the selected account and chain to every layer write",
 type FakeRequests = readonly { schema: `0x${string}`; data: readonly unknown[] }[];
 type FakeWrite = { requests: FakeRequests; gas: bigint | undefined; hasGasKey: boolean };
 
-/** What a node's estimate failure looks like by the time viem throws it. */
-const nodeRevert = (message: string) =>
-  new EstimateGasExecutionError(new ExecutionRevertedError({ message }) as never, { account: undefined } as never);
-const namedRevert = () => nodeRevert("execution reverted: Indexer: bad parent");
-const bareRevert = () => nodeRevert("execution reverted");
-const unavailable = () => new Error("fetch failed");
+/** What a node's estimate failure looks like by the time viem's estimateContractGas throws it. */
+const namedRevert = () => viemErrors["namedRevert/contract"];
+const bareRevert = () => viemErrors["bareRevert/contract"];
+const unavailable = () => viemErrors["rateLimited/contract"];
+const unfunded = () => viemErrors["unfunded/contract"];
+/** A record whose data marks it, so a fake node can fail any batch that holds it. */
+const BAD = "0xbad0" as const;
+const holdsBad = (requests: FakeRequests) =>
+  requests.some(r => r.data.some(d => (d as { data?: string }).data === BAD));
 
 /**
  * A chain where every attestation costs `perAttestation` gas. `writeContract` mints
@@ -499,7 +498,7 @@ function makeGasCtx(
   perAttestation: bigint,
   opts: {
     failWriteAt?: number;
-    estimateError?: (size: number, call: number) => Error | undefined;
+    estimateError?: (size: number, call: number, requests: FakeRequests) => Error | undefined;
     onEstimate?: () => void;
   } = {},
 ) {
@@ -529,7 +528,7 @@ function makeGasCtx(
       opts.onEstimate?.();
       const requests = args[0] as FakeRequests;
       estimateAccounts.push(account);
-      const failure = opts.estimateError?.(sizeOf(requests), estimateCalls);
+      const failure = opts.estimateError?.(sizeOf(requests), estimateCalls, requests);
       if (failure) throw failure;
       estimates.push(requests);
       return perAttestation * BigInt(sizeOf(requests));
@@ -699,9 +698,7 @@ test("submitLayered stops, without sending or splitting, when the node names a r
       e instanceof LayeredWriteError &&
       e.layer === 2 &&
       e.landed.has("DATA") &&
-      /layer 2 was not sent \(the node says it would revert: Execution reverted with reason: Indexer: bad parent\.\)/.test(
-        e.message,
-      ),
+      e.message === "submitLayered: layer 2 was not sent (the node says it would revert: Indexer: bad parent).",
   );
   assert.deepEqual(fake.sizes(), [1], "only layer 1 went out");
   assert.equal(fake.estimateCalls(), 2, "the named revert was not asked again or split");
@@ -725,8 +722,8 @@ test("submitLayered asks an unavailable node twice more, then halves the batch",
 
 test("submitLayered stops on a single attestation the node will not estimate", async () => {
   for (const [failure, text] of [
-    [unavailable, /\(gas estimate failed: fetch failed\)/],
-    [bareRevert, /\(the node says it would revert: Execution reverted for an unknown reason\.\)/],
+    [unavailable, /\(gas estimate failed: HTTP request failed \(HTTP 429\): rate limited\)\.$/],
+    [bareRevert, /\(the node says it would revert and gives no reason\)\.$/],
   ] as const) {
     const fake = makeGasCtx(1_000_000n, { estimateError: () => failure() });
     await assert.rejects(
@@ -738,10 +735,14 @@ test("submitLayered stops on a single attestation the node will not estimate", a
 });
 
 test("submitLayered stops, without splitting, when the account cannot pay", async () => {
-  const fake = makeGasCtx(1_000_000n, { estimateError: () => new InsufficientFundsError() });
+  const fake = makeGasCtx(1_000_000n, { estimateError: () => unfunded() });
   await assert.rejects(
     submitLayered(sevenInOneLayer(), gasCtx(fake, { maxTxGas: 15_000_000n })),
-    (e: unknown) => e instanceof LayeredWriteError && /\(the account cannot pay for it: /.test(e.message),
+    (e: unknown) =>
+      e instanceof LayeredWriteError &&
+      e.message ===
+        "submitLayered: layer 1 was not sent (the account cannot pay for it: insufficient funds for gas * price " +
+          "+ value: balance 0, tx cost 1, overshot 1).",
   );
   assert.equal(fake.writes.length, 0);
   assert.equal(fake.estimateCalls(), 1);
@@ -789,4 +790,50 @@ test("submitLayered honours a Stop pressed while the estimate was in flight", as
   );
   assert.equal(fake.estimateCalls(), 1);
   assert.equal(fake.writes.length, 0, "no wallet prompt after the Stop");
+});
+
+// A record that cannot go out stops its layer with NONE of the layer sent: every part is
+// estimated before the first is sent. Behind viem's fallback transport a named revert can
+// arrive looking "unavailable" (the last endpoint's 429 wins), so the batch is split; the
+// parts without the record then estimate fine, and must still not be sent.
+test("submitLayered sends none of a layer when one record in it cannot go out, however the node words it", async () => {
+  const layer = () => [
+    plan({ ref: "DATA", layer: 1, schema: SCHEMA_A }),
+    ...["m", "k1", "p1", "k2", "p2", "k3"].map(ref =>
+      plan({ ref, layer: 2, schema: SCHEMA_B, refUID: { ref: "DATA" } }),
+    ),
+    plan({ ref: "bad", layer: 2, schema: SCHEMA_B, refUID: { ref: "DATA" }, data: BAD }),
+  ];
+  for (const [failure, text] of [
+    [namedRevert, "(the node says it would revert: Indexer: bad parent)."],
+    [unavailable, "(gas estimate failed: HTTP request failed (HTTP 429): rate limited)."],
+  ] as const) {
+    const fake = makeGasCtx(1_000_000n, {
+      estimateError: (_size, _call, requests) => (holdsBad(requests) ? failure() : undefined),
+    });
+    await assert.rejects(
+      submitLayered(layer(), gasCtx(fake, { maxTxGas: 15_000_000n })),
+      (e: unknown) =>
+        e instanceof LayeredWriteError &&
+        e.layer === 2 &&
+        e.message === `submitLayered: layer 2 was not sent ${text}` &&
+        e.landed.has("DATA") &&
+        !e.landed.has("m"),
+    );
+    assert.deepEqual(fake.sizes(), [1], `only layer 1 went out (${text})`);
+  }
+});
+
+test("submitLayered estimates every part of a split layer before it sends the first", async () => {
+  const events: string[] = [];
+  const fake = makeGasCtx(2_400_000n, { onEstimate: () => events.push("estimate") });
+  const write = fake.walletClient.writeContract;
+  fake.walletClient.writeContract = async args => {
+    events.push("send");
+    return write(args);
+  };
+  await submitLayered(sevenInOneLayer(), gasCtx(fake, { maxTxGas: 15_000_000n }));
+  // Layer 1: estimate, send. Layer 2: the whole layer (over), its two halves, then both sends.
+  assert.deepEqual(events, ["estimate", "send", "estimate", "estimate", "estimate", "send", "send"]);
+  assert.deepEqual(fake.sizes(), [1, 4, 3]);
 });

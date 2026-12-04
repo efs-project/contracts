@@ -1040,7 +1040,7 @@ test("createExternalFileReference writes bzz:// only as a public root, and only 
 // ── Sepolia: a chain with a gas policy ─────────────────────────────────────────
 
 const { MAX_TX_GAS_LIMIT, policyGasLimit } = await import("../../lib/efs/gasPolicy.ts");
-const { EstimateGasExecutionError, ExecutionRevertedError } = await import("viem");
+const { namedRevertReply, viemEstimateError } = await import("./viemErrorFixtures.ts");
 
 type SepoliaRequest = { schema: `0x${string}`; data: readonly { refUID: `0x${string}`; data: `0x${string}` }[] };
 type SepoliaSend = { data: `0x${string}`; gas?: bigint; account: unknown };
@@ -1175,11 +1175,10 @@ function makeSepoliaFake(
   };
 }
 
-const sepoliaNamedRevert = () =>
-  new EstimateGasExecutionError(
-    new ExecutionRevertedError({ message: "execution reverted: EdgeResolver: unknown anchor" }) as never,
-    { account: undefined } as never,
-  );
+// Real viem errors for a named revert, on each estimate path (see viemErrorFixtures.ts).
+const unknownAnchor = namedRevertReply("EdgeResolver: unknown anchor");
+const deployRevert = await viemEstimateError(unknownAnchor, "deploy");
+const attestRevert = await viemEstimateError(unknownAnchor, "contract");
 
 test("uploadOnchainFile on Sepolia uses the chain's chunk size, splits batches and sends every transaction with the policy gas", async () => {
   const fake = makeSepoliaFake({ tagParent: true });
@@ -1217,7 +1216,7 @@ test("uploadOnchainFile on Sepolia uses the chain's chunk size, splits batches a
 });
 
 test("uploadOnchainFile on Sepolia estimates every chunk first, so a failed estimate deploys nothing", async () => {
-  const fake = makeSepoliaFake({ failDeployEstimate: call => (call === 2 ? sepoliaNamedRevert() : undefined) });
+  const fake = makeSepoliaFake({ failDeployEstimate: call => (call === 2 ? deployRevert : undefined) });
   await assert.rejects(
     uploadOnchainFile({ ...fake.base, name: "notes.bin", bytes: new Uint8Array(20_000).fill(7) }),
     /^GasRefusal: Chunk 2 of 3 was not sent \(the node says it would revert: /,
@@ -1229,10 +1228,10 @@ test("uploadOnchainFile on Sepolia estimates every chunk first, so a failed esti
 test("uploadOnchainFile on Sepolia stops before the manager deploy when its estimate fails", async () => {
   // Calls 1–3 are the chunks; 4 is the manager. (A node that is unavailable is asked
   // again after 1 s and 2 s, which gasPolicy.test.ts covers; a revert is not.)
-  const fake = makeSepoliaFake({ failDeployEstimate: call => (call >= 4 ? sepoliaNamedRevert() : undefined) });
+  const fake = makeSepoliaFake({ failDeployEstimate: call => (call >= 4 ? deployRevert : undefined) });
   await assert.rejects(
     uploadOnchainFile({ ...fake.base, name: "notes.bin", bytes: new Uint8Array(20_000).fill(7) }),
-    /^GasRefusal: The chunk manager was not sent \(the node says it would revert: Execution reverted with reason: EdgeResolver: unknown anchor\.\)\.$/,
+    /^GasRefusal: The chunk manager was not sent \(the node says it would revert: EdgeResolver: unknown anchor\)\.$/,
   );
   assert.equal(fake.deployEstimates(), 4, "not asked again");
   assert.equal(fake.sends.length, 3, "only the chunks");
@@ -1264,11 +1263,11 @@ test("uploadOnchainFile on Sepolia inlines only up to 1,024 bytes, and only as a
 
 test("uploadOnchainFile on Sepolia stops, with the file not yet reachable, when a PIN estimate fails after the anchor landed", async () => {
   const fake = makeSepoliaFake({
-    failEstimate: requests => (requests.every(r => r.schema === pinSchemaUID) ? sepoliaNamedRevert() : undefined),
+    failEstimate: requests => (requests.every(r => r.schema === pinSchemaUID) ? attestRevert : undefined),
   });
   await assert.rejects(
     uploadOnchainFile({ ...fake.base, name: "notes.bin", bytes: new Uint8Array(100).fill(7) }),
-    /layer 2 was not sent \(the node says it would revert: Execution reverted with reason: EdgeResolver: unknown anchor\.\)/,
+    /layer 2 was not sent \(the node says it would revert: EdgeResolver: unknown anchor\)\./,
   );
   assert.ok(fake.writes.some(w => w.requests.some(r => r.schema === anchorSchemaUID && r.data.length === 1)));
   assert.ok(!fake.writes.some(w => w.requests.some(r => r.schema === pinSchemaUID)), "no PIN was sent");

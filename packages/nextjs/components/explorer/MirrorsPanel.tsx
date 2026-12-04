@@ -387,6 +387,12 @@ export const MirrorsPanel = ({
 
       // Chunk size, chunk count and any gas ceiling are per chain (lib/efs/gasPolicy.ts).
       const policy = gasPolicyFor(targetNetwork.id);
+      // The MIRROR's estimate needs EAS (createMirrorAttestation). Check it before any chunk
+      // is deployed, so its absence can't strand chunks already sent.
+      if (policy.maxTxGas !== undefined && !easInfo) {
+        notification.error("EAS is not available on this network.");
+        return;
+      }
       const { chunkSize } = policy;
       const sizeProblem = onchainSizeProblem(dataBytes.length, policy);
       if (sizeProblem) {

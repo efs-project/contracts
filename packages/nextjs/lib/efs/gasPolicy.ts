@@ -10,9 +10,12 @@
  * is ~17.0M gas and a full 24,000-byte chunk is ~37.6M. The network takes both
  * (only the execution share of a transaction is capped at 2^24 = 16,777,216), but
  * a wallet that caps the whole gas limit at 2^24 cannot send them. With this entry
- * every upload transaction is estimated first and sent with an explicit gas limit
- * of the estimate + 20%, never above 2^24 (`policyGasLimit`), so a wallet does not
- * pad the limit past what it will send. A `multiAttest` estimated above `maxTxGas`
+ * every transaction of a file upload (each `multiAttest` part, each chunk and
+ * chunk-manager deploy, the Mirrors panel's MIRROR) is estimated first and sent with
+ * an explicit gas limit of the estimate + 20%, never above 2^24 (`policyGasLimit`),
+ * so a wallet does not pad the limit past what it will send. (A folder Overview
+ * save's system TAG and its `/tags` folder anchor are single small attestations and
+ * go out without one.) A `multiAttest` estimated above `maxTxGas`
  * is split; a contract deploy or a single attestation estimated above
  * `MAX_POLICY_ESTIMATE` (15,978,300, which keeps 5% headroom under 2^24) is refused
  * before it is sent.
@@ -35,7 +38,13 @@
  * and the two byte caps are fixed here, they are not re-estimated at upload time.
  */
 import { CHUNK_SIZE, MAX_CHUNKS } from "./sstore2";
-import { BaseError, ContractFunctionRevertedError, ExecutionRevertedError, InsufficientFundsError } from "viem";
+import {
+  BaseError,
+  ContractFunctionRevertedError,
+  ExecutionRevertedError,
+  HttpRequestError,
+  InsufficientFundsError,
+} from "viem";
 
 export interface ChainGasPolicy {
   /**
@@ -152,23 +161,41 @@ export function policyGasLimit(estimate: bigint): bigint {
 }
 
 /**
- * Why a gas estimate failed:
- * - `reverted-with-reason`: the node says the call reverts and names why (a custom
- *   error, a reason string, revert data). The call itself is wrong; nothing fixes it.
+ * Why a gas estimate failed, judged from the error viem 2.x throws (the tests build
+ * these through viem's own http transport, from raw JSON-RPC replies):
+ * - `reverted-with-reason`: the node says the call reverts and names why (a reason
+ *   string, or a custom error from `estimateContractGas`). The call itself is wrong;
+ *   nothing fixes it.
  * - `reverted`: the node says it reverts with no reason. That is also what a node's
- *   estimate cap looks like when it is hit inside a resolver call.
- * - `unfunded`: the account cannot pay for it.
+ *   estimate cap looks like when it is hit inside a resolver call. A custom error on
+ *   the deploy path (`estimateGas`) lands here too: viem does not decode it there.
+ * - `unfunded`: the account cannot pay for it. viem only sees this when the estimate
+ *   carries fee fields, which it adds for local accounts; with a browser wallet the
+ *   wallet reports it at send time instead.
  * - `unavailable`: anything else (a timeout, a rate limit, a node that will not
- *   estimate something this big). Worth asking again.
+ *   estimate something this big, a node's internal error). Worth asking again.
+ *
+ * Behind viem's `fallback` transport the error is the LAST endpoint's, whatever the
+ * first one said, so a revert can arrive here looking `unavailable`. `submitLayered`
+ * estimates every part of a layer before it sends any, so that cannot send part of a
+ * layer around a record that would revert.
  */
 export type EstimateFailure = "reverted-with-reason" | "reverted" | "unfunded" | "unavailable";
+
+const BARE_REVERT = /^execution reverted\.?$/i;
+const NAMED_REVERT = /^execution reverted:?\s*(\S.*)$/i;
 
 export function classifyEstimateError(cause: unknown): EstimateFailure {
   if (!(cause instanceof BaseError)) return "unavailable";
   if (cause.walk(e => e instanceof InsufficientFundsError)) return "unfunded";
   const decoded = cause.walk(e => e instanceof ContractFunctionRevertedError);
   if (decoded instanceof ContractFunctionRevertedError) {
-    return decoded.data !== undefined || decoded.signature !== undefined ? "reverted-with-reason" : "reverted";
+    if (decoded.data !== undefined || decoded.signature !== undefined) return "reverted-with-reason";
+    // No revert data. viem also builds this error from a node's internal error (-32603),
+    // with that error's text as the "reason": only text that says the call reverted is one.
+    const reason = decoded.reason?.trim() ?? "";
+    if (reason === "" || BARE_REVERT.test(reason)) return "reverted";
+    return NAMED_REVERT.test(reason) ? "reverted-with-reason" : "unavailable";
   }
   const node = cause.walk(e => e instanceof ExecutionRevertedError);
   if (node instanceof ExecutionRevertedError) {
@@ -179,18 +206,52 @@ export function classifyEstimateError(cause: unknown): EstimateFailure {
   return "unavailable";
 }
 
+const firstLine = (text: string | undefined) => (text ?? "").split("\n")[0].trim();
+const clip = (text: string) => (text.length > 300 ? `${text.slice(0, 297)}...` : text);
+
+/** What the node said, as plain text: the revert reason, the custom error, or its message. */
+function failureDetail(cause: unknown): string {
+  if (!(cause instanceof BaseError)) return firstLine(cause instanceof Error ? cause.message : String(cause));
+  const decoded = cause.walk(e => e instanceof ContractFunctionRevertedError);
+  if (decoded instanceof ContractFunctionRevertedError) {
+    const reason = decoded.reason?.trim();
+    if (reason && !BARE_REVERT.test(reason)) return reason.replace(NAMED_REVERT, "$1");
+    if (decoded.data) {
+      const args = (decoded.data.args ?? []).map(a => String(a)).join(", ");
+      return `${decoded.data.errorName}(${args})`;
+    }
+    if (decoded.signature) return `custom error ${decoded.signature}`;
+    return "";
+  }
+  const node = cause.walk(e => e instanceof ExecutionRevertedError);
+  if (node instanceof ExecutionRevertedError) {
+    const named = /^Execution reverted with reason: (.*?)\.?$/.exec(firstLine(node.shortMessage));
+    if (named) return named[1];
+    // The deploy path does not decode a custom error; its selector is still in the raw data.
+    const raw = cause.walk(e => typeof (e as { data?: unknown }).data === "string") as { data?: string } | null;
+    return raw?.data && /^0x[0-9a-fA-F]{8}/.test(raw.data) ? `custom error ${raw.data.slice(0, 10)}` : "";
+  }
+  if (cause.walk(e => e instanceof InsufficientFundsError))
+    return firstLine(cause.details) || firstLine(cause.shortMessage);
+  const short = firstLine(cause.shortMessage).replace(/\.$/, "");
+  const status = cause.walk(e => e instanceof HttpRequestError);
+  const head = status instanceof HttpRequestError && status.status ? `${short} (HTTP ${status.status})` : short;
+  const details = firstLine(cause.details).replace(/^"(.*)"$/, "$1");
+  return details && !head.includes(details) ? `${head}: ${details}` : head;
+}
+
 /** One line describing an estimate failure, for an error message. */
 export function describeEstimateFailure(cause: unknown): string {
-  const text = cause instanceof BaseError ? cause.shortMessage : cause instanceof Error ? cause.message : String(cause);
-  const line = text.split("\n")[0].slice(0, 300);
+  const detail = clip(failureDetail(cause));
   switch (classifyEstimateError(cause)) {
     case "reverted-with-reason":
+      return `the node says it would revert: ${detail}`;
     case "reverted":
-      return `the node says it would revert: ${line}`;
+      return detail ? `the node says it would revert: ${detail}` : "the node says it would revert and gives no reason";
     case "unfunded":
-      return `the account cannot pay for it: ${line}`;
+      return `the account cannot pay for it: ${detail}`;
     default:
-      return `gas estimate failed: ${line}`;
+      return `gas estimate failed: ${detail}`;
   }
 }
 

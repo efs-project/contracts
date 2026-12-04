@@ -47,7 +47,7 @@
  *
  * On a chain with a gas ceiling (`gasPolicy.ts`; Sepolia since Glamsterdam) a layer
  * can need more gas than a wallet will put in one transaction. With `maxTxGas` set
- * the engine asks the node for an estimate before each send:
+ * the engine splits and estimates every part of a layer before it sends the first:
  *   - a batch estimated above `maxTxGas` is halved, so a layer becomes two or more
  *     transactions sent in plan order;
  *   - every batch it sends carries an explicit gas limit, the estimate + 20% and at
@@ -60,7 +60,8 @@
  *     account cannot pay, when a single attestation cannot be estimated, or when a
  *     single attestation is estimated above `MAX_POLICY_ESTIMATE` (15,978,300, which
  *     keeps 5% headroom under 2^24). A single one between `maxTxGas` and that is sent:
- *     it cannot be split, and its limit still has room for drift.
+ *     it cannot be split, and its limit still has room for drift. Because the whole
+ *     layer is estimated first, a stop found while estimating sends none of the layer.
  * Parts of a layer never depend on each other, so the split changes no UID
  * threading; it does add a partial-write boundary inside the layer.
  */
@@ -306,9 +307,11 @@ function extractMintedUIDs(receipt: TransactionReceipt, easAddress: `0x${string}
  * carrying which earlier UIDs already landed.
  *
  * With `ctx.maxTxGas` a layer above the ceiling goes out as several transactions.
- * The layer is then no longer atomic: a failure can leave its earlier parts mined,
- * and `LayeredWriteError.landed` lists them. Callers that care which records land
- * last put them last in the plan — parts are sent in plan order.
+ * Every part is estimated before the first is sent, so a refusal found while
+ * estimating (`GasRefusal`) sends none of the layer. Once sending starts the layer is
+ * no longer atomic: a part that reverts on chain can leave earlier parts mined, and
+ * `LayeredWriteError.landed` lists them. Callers that care which records land last
+ * put them last in the plan — parts are sent in plan order.
  */
 export async function submitLayered(
   plan: readonly PlannedAttestation[],
@@ -333,22 +336,28 @@ export async function submitLayered(
     // A layer is one transaction unless `maxTxGas` says it is too big. Nothing in a
     // layer references a same-layer sibling, so its parts can go out one after
     // another in plan order.
-    const pending: (readonly PlannedAttestation[])[] = [layerAtts];
-    let sentInLayer = 0;
-    while (pending.length > 0) {
-      const part = pending.shift()!;
-
-      // Cancellation between transactions is a graceful Stop, not a write failure: throw
-      // the shared cancel sentinel so the UI shows "Cancelled" rather than a red error.
-      if (ctx.isCancelled?.()) throw new Error(SUBMIT_CANCELLED);
-
-      const { requests, flatRefs } = buildLayerRequests(part, resolved);
-      // Name the part only when the layer really went out in more than one transaction.
-      const label = part.length === layerAtts.length ? `layer ${layer}` : `layer ${layer} (part ${sentInLayer + 1})`;
-
-      // Set only under a gas ceiling: the explicit limit this part is sent with.
-      let gas: bigint | undefined;
-      if (ctx.maxTxGas !== undefined) {
+    //
+    // Under a gas ceiling every part of the layer is split and estimated BEFORE any of
+    // it is sent. A record that cannot go out (a named revert, an account that cannot
+    // pay, a single record too big or that the node will not estimate) then stops the
+    // layer with none of it sent. Estimating part by part as it is sent would send the
+    // parts before that record first; behind viem's fallback transport a revert can
+    // even arrive looking "unavailable" (the last endpoint's error wins) and be split
+    // around. A later part is estimated before the earlier parts mine; they don't touch
+    // its records, and its limit's 20% covers the drift.
+    const parts: { readonly part: readonly PlannedAttestation[]; readonly gas?: bigint }[] = [];
+    // Cancellation between transactions is a graceful Stop, not a write failure: throw
+    // the shared cancel sentinel so the UI shows "Cancelled" rather than a red error.
+    if (ctx.isCancelled?.()) throw new Error(SUBMIT_CANCELLED);
+    if (ctx.maxTxGas === undefined) {
+      parts.push({ part: layerAtts });
+    } else {
+      const pending: (readonly PlannedAttestation[])[] = [layerAtts];
+      while (pending.length > 0) {
+        const part = pending.shift()!;
+        const { requests } = buildLayerRequests(part, resolved);
+        // Nothing of the layer has been sent yet, so a refusal names the whole layer.
+        const label = `layer ${layer}`;
         let estimate: bigint | undefined;
         let failure: unknown;
         try {
@@ -380,7 +389,7 @@ export async function submitLayered(
             halve();
             continue;
           }
-          // Nothing was broadcast for this part, so a retry is safe.
+          // Nothing of this layer was broadcast, so a retry is safe.
           throw new LayeredWriteError(
             layer,
             new Map(resolved),
@@ -400,13 +409,17 @@ export async function submitLayered(
             `submitLayered: ${label} was not sent (attestation '${part[0].ref}' alone needs about ${estimate} gas, ${HEADROOM_REFUSAL}. One attestation cannot be split).`,
           );
         }
-        gas = policyGasLimit(estimate);
-        // The estimate took a round trip: honour a Stop pressed meanwhile before the
-        // wallet prompt opens.
+        parts.push({ part, gas: policyGasLimit(estimate) });
+        // Each estimate takes a round trip: honour a Stop pressed meanwhile.
         if (ctx.isCancelled?.()) throw new Error(SUBMIT_CANCELLED);
       }
+    }
 
-      sentInLayer += 1;
+    for (const [index, { part, gas }] of parts.entries()) {
+      // Checked again before every wallet prompt, including the first.
+      if (ctx.isCancelled?.()) throw new Error(SUBMIT_CANCELLED);
+      const { requests, flatRefs } = buildLayerRequests(part, resolved);
+      const label = parts.length === 1 ? `layer ${layer}` : `layer ${layer} (part ${index + 1})`;
       ctx.onProgress?.(
         part.length === layerAtts.length
           ? `Submitting layer ${layer} (${flatRefs.length} attestation${flatRefs.length === 1 ? "" : "s"})…`

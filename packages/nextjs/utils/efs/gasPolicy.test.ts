@@ -30,6 +30,7 @@ const {
   MAX_POLICY_ESTIMATE,
   MAX_TX_GAS_LIMIT,
   classifyEstimateError,
+  describeEstimateFailure,
   estimateWithRetry,
   fitsOneTransaction,
   gasPolicyFor,
@@ -39,14 +40,9 @@ const {
   policyGasFor,
   policyGasLimit,
 } = await import("../../lib/efs/gasPolicy.ts");
-const {
-  ContractFunctionExecutionError,
-  ContractFunctionRevertedError,
-  EstimateGasExecutionError,
-  ExecutionRevertedError,
-  InsufficientFundsError,
-  encodeErrorResult,
-} = await import("viem");
+const { allViemEstimateErrors, viemEstimateError, RPC_REPLIES } = await import("./viemErrorFixtures.ts");
+// Real viem errors, built by viem's http transport from raw JSON-RPC replies.
+const viemErrors = await allViemEstimateErrors();
 
 const TX_GAS_CAP = 2n ** 24n; // EIP-7825
 
@@ -120,30 +116,55 @@ test("a single transaction keeps 5% headroom under 2^24: estimates up to 15,978,
   assert.ok(fitsOneTransaction(14_864_195n)); // a 9,400-byte chunk with nonzero bytes
 });
 
-const revertedWith = (data: `0x${string}`) =>
-  new ContractFunctionExecutionError(
-    new ContractFunctionRevertedError({ abi: [], data, functionName: "multiAttest", message: "execution reverted" }),
-    { abi: [], args: [], functionName: "multiAttest" },
-  );
+// Every reply on both estimate paths: the class and the one-line message a person sees.
+// A custom error on the deploy path is a bare revert to viem (it does not decode it
+// there); deploys stop on any failure, so only the message matters for it.
+const EXPECTED: Record<string, [ReturnType<typeof classifyEstimateError>, string]> = {
+  "namedRevert/contract": ["reverted-with-reason", "the node says it would revert: Indexer: bad parent"],
+  "namedRevert/deploy": ["reverted-with-reason", "the node says it would revert: Indexer: bad parent"],
+  "customError/contract": ["reverted-with-reason", "the node says it would revert: custom error 0xdeadbeef"],
+  "customError/deploy": ["reverted", "the node says it would revert: custom error 0xdeadbeef"],
+  "bareRevert/contract": ["reverted", "the node says it would revert and gives no reason"],
+  "bareRevert/deploy": ["reverted", "the node says it would revert and gives no reason"],
+  "gasCap/contract": [
+    "unavailable",
+    "gas estimate failed: Missing or invalid parameters: gas required exceeds allowance (16777216)",
+  ],
+  "gasCap/deploy": [
+    "unavailable",
+    "gas estimate failed: Missing or invalid parameters: gas required exceeds allowance (16777216)",
+  ],
+  "unfunded/contract": [
+    "unfunded",
+    "the account cannot pay for it: insufficient funds for gas * price + value: balance 0, tx cost 1, overshot 1",
+  ],
+  "unfunded/deploy": [
+    "unfunded",
+    "the account cannot pay for it: insufficient funds for gas * price + value: balance 0, tx cost 1, overshot 1",
+  ],
+  // viem turns a -32603 on the contract path into a "revert" with no data; it is not one.
+  "internal/contract": ["unavailable", "gas estimate failed: Internal error"],
+  "internal/deploy": ["unavailable", "gas estimate failed: An internal error was received: Internal error"],
+  "rateLimited/contract": ["unavailable", "gas estimate failed: HTTP request failed (HTTP 429): rate limited"],
+  "rateLimited/deploy": ["unavailable", "gas estimate failed: HTTP request failed (HTTP 429): rate limited"],
+  "timeout/contract": [
+    "unavailable",
+    "gas estimate failed: The request took too long to respond: The request timed out.",
+  ],
+  "timeout/deploy": [
+    "unavailable",
+    "gas estimate failed: The request took too long to respond: The request timed out.",
+  ],
+};
 
-test("an estimate failure is told apart: a named revert, a bare revert, no funds, anything else", () => {
-  const reasonString = encodeErrorResult({
-    abi: [{ type: "error", name: "Error", inputs: [{ type: "string", name: "message" }] }],
-    errorName: "Error",
-    args: ["nope"],
-  });
-  assert.equal(classifyEstimateError(revertedWith(reasonString)), "reverted-with-reason");
-  assert.equal(classifyEstimateError(revertedWith("0xdeadbeef")), "reverted-with-reason"); // an unknown custom error
-  assert.equal(classifyEstimateError(revertedWith("0x")), "reverted");
-  const node = (message: string) =>
-    new EstimateGasExecutionError(new ExecutionRevertedError({ message }) as never, { account: undefined } as never);
-  assert.equal(
-    classifyEstimateError(node("execution reverted: Ownable: caller is not the owner")),
-    "reverted-with-reason",
-  );
-  assert.equal(classifyEstimateError(node("execution reverted")), "reverted");
-  assert.equal(classifyEstimateError(new InsufficientFundsError()), "unfunded");
-  assert.equal(classifyEstimateError(new Error("fetch failed")), "unavailable");
+test("an estimate failure is told apart, from the errors viem really throws (both estimate paths)", () => {
+  assert.deepEqual(Object.keys(viemErrors).sort(), Object.keys(EXPECTED).sort());
+  for (const [key, [kind, message]] of Object.entries(EXPECTED)) {
+    const e = viemErrors[key as keyof typeof viemErrors];
+    assert.equal(classifyEstimateError(e), kind, `${key}: class`);
+    assert.equal(describeEstimateFailure(e), message, `${key}: message`);
+  }
+  // Not a viem error at all: asked again.
   assert.equal(classifyEstimateError("429"), "unavailable");
 });
 
@@ -151,7 +172,7 @@ test("estimateWithRetry asks again only while the node is unavailable", async ()
   let calls = 0;
   const flaky = async () => {
     calls += 1;
-    if (calls < 3) throw new Error("429 Too Many Requests");
+    if (calls < 3) throw viemErrors["rateLimited/contract"];
     return 7n;
   };
   assert.equal(await estimateWithRetry(flaky, [0, 0]), 7n);
@@ -161,9 +182,9 @@ test("estimateWithRetry asks again only while the node is unavailable", async ()
   await assert.rejects(
     estimateWithRetry(async () => {
       calls += 1;
-      throw new Error("timeout");
+      throw viemErrors["timeout/deploy"];
     }, [0, 0]),
-    /timeout/,
+    (e: unknown) => e === viemErrors["timeout/deploy"],
   );
   assert.equal(calls, 3, "two retries, then the last failure");
 
@@ -171,10 +192,19 @@ test("estimateWithRetry asks again only while the node is unavailable", async ()
   await assert.rejects(
     estimateWithRetry(async () => {
       calls += 1;
-      throw revertedWith("0xdeadbeef");
+      throw viemErrors["customError/contract"];
     }, [0, 0]),
   );
   assert.equal(calls, 1, "a revert is not asked again");
+
+  calls = 0;
+  await assert.rejects(
+    estimateWithRetry(async () => {
+      calls += 1;
+      throw viemErrors["internal/contract"];
+    }, [0, 0]),
+  );
+  assert.equal(calls, 3, "a node's internal error is asked again, though viem calls it a revert");
 });
 
 test("policyGasFor: no estimate without a ceiling; under one, the padded limit or a refusal before sending", async () => {
@@ -204,10 +234,21 @@ test("policyGasFor: no estimate without a ceiling; under one, the padded limit o
       policy: sepolia,
       what: "Chunk 2 of 3",
       estimate: async () => {
-        throw new Error("fetch failed");
+        throw viemErrors["rateLimited/deploy"];
       },
       retryDelaysMs: [0],
     }),
-    /^GasRefusal: Chunk 2 of 3 was not sent \(gas estimate failed: fetch failed\)\.$/,
+    /^GasRefusal: Chunk 2 of 3 was not sent \(gas estimate failed: HTTP request failed \(HTTP 429\): rate limited\)\.$/,
+  );
+  await assert.rejects(
+    policyGasFor({
+      policy: sepolia,
+      what: "The chunk manager",
+      estimate: async () => {
+        throw await viemEstimateError(RPC_REPLIES.namedRevert, "deploy");
+      },
+      retryDelaysMs: [0],
+    }),
+    /^GasRefusal: The chunk manager was not sent \(the node says it would revert: Indexer: bad parent\)\.$/,
   );
 });
