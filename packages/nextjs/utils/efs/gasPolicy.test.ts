@@ -147,6 +147,24 @@ const EXPECTED: Record<string, [ReturnType<typeof classifyEstimateError>, string
   "internal/deploy": ["unavailable", "gas estimate failed: An internal error was received: Internal error"],
   "rateLimited/contract": ["unavailable", "gas estimate failed: HTTP request failed (HTTP 429): rate limited"],
   "rateLimited/deploy": ["unavailable", "gas estimate failed: HTTP request failed (HTTP 429): rate limited"],
+  // On viem 2.21.54 any non-2xx is an HttpRequestError, JSON-RPC body or not; later viem
+  // versions turn this one into an RPC error with code 429, which is still not a revert.
+  "rateLimitedRpc/contract": [
+    "unavailable",
+    'gas estimate failed: HTTP request failed (HTTP 429): {"code":429,"message":"Your app has exceeded its compute units per second capacity."}',
+  ],
+  "rateLimitedRpc/deploy": [
+    "unavailable",
+    'gas estimate failed: HTTP request failed (HTTP 429): {"code":429,"message":"Your app has exceeded its compute units per second capacity."}',
+  ],
+  "limitExceeded/contract": [
+    "unavailable",
+    "gas estimate failed: Request exceeds defined limit: daily request count exceeded, request rate limited",
+  ],
+  "limitExceeded/deploy": [
+    "unavailable",
+    "gas estimate failed: Request exceeds defined limit: daily request count exceeded, request rate limited",
+  ],
   "timeout/contract": [
     "unavailable",
     "gas estimate failed: The request took too long to respond: The request timed out.",

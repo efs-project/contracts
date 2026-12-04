@@ -13,7 +13,7 @@ import { createPublicClient, encodeErrorResult, http, parseAbi } from "viem";
 /** What the stubbed endpoint answers to `eth_estimateGas`. */
 export type RpcReply =
   | { readonly error: { readonly code: number; readonly message: string; readonly data?: `0x${string}` } }
-  | { readonly status: number; readonly body: string }
+  | { readonly status: number; readonly body: string; readonly json?: true }
   | { readonly hang: true };
 
 const reasonData = (reason: string) =>
@@ -42,6 +42,18 @@ export const RPC_REPLIES = {
   internal: { error: { code: -32603, message: "Internal error" } },
   /** A rate limit. */
   rateLimited: { status: 429, body: "rate limited" },
+  /** A rate limit answered as a JSON-RPC error on HTTP 429 (Alchemy's shape). */
+  rateLimitedRpc: {
+    status: 429,
+    json: true,
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      error: { code: 429, message: "Your app has exceeded its compute units per second capacity." },
+    }),
+  },
+  /** A rate limit answered as a JSON-RPC error on HTTP 200 (Infura's -32005). */
+  limitExceeded: { error: { code: -32005, message: "daily request count exceeded, request rate limited" } },
   /** No answer at all (the transport's timeout fires). */
   timeout: { hang: true },
 } as const satisfies Record<string, RpcReply>;
@@ -65,7 +77,10 @@ export async function viemEstimateError(reply: RpcReply, path: "contract" | "dep
         init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError"))),
       );
     }
-    if ("status" in reply) return new Response(reply.body, { status: reply.status });
+    if ("status" in reply) {
+      const headers = reply.json ? { "content-type": "application/json" } : undefined;
+      return new Response(reply.body, { status: reply.status, headers });
+    }
     return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, error: reply.error }), {
       status: 200,
       headers: { "content-type": "application/json" },
