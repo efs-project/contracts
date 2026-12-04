@@ -5,7 +5,7 @@
 
 import { Signer, ZeroHash, ZeroAddress } from "ethers";
 import { ethers } from "hardhat";
-import { EAS_ADDRESS, SCHEMA_REGISTRY_ADDRESS } from "./addresses";
+import { chainAddresses } from "./chain";
 import type { Create3DeployResult } from "./create3";
 import { SCHEMAS, computeSchemaUID } from "./schemas";
 
@@ -128,12 +128,13 @@ export async function runVerifyGate(input: VerifyInput): Promise<void> {
     await assertIndexerWiring(deploys, deployer);
   }
 
-  // (4) proxy.getEAS() == EAS for every resolver.
-  console.log("  [verify] getEAS() == canonical EAS (per proxy)...");
+  // (4) proxy.getEAS() == this chain's EAS for every resolver.
+  console.log("  [verify] getEAS() == this chain's EAS (per proxy)...");
+  const { eas: chainEAS } = await chainAddresses();
   for (const d of Object.values(deploys)) {
     const proxy = await ethers.getContractAt(d.resolver, d.proxy, deployer);
     const eas: string = await proxy.getEAS();
-    assertEq(eas, EAS_ADDRESS, `${d.resolver}.getEAS()`);
+    assertEq(eas, chainEAS, `${d.resolver}.getEAS()`);
   }
 
   // (5) Golden-vector recompute: every UID in schemaUIDs equals computeSchemaUID(field, proxy, rev).
@@ -166,18 +167,19 @@ export async function assertIndexerWiring(
   deploys: Record<string, Create3DeployResult>,
   deployer: Signer,
 ): Promise<void> {
+  const { schemaRegistry } = await chainAddresses();
   const indexer = await ethers.getContractAt("EFSIndexer", deploys.EFSIndexer.proxy, deployer);
   // Forward: EFSIndexer -> resolvers / registry.
   assertEq(await indexer.edgeResolver(), deploys.EdgeResolver.proxy, "EFSIndexer.edgeResolver()");
   assertEq(await indexer.mirrorResolver(), deploys.MirrorResolver.proxy, "EFSIndexer.mirrorResolver()");
-  assertEq(await indexer.schemaRegistry(), SCHEMA_REGISTRY_ADDRESS, "EFSIndexer.schemaRegistry()");
+  assertEq(await indexer.schemaRegistry(), schemaRegistry, "EFSIndexer.schemaRegistry()");
 
   // Reciprocal: each resolver -> EFSIndexer / registry. A resolver initialized with the wrong indexer
   // or registry would index/validate writes against the wrong contract even when the forward wiring is
   // correct — so assert the back-references too before treating the pre-register gate as green.
   const edge = await ethers.getContractAt("EdgeResolver", deploys.EdgeResolver.proxy, deployer);
   assertEq(await edge.indexer(), deploys.EFSIndexer.proxy, "EdgeResolver.indexer()");
-  assertEq(await edge.schemaRegistry(), SCHEMA_REGISTRY_ADDRESS, "EdgeResolver.schemaRegistry()");
+  assertEq(await edge.schemaRegistry(), schemaRegistry, "EdgeResolver.schemaRegistry()");
   const mirror = await ethers.getContractAt("MirrorResolver", deploys.MirrorResolver.proxy, deployer);
   assertEq(await mirror.indexer(), deploys.EFSIndexer.proxy, "MirrorResolver.indexer()");
 }

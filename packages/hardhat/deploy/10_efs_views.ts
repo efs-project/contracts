@@ -1,6 +1,6 @@
 import { HardhatRuntimeEnvironment } from "hardhat/types";
 import { DeployFunction } from "hardhat-deploy/types";
-import { CREATEX_ADDRESS } from "../deploy-lib/addresses";
+import { chainAddresses } from "../deploy-lib/chain";
 import { deployViews } from "../deploy-lib/views";
 
 // EFS read-views deploy (Phase D views) — the post-freeze, NON-FROZEN view layer for CreateX
@@ -17,7 +17,7 @@ import { deployViews } from "../deploy-lib/views";
 // 02/03/09 own the local/devnet views). On a bare hardhat node with no CreateX (so no foundation) it
 // skips gracefully (ADR-0028) rather than failing a plain `yarn deploy`.
 const deployEfsViews: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
-  const createxCode = await hre.ethers.provider.getCode(CREATEX_ADDRESS);
+  const createxCode = await hre.ethers.provider.getCode((await chainAddresses()).createx);
   if (createxCode === "0x") {
     console.log(
       "[efs-views] CreateX not present — skipping. The EFS core foundation deploys only where CreateX " +

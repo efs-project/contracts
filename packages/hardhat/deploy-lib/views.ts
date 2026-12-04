@@ -19,7 +19,7 @@
 import { HardhatRuntimeEnvironment } from "hardhat/types";
 import { Contract } from "ethers";
 import { redeployIfArgsChanged } from "../deploy-utils";
-import { EAS_ADDRESS, SCHEMA_REGISTRY_ADDRESS } from "./addresses";
+import { chainAddresses } from "./chain";
 
 export interface ViewsDeployResult {
   efsFileView: string;
@@ -77,15 +77,17 @@ export async function deployViews(hre: HardhatRuntimeEnvironment): Promise<Views
   }
 
   // Resolve SchemaRegistry via EAS (matches 03_router.ts / orchestrate.ts fallback pattern).
+  const chain = await chainAddresses();
+  const easAddress = chain.eas;
   const eas = await ethers.getContractAt(
     "@ethereum-attestation-service/eas-contracts/contracts/IEAS.sol:IEAS",
-    EAS_ADDRESS,
+    easAddress,
   );
   let schemaRegistryAddress: string;
   try {
     schemaRegistryAddress = await eas.getSchemaRegistry();
   } catch {
-    schemaRegistryAddress = SCHEMA_REGISTRY_ADDRESS;
+    schemaRegistryAddress = chain.schemaRegistry;
   }
 
   // ── EFSFileView(indexerProxy, edgeResolverProxy, whiteoutResolverProxy) ──────────────────────
@@ -104,7 +106,7 @@ export async function deployViews(hre: HardhatRuntimeEnvironment): Promise<Views
   const systemAccountAddr = systemAccountDep?.address ?? ethers.ZeroAddress;
   const routerArgs = [
     indexerDep.address,
-    EAS_ADDRESS,
+    easAddress,
     edgeDep.address,
     schemaRegistryAddress,
     dataSchemaUID,
@@ -121,7 +123,7 @@ export async function deployViews(hre: HardhatRuntimeEnvironment): Promise<Views
   const listEntryResolver = await ethers.getContractAt("ListEntryResolver", listEntryDep.address, signer);
   const listSchemaUID: string = await listEntryResolver.LIST_SCHEMA_UID();
   const listEntrySchemaUID: string = await listEntryResolver.listEntrySchemaUID();
-  const listReaderArgs = [EAS_ADDRESS, listEntryDep.address, listSchemaUID, listEntrySchemaUID];
+  const listReaderArgs = [easAddress, listEntryDep.address, listSchemaUID, listEntrySchemaUID];
   await redeployIfArgsChanged(hre, "ListReader", listReaderArgs);
   await deploy("ListReader", { from: deployer, args: listReaderArgs, log: true, autoMine: true });
   const listReader = await ethers.getContract<Contract>("ListReader", deployer);
