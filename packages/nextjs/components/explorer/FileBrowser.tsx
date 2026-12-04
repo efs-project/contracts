@@ -38,6 +38,7 @@ import {
   useTargetNetwork,
 } from "~~/hooks/scaffold-eth";
 import { useBackgroundOps } from "~~/services/store/backgroundOps";
+import { isPastEndOfDirectory } from "~~/utils/efs/directoryPaging";
 import { EDGE_RESOLVER_ABI, getEdgeResolverAddress } from "~~/utils/efs/edgeResolver";
 import { isFile, isList, isTopic } from "~~/utils/efs/efsTypes";
 import { computeExcludesPending, tagsRootGateDecision } from "~~/utils/efs/excludeFilter";
@@ -1769,8 +1770,14 @@ export const FileBrowser = ({
             args: [folder, start, PAGE, dataSchema, propertySchema],
           })) as any[];
         } catch (e) {
-          console.warn("Subtree walk: getDirectoryPage failed at folder", folder, e);
-          break;
+          // Only the indexer's InvalidOffset revert means "no more children" (it fires when the
+          // count is an exact multiple of PAGE). Any other failure is a read we could not make:
+          // stopping quietly there would revoke part of the folder and report all of it gone.
+          if (isPastEndOfDirectory(e)) break;
+          throw new Error(
+            "Could not read everything inside this folder, so nothing was removed. Check your connection and try again.",
+            { cause: e },
+          );
         }
         if (!children || children.length === 0) break;
 
@@ -2680,7 +2687,9 @@ export const FileBrowser = ({
                 return (
                   <div className="mt-4 space-y-2 text-sm">
                     {deleteConfirm.error && <div className="text-error">{deleteConfirm.error}</div>}
-                    {totalEdges === 0 ? (
+                    {deleteConfirm.error ? null : totalEdges === 0 ? (
+                      // Only when the scan FINISHED and found nothing: after a failed scan this
+                      // sentence would claim the folder is empty of the person's content.
                       <div className="text-base-content/70">
                         Nothing of yours to delete here. Anchors are permanent, and this folder contains no file
                         placements or visibility tags you authored.
