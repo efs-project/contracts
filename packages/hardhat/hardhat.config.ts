@@ -13,6 +13,7 @@ import "hardhat-deploy-ethers";
 import "@openzeppelin/hardhat-upgrades";
 import { task } from "hardhat/config";
 import generateTsAbis from "./scripts/generateTsAbis";
+import "./tasks/deployChainPrereqs";
 import "./tasks/deployEfs";
 import "./tasks/deployEfsViews";
 import "./tasks/mirrorUpgrade";
