@@ -12,11 +12,13 @@
  *      immutables masked), ProxyAdmin owner, contract owner where it has one, `getEAS()`.
  *   3. Each stateless view: runtime code vs this checkout, plus its constructor bindings.
  *   4. Every schema in deploy-lib/schemas.ts: registered, with the proxy as its resolver.
- *   5. Wiring and scaffolding: the indexer's partners, the sealed bootstrap, root / tags / transports
- *      and the transport anchors, all authored by SystemAccount.
- *   6. Chain rules, when the chain is short enough to walk (a local rehearsal): every block carries
- *      the fixed base fee, every transaction paid exactly that, none has a gas limit above the
- *      48,000,000 cap, none reverted.
+ *   5. Wiring and scaffolding: the indexer's partners, the sealed bootstrap, every bootstrap anchor
+ *      (root, /tags, /tags/system, /transports and its children), all authored by SystemAccount.
+ *   6. Chain rules over the deployer's transactions: every walked block carries the fixed base fee,
+ *      every deployer transaction paid exactly that, none has a gas limit above the 48,000,000 cap,
+ *      none reverted. A short chain (a local rehearsal) is walked whole; on a longer one only the
+ *      prerequisite blocks and the span of the deployments/<network> receipts. A span too long to
+ *      walk is a problem, not a skip.
  *
  * The expected owner is EFS_SAFE_ADDRESS when set, else the deployer account.
  * With EFS_READBACK_OUT=<dir> it also writes deployment-record.json and gas-per-step.md there.
@@ -300,6 +302,7 @@ async function main() {
   );
   const anchors: Record<string, string> = {};
   const uids: string[] = [];
+  const paths: string[] = [];
   for (const spec of BOOTSTRAP_SCAFFOLDING) {
     const parent = spec.parentIndex < 0 ? ZeroHash : uids[spec.parentIndex];
     const uid: string =
@@ -307,7 +310,9 @@ async function main() {
         ? await view(indexer, "rootAnchorUID() view returns (bytes32)")()
         : await resolvePath(parent, spec.name)) ?? ZeroHash;
     uids.push(uid);
-    const pathName = spec.parentIndex < 0 ? "/" : spec.parentIndex === 0 ? `/${spec.name}` : `/transports/${spec.name}`;
+    const pathName =
+      spec.parentIndex < 0 ? "/" : `${paths[spec.parentIndex] === "/" ? "" : paths[spec.parentIndex]}/${spec.name}`;
+    paths.push(pathName);
     anchors[pathName] = uid;
     const attester: string | undefined = uid === ZeroHash ? undefined : (await getAttestation(uid))?.attester;
     const ok = uid !== ZeroHash && same(attester, proxies.SystemAccount);
@@ -329,15 +334,37 @@ async function main() {
   console.log("\nChain rules");
   const txs: WalkedTx[] = [];
   let baseFeeBlocks = 0;
-  if (latest > MAX_WALK_BLOCKS) {
-    line(["blocks", "SKIPPED", `${latest} blocks is more than this script walks (${MAX_WALK_BLOCKS})`]);
+  // Which blocks to walk. A short chain: all of it. A longer one (a real network): the blocks the
+  // prerequisite record names, plus the span of the deployments/<network> receipts, which holds
+  // register, bootstrap, seal and smoke too (they run between the proxies and the views).
+  const walk = new Set<number>();
+  if (latest <= MAX_WALK_BLOCKS) {
+    for (let n = 0; n <= latest; n++) walk.add(n);
   } else {
+    for (const key of ["schemaRegistry", "eas", "createx"]) {
+      const b = (prereqRecord as Record<string, any>)[key]?.blockNumber;
+      if (typeof b === "number") walk.add(b);
+    }
+    const deployBlocks = Object.values(await deployments.all())
+      .map(d => d.receipt?.blockNumber)
+      .filter((b): b is number => typeof b === "number");
+    if (deployBlocks.length === 0) problems.push("no deployment receipts in deployments/<network>; nothing to walk");
+    else {
+      const [first, last] = [Math.min(...deployBlocks), Math.max(...deployBlocks)];
+      if (last - first + 1 > MAX_WALK_BLOCKS) {
+        problems.push(`the deploy spans blocks ${first}-${last}, more than this script walks (${MAX_WALK_BLOCKS})`);
+      } else for (let n = first; n <= last; n++) walk.add(n);
+    }
+  }
+  const walked = [...walk].sort((a, b) => a - b);
+  {
     const wrongFee: string[] = [];
-    for (let n = 0; n <= latest; n++) {
+    for (const n of walked) {
       const block = await provider.send("eth_getBlockByNumber", [`0x${n.toString(16)}`, true]);
       if (BigInt(block.baseFeePerGas) === baseFee) baseFeeBlocks++;
       else wrongFee.push(`block ${n}: ${BigInt(block.baseFeePerGas)}`);
       for (const tx of block.transactions) {
+        if (!same(tx.from, deployer)) continue; // other senders' transactions are not the deploy's
         const receipt = await provider.send("eth_getTransactionReceipt", [tx.hash]);
         txs.push({
           index: txs.length + 1,
@@ -356,7 +383,11 @@ async function main() {
         });
       }
     }
-    line(["base fee", wrongFee.length ? "WRONG" : "FIXED", `${baseFeeBlocks}/${latest + 1} blocks at ${baseFee} wei`]);
+    line([
+      "base fee",
+      wrongFee.length ? "WRONG" : "FIXED",
+      `${baseFeeBlocks}/${walked.length} walked blocks at ${baseFee} wei`,
+    ]);
     for (const w of wrongFee) problems.push(`base fee moved — ${w}`);
     const overCap = txs.filter(t => t.gasLimit > BigInt(HUMANODE_TX_GAS_CAP));
     const maxLimit = txs.reduce((m, t) => (t.gasLimit > m ? t.gasLimit : m), 0n);
@@ -401,7 +432,7 @@ async function main() {
         wei: baseFee.toString(),
         gwei: (baseFee / 1_000_000_000n).toString(),
         blocksAtThisFee: baseFeeBlocks,
-        blocks: latest + 1,
+        blocks: walked.length,
       },
       gas: {
         transactions: txs.length,

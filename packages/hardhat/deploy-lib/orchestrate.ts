@@ -150,7 +150,13 @@ export const BOOTSTRAP_SCAFFOLDING: { name: string; parentIndex: number }[] = [
   { name: "rsync", parentIndex: 2 }, // 12 → transports
   { name: "bittorrent", parentIndex: 2 }, // 13 → transports
   { name: "data", parentIndex: 2 }, // 14 → transports (data: inline, ADR-0063)
+  { name: "system", parentIndex: 1 }, // 15 → tags (the "system" tag definition; see below)
 ];
+// `/tags/system` is the tag definition the Explorer puts on Overview READMEs so folder listings hide
+// them (packages/nextjs/lib/efs/applySystemTag.ts). Authoring it here, in the same call as `/tags`,
+// leaves no window between deploy and the first Overview save. Appended last so every index above
+// (and TRANSPORTS_INDEX) is unchanged. Readers resolve it by (parent, name, forSchema 0) and never
+// check who created it, so a chain where someone else made it first (live Sepolia) still works.
 
 export async function orchestrate(
   deployer: Signer,
@@ -160,6 +166,10 @@ export async function orchestrate(
 ): Promise<OrchestrationResult> {
   const deployerAddr = await deployer.getAddress();
   const l = (...a: unknown[]) => log && console.log(...a);
+
+  // On a Humanode chain id, check the ownership target before the first transaction: a bad
+  // EFS_SAFE_ADDRESS would otherwise surface only after register, bootstrap, seal and smoke.
+  if (needsPrerequisites(Number((await ethers.provider.getNetwork()).chainId))) await resolveSafe(deployer);
 
   const createx = await getCreateX(deployer);
   const schemaRegistry = await getSchemaRegistry(deployer);
@@ -525,6 +535,11 @@ export async function registerAndTransfer(
   l(`  root anchor: ${rootUID} (attester=SystemAccount ${result.systemAccount})`);
   const transportsUID: string = await indexer.resolvePath(rootUID, "transports");
   result.transportsAnchorUID = transportsUID;
+  const systemTagUID: string = await indexer.resolvePath(await indexer.resolvePath(rootUID, "tags"), "system");
+  if (systemTagUID === ZeroHash) {
+    // Only reachable on a chain sealed by an older bootstrap list that had no /tags/system.
+    throw new Error("[orchestrate] /tags/system is missing after bootstrap; this chain was sealed without it.");
+  }
   if ((await mirror.transportsAnchorUID()) === ZeroHash) {
     await (await mirror.setTransportsAnchor(transportsUID)).wait();
     l(`  MirrorResolver.transportsAnchorUID = ${transportsUID}`);
@@ -606,32 +621,13 @@ export async function registerAndTransfer(
 /// the test Safe for the rehearsal (there is no real Safe and no human on the fork).
 ///
 /// Humanode chain ids are never a fork rehearsal, whatever the node reports as its name: a supplied
-/// EFS_SAFE_ADDRESS must be a live Safe, and with none supplied the function returns null — the
+/// EFS_SAFE_ADDRESS must be a live Safe, and with the variable unset the function returns null — the
 /// caller leaves ownership with the deployer (the EOA ceremony the operator opted into).
 async function resolveSafe(deployer: Signer): Promise<string | null> {
-  const env = process.env.EFS_SAFE_ADDRESS;
   const net = await ethers.provider.getNetwork();
-  const networkName = net.name;
-  const onPrerequisiteChain = needsPrerequisites(Number(net.chainId));
-  // Fork-rehearsal detection: the deploy is a throwaway local rehearsal whenever it runs on the
-  // chainId-31337 dev chain — whether reached as the in-process `hardhat` network (test suite) OR as
-  // the `localhost` network pointed at a `yarn fork`/`yarn chain` node (the CI deploy-pin-check job:
-  // `LOCALHOST_RPC_URL=… yarn deploy`). Real Sepolia/mainnet have distinct chainIds (11155111 / 1)
-  // and network names, so this never loosens the hard-fail on a real target. (SE-2 also sometimes
-  // reports a forked chain's name as "unknown"; accept that too.)
-  // ethers names every chain it has no entry for "unknown" — Humanode included — so the name test
-  // must not apply there.
-  const isForkRehearsal =
-    !onPrerequisiteChain &&
-    (isForkChain(Number(net.chainId)) || networkName === "hardhat" || networkName === "unknown");
-
-  // A well-formed, non-zero checksummed address is required on any non-fork-rehearsal network.
-  const valid = !!env && ethers.isAddress(env) && env !== ZeroAddress;
-  if (valid) {
-    const checksummed = ethers.getAddress(env as string);
-    if (checksummed === ZeroAddress) {
-      throw new Error("EFS_SAFE_ADDRESS resolves to the zero address — refusing to transfer ownership.");
-    }
+  const target = ownershipTarget(process.env.EFS_SAFE_ADDRESS, Number(net.chainId), net.name);
+  if (target.kind === "keep-deployer") return null;
+  if (target.kind === "safe") {
     // Address syntax alone is not enough on a real network (I-5a): a typo to an EOA, a self-destructed
     // contract, or a non-Safe contract would permanently transfer every ProxyAdmin/resolver/SystemAccount
     // owner to an address with no Safe governance path (single-step, irreversible). Require that the
@@ -639,20 +635,8 @@ async function resolveSafe(deployer: Signer): Promise<string | null> {
     // and getOwners() returns a non-empty owner set. On the fork rehearsal the test Safe is freshly
     // deployed via the canonical factory and this check would pass too, but we skip it there to keep the
     // rehearsal path independent of any extra RPC round-trips and degenerate test-Safe shapes.
-    if (!isForkRehearsal) {
-      await assertIsSafe(checksummed, networkName);
-    }
-    return checksummed;
-  }
-
-  if (onPrerequisiteChain && !env) return null;
-
-  if (!isForkRehearsal) {
-    throw new Error(
-      `EFS_SAFE_ADDRESS is unset/zero/invalid (got ${env ?? "<unset>"}) on network "${networkName}". ` +
-        `The single-step ownership transfer is IRREVERSIBLE — set EFS_SAFE_ADDRESS to the checksummed ` +
-        `EFS.eth Safe address before the --after-freeze-gate run. Refusing to transfer to an arbitrary address.`,
-    );
+    if (target.checkIsSafe) await assertIsSafe(target.address, net.name);
+    return target.address;
   }
 
   // Fork rehearsal ONLY (hardhat): no real Safe — use a distinct second signer as the test Safe.
@@ -663,6 +647,45 @@ async function resolveSafe(deployer: Signer): Promise<string | null> {
     if (a.toLowerCase() !== deployerAddr.toLowerCase()) return a;
   }
   return signers[1].getAddress();
+}
+
+export type OwnershipTarget =
+  | { kind: "keep-deployer" }
+  | { kind: "safe"; address: string; checkIsSafe: boolean }
+  | { kind: "rehearsal-signer" };
+
+/// The pure half of resolveSafe: what the deploy may hand ownership to, from EFS_SAFE_ADDRESS, the
+/// chain id and hardhat's network name. Throws where the transfer must not happen.
+export function ownershipTarget(env: string | undefined, chainId: number, networkName: string): OwnershipTarget {
+  const onPrerequisiteChain = needsPrerequisites(chainId);
+  // Fork-rehearsal detection: the deploy is a throwaway local rehearsal whenever it runs on the
+  // chainId-31337 dev chain — whether reached as the in-process `hardhat` network (test suite) OR as
+  // the `localhost` network pointed at a `yarn fork`/`yarn chain` node (the CI deploy-pin-check job:
+  // `LOCALHOST_RPC_URL=… yarn deploy`). Real Sepolia/mainnet have distinct chainIds (11155111 / 1)
+  // and network names, so this never loosens the hard-fail on a real target. (SE-2 also sometimes
+  // reports a forked chain's name as "unknown"; accept that too.)
+  // A Humanode chain id is never a rehearsal, whatever the network is called: without this, running
+  // `--network hardhat` with HARDHAT_CHAIN_ID=14853 would hand ownership to the second signer.
+  const isForkRehearsal =
+    !onPrerequisiteChain && (isForkChain(chainId) || networkName === "hardhat" || networkName === "unknown");
+
+  // A well-formed, non-zero checksummed address is required on any non-fork-rehearsal network.
+  if (!!env && ethers.isAddress(env) && ethers.getAddress(env) !== ZeroAddress) {
+    return { kind: "safe", address: ethers.getAddress(env), checkIsSafe: !isForkRehearsal };
+  }
+
+  // Only a variable that is truly unset means "keep the deployer EOA as owner". An empty value
+  // (`EFS_SAFE_ADDRESS=$SAFE` with SAFE unset) falls through to the refusal below, as on Sepolia.
+  if (onPrerequisiteChain && env === undefined) return { kind: "keep-deployer" };
+
+  if (!isForkRehearsal) {
+    throw new Error(
+      `EFS_SAFE_ADDRESS is unset/zero/invalid (got ${env ?? "<unset>"}) on network "${networkName}". ` +
+        `The single-step ownership transfer is IRREVERSIBLE — set EFS_SAFE_ADDRESS to the checksummed ` +
+        `EFS.eth Safe address before the --after-freeze-gate run. Refusing to transfer to an arbitrary address.`,
+    );
+  }
+  return { kind: "rehearsal-signer" };
 }
 
 /// Minimal Safe ABI for the read-only sanity check (subset of deploy-lib/safe.ts's SAFE_ABI). Reused

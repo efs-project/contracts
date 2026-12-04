@@ -15,8 +15,9 @@
  *   - Between blocks the node quotes the NEXT base fee below the fixed one (eth_gasPrice and
  *     eth_feeHistory say about 625,625 gwei), much as Humanode's eth_feeHistory quotes 625,000. A
  *     transaction priced from those quotes is never mined here; the script says so.
- *   - One transaction may carry at most 52,000,000 gas. anvil cannot enforce that, so a pending
- *     transaction above it is dropped and reported.
+ *   - One transaction may carry at most 52,000,000 gas. The filter refuses a higher gas limit when
+ *     the transaction is sent (eth_sendTransaction, or a decoded eth_sendRawTransaction), as Humanode
+ *     does; one that reaches the pool another way (anvil's own port) is dropped and reported.
  *   - eth_getLogs over more than 10,000 blocks fails (on Humanode it times out), and there is no
  *     eth_simulateV1.
  *   - No EAS, SchemaRegistry, CreateX, Multicall3 or Arachnid CREATE2 proxy. The Safe singleton
@@ -27,7 +28,7 @@
  */
 import { ChildProcess, spawn } from "child_process";
 import http from "http";
-import { JsonRpcProvider, Network } from "ethers";
+import { JsonRpcProvider, Network, Transaction } from "ethers";
 import {
   HUMANODE_BASE_FEE_GWEI,
   HUMANODE_TESTNET5_CHAIN_ID,
@@ -89,9 +90,29 @@ function postToAnvil(body: string): Promise<string> {
 }
 
 /** Why this node refuses a request a bare anvil would serve, or undefined to pass it on. */
-async function refusal(request: RpcRequest, provider: JsonRpcProvider): Promise<string | undefined> {
+async function refusal(
+  request: RpcRequest,
+  provider: JsonRpcProvider,
+): Promise<{ code: number; message: string } | undefined> {
   if (/^(evm|anvil|hardhat)_/.test(request.method) || request.method === "eth_simulateV1") {
-    return `the method ${request.method} does not exist/is not available`;
+    return { code: -32601, message: `the method ${request.method} does not exist/is not available` };
+  }
+  const overCap = (gas: bigint) =>
+    gas > BigInt(HUMANODE_TX_GAS_LIMIT)
+      ? { code: -32000, message: `gas limit ${gas} is above the ${HUMANODE_TX_GAS_LIMIT} per-transaction cap` }
+      : undefined;
+  if (request.method === "eth_sendTransaction") {
+    const gas = (request.params?.[0] as { gas?: string } | undefined)?.gas;
+    if (gas !== undefined) return overCap(BigInt(gas));
+  }
+  if (request.method === "eth_sendRawTransaction") {
+    let gasLimit: bigint;
+    try {
+      gasLimit = Transaction.from(String(request.params?.[0])).gasLimit;
+    } catch {
+      return undefined; // not decodable: anvil gives its own error
+    }
+    return overCap(gasLimit);
   }
   if (request.method === "eth_getLogs") {
     const filter = (request.params?.[0] ?? {}) as { fromBlock?: string; toBlock?: string; blockHash?: string };
@@ -99,15 +120,18 @@ async function refusal(request: RpcRequest, provider: JsonRpcProvider): Promise<
     const latest = await provider.getBlockNumber();
     const height = (tag: string | undefined) => (tag === "earliest" ? 0 : tag?.startsWith("0x") ? Number(tag) : latest);
     if (height(filter.toBlock) - height(filter.fromBlock) > MAX_LOG_RANGE) {
-      return `eth_getLogs over more than ${MAX_LOG_RANGE} blocks is refused (Humanode times out)`;
+      return {
+        code: -32601,
+        message: `eth_getLogs over more than ${MAX_LOG_RANGE} blocks is refused (Humanode times out)`,
+      };
     }
   }
   return undefined;
 }
 
 async function answer(request: RpcRequest, provider: JsonRpcProvider): Promise<unknown> {
-  const reason = await refusal(request, provider);
-  if (reason) return { jsonrpc: "2.0", id: request.id ?? null, error: { code: -32601, message: reason } };
+  const error = await refusal(request, provider);
+  if (error) return { jsonrpc: "2.0", id: request.id ?? null, error };
   return JSON.parse(await postToAnvil(JSON.stringify(request)));
 }
 
@@ -167,6 +191,7 @@ async function main() {
   });
   process.on("SIGINT", () => process.exit(0));
   process.on("SIGTERM", () => process.exit(0));
+  process.on("SIGHUP", () => process.exit(0)); // a closed terminal must not leave anvil running
 
   // This script talks to anvil directly; everyone else goes through the filter on --port.
   const provider = new JsonRpcProvider(`http://127.0.0.1:${anvilPort}`, Network.from(chainId), {

@@ -15,6 +15,7 @@
     "deploy": "ts-node scripts/runHardhatDeployWithPK.ts",
     "deploy:efs": "HARDHAT_DEPLOY_TASK=deploy:efs ts-node scripts/runHardhatDeployWithPK.ts",
     "deploy:efs-views": "HARDHAT_DEPLOY_TASK=deploy:efs-views ts-node scripts/runHardhatDeployWithPK.ts",
+    "ownership:transfer": "HARDHAT_DEPLOY_TASK=run ts-node scripts/runHardhatDeployWithPK.ts scripts/transferOwnership.ts",
     "flatten": "hardhat flatten",
     "fork": "MAINNET_FORKING_ENABLED=true hardhat node --network hardhat --no-deploy",
     "format": "prettier --write './**/*.(ts|sol)'",
