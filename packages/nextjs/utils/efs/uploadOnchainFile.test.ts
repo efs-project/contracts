@@ -1036,3 +1036,138 @@ test("createExternalFileReference writes bzz:// only as a public root, and only 
   );
   assert.equal(wrote, false, "nothing may be written");
 });
+
+test("uploadOnchainFile on Sepolia uses the chain's chunk size and sends over-ceiling batches in parts", async () => {
+  type Request = { schema: `0x${string}`; data: readonly { refUID: `0x${string}`; data: `0x${string}` }[] };
+  const sendTransactionCalls: { data: `0x${string}` }[] = [];
+  const writeCalls: Request[][] = [];
+  const receipts = new Map<`0x${string}`, unknown>();
+  let nextUID = 100;
+  let nextTx = 1;
+  let nextContract = 20;
+  // Roughly what each record costs on Sepolia since Glamsterdam (measured 2026-12-03).
+  const gasBySchema: Record<string, bigint> = {
+    [anchorSchemaUID]: 4_000_000n,
+    [dataSchemaUID]: 1_100_000n,
+    [mirrorSchemaUID]: 2_500_000n,
+    [propertySchemaUID]: 800_000n,
+    [pinSchemaUID]: 3_900_000n,
+    [tagSchemaUID]: 3_500_000n,
+  };
+
+  const walletClient = {
+    account: { address: account },
+    chain: { id: 11155111 },
+    sendTransaction: async (args: { data: `0x${string}` }) => {
+      sendTransactionCalls.push(args);
+      const hash = tx(nextTx++);
+      receipts.set(hash, { status: "success", contractAddress: address(nextContract++), logs: [] });
+      return hash;
+    },
+    writeContract: async ({ args }: { args: readonly unknown[] }) => {
+      const requests = args[0] as Request[];
+      writeCalls.push(requests);
+      const hash = tx(nextTx++);
+      const logs = requests.flatMap(request => request.data.map(() => attestedLog(request.schema, uid(nextUID++))));
+      receipts.set(hash, { status: "success", logs });
+      return hash;
+    },
+  };
+
+  const publicClient = {
+    readContract: async ({ functionName, args }: { functionName: string; args?: readonly unknown[] }) => {
+      if (functionName === "rootAnchorUID") return rootUID;
+      if (functionName === "resolvePath") {
+        if (args?.[0] === rootUID && args?.[1] === "transports") return transportsUID;
+        if (args?.[0] === transportsUID && args?.[1] === "data") return zero;
+        if (args?.[0] === transportsUID && args?.[1] === "onchain") return onchainTransportUID;
+      }
+      if (functionName === "resolveAnchor") return zero;
+      throw new Error(`unexpected readContract call: ${functionName}`);
+    },
+    estimateContractGas: async ({ args }: { args: readonly unknown[] }) =>
+      (args[0] as Request[]).reduce((gas, r) => gas + gasBySchema[r.schema] * BigInt(r.data.length), 0n),
+    waitForTransactionReceipt: async ({ hash }: { hash: `0x${string}` }) => {
+      const receipt = receipts.get(hash);
+      if (!receipt) throw new Error(`missing receipt for ${hash}`);
+      return receipt;
+    },
+  };
+
+  await uploadOnchainFile({
+    name: "notes.bin",
+    bytes: new Uint8Array(20_000).fill(7),
+    contentType: "application/octet-stream",
+    parentAnchorUID,
+    fileAnchorRefUID: zero,
+    fileAnchorRecipient: account,
+    walletClient: walletClient as any,
+    publicClient: publicClient as any,
+    chainId: 11155111,
+    easAddress,
+    indexerAddress,
+    indexerAbi: [],
+    anchorSchemaUID,
+    dataSchemaUID,
+    propertySchemaUID,
+    pinSchemaUID,
+    tagSchemaUID,
+    mirrorSchemaUID,
+    edgeResolverAddress,
+    edgeResolverAbi: [],
+  });
+
+  // 20,000 bytes at 9,400 per chunk = 3 chunk deploys, then the manager. A chunk's
+  // deploy data is a 10-byte loader + a STOP byte + the bytes.
+  const chunkByteLengths = sendTransactionCalls.slice(0, 3).map(call => (call.data.length - 2) / 2 - 11);
+  assert.deepEqual(chunkByteLengths, [9_400, 9_400, 1_200]);
+  assert.equal(sendTransactionCalls.length, 4, "three chunks and one manager");
+
+  // DATA; the 7-record content layer as 4 + 3; the file anchor; the 4 PINs as 2 + 2.
+  const sizes = writeCalls.map(requests => requests.reduce((n, r) => n + r.data.length, 0));
+  assert.deepEqual(sizes, [1, 4, 3, 1, 2, 2]);
+
+  // The placement PIN (the one that points at the DATA) is the last record of the last
+  // PIN transaction, so the file is not reachable before its properties are bound.
+  const dataUID = uid(100);
+  const pinWrites = writeCalls.filter(requests => requests.every(r => r.schema === pinSchemaUID));
+  assert.equal(pinWrites.length, 2);
+  assert.ok(pinWrites[0][0].data.every(d => d.refUID !== dataUID));
+  assert.equal(pinWrites[1][0].data.at(-1)?.refUID, dataUID);
+});
+
+test("uploadOnchainFile refuses a file above the chain's on-chain size limit before sending anything", async () => {
+  const sendTransactionCalls: unknown[] = [];
+  const walletClient = {
+    account: { address: account },
+    chain: { id: 11155111 },
+    sendTransaction: async (args: unknown) => {
+      sendTransactionCalls.push(args);
+      return tx(1);
+    },
+  };
+  await assert.rejects(
+    uploadOnchainFile({
+      name: "big.bin",
+      bytes: new Uint8Array(9_400 * 125 + 1),
+      contentType: "application/octet-stream",
+      parentAnchorUID,
+      walletClient: walletClient as any,
+      publicClient: {} as any,
+      chainId: 11155111,
+      easAddress,
+      indexerAddress,
+      indexerAbi: [],
+      anchorSchemaUID,
+      dataSchemaUID,
+      propertySchemaUID,
+      pinSchemaUID,
+      tagSchemaUID,
+      mirrorSchemaUID,
+      edgeResolverAddress,
+      edgeResolverAbi: [],
+    }),
+    /Maximum is ~1\.175MB \(125 chunks\)/,
+  );
+  assert.equal(sendTransactionCalls.length, 0);
+});

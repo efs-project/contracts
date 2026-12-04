@@ -32,7 +32,8 @@
  * orphaned intermediate artifacts from the failed attempt linger. This is strictly
  * fewer partial-failure surfaces than the old ~11-independent-tx path.
  */
-import { CHUNK_SIZE, MAX_CHUNKS, MAX_ONCHAIN_SIZE, MOCK_CHUNKED_FILE_ABI, MOCK_CHUNKED_FILE_BYTECODE } from "./sstore2";
+import { gasPolicyFor, maxOnchainBytes } from "./gasPolicy";
+import { MOCK_CHUNKED_FILE_ABI, MOCK_CHUNKED_FILE_BYTECODE } from "./sstore2";
 import type { PlannedAttestation } from "./submitLayered";
 import { SUBMIT_CANCELLED, submitLayered } from "./submitLayered";
 import { encodeAbiParameters, encodeDeployData, toHex, zeroHash } from "viem";
@@ -145,8 +146,8 @@ const MAX_ANCHOR_DEPTH = 256;
 // MirrorResolver caps the final UTF-8 URI bytes at 8192. Keep a cheap raw-byte
 // prefilter so large files never pay the base64 cost, then check the exact URI
 // byte length before choosing the inline path.
+// The raw-byte cap itself is per chain (`gasPolicy.ts`, 4096 by default).
 const MIRROR_MAX_URI_BYTES = 8192;
-const DATA_URI_MAX_BYTES = 4096;
 
 /** Base64-encode bytes for a `data:` URI (binary-safe, chunked so a large array
  * never blows the call stack via spread). */
@@ -339,6 +340,8 @@ async function submitFileRecordWithMirror(args: FileRecordWithMirrorArgs): Promi
   }
   if (!mirrorUri) throw new Error("File URI is required.");
   if (fileSize < 0n) throw new Error("File size cannot be negative.");
+  // Set only on a chain whose batches can be too big for one transaction.
+  const { maxTxGas } = gasPolicyFor(chainId);
 
   const log = (msg: string) => onProgress?.(msg);
   const checkCancelled = () => {
@@ -426,6 +429,7 @@ async function submitFileRecordWithMirror(args: FileRecordWithMirrorArgs): Promi
     easAddress,
     account,
     chain,
+    maxTxGas,
     isCancelled,
     onProgress,
   });
@@ -471,15 +475,6 @@ async function submitFileRecordWithMirror(args: FileRecordWithMirrorArgs): Promi
       ...(fileAnchorRecipient ? { recipient: fileAnchorRecipient } : {}),
     });
   }
-  commit.push({
-    ref: "placePin",
-    layer: 2,
-    schema: pinSchemaUID,
-    data: "0x",
-    revocable: true,
-    refUID: dataUID,
-    definitionRef: fileAnchorUID ?? { ref: "fileAnchor" },
-  });
   for (const { key } of reservedKeys) {
     const propUID = resolved.get(`prop:${key}`);
     if (!propUID) throw new Error(`Could not extract ${key} PROPERTY UID`);
@@ -493,12 +488,25 @@ async function submitFileRecordWithMirror(args: FileRecordWithMirrorArgs): Promi
       definitionRef: resolved.get(`keyAnchor:${key}`)!,
     });
   }
+  // The placement PIN goes LAST in its layer. On a chain with a gas ceiling the layer
+  // can go out in parts (in plan order), and the file must not become reachable
+  // before its contentType / contentHash / size are bound.
+  commit.push({
+    ref: "placePin",
+    layer: 2,
+    schema: pinSchemaUID,
+    data: "0x",
+    revocable: true,
+    refUID: dataUID,
+    definitionRef: fileAnchorUID ?? { ref: "fileAnchor" },
+  });
   const mapCommit = await submitLayered(commit, {
     walletClient,
     publicClient,
     easAddress,
     account,
     chain,
+    maxTxGas,
     // NO isCancelled — commit-critical: never interrupt the anchor→PIN sequence.
     onProgress,
   });
@@ -570,7 +578,7 @@ async function submitFileRecordWithMirror(args: FileRecordWithMirrorArgs): Promi
     }
     if (visTags.length > 0) {
       log(`Tagging ${visTags.length} ancestor folder${visTags.length === 1 ? "" : "s"} for visibility…`);
-      await submitLayered(visTags, { walletClient, publicClient, easAddress, account, chain, onProgress });
+      await submitLayered(visTags, { walletClient, publicClient, easAddress, account, chain, maxTxGas, onProgress });
     }
   } catch (e) {
     if (e instanceof Error && e.message === UPLOAD_CANCELLED) {
@@ -677,10 +685,13 @@ export async function uploadOnchainFile(args: UploadOnchainFileArgs): Promise<Up
   const chain = walletClient.chain;
 
   if (bytes.length === 0) throw new Error("Cannot upload an empty file.");
-  if (bytes.length > MAX_ONCHAIN_SIZE || Math.ceil(bytes.length / CHUNK_SIZE) > MAX_CHUNKS) {
+  // Chunk size, chunk count and the inline cap are per chain (`gasPolicy.ts`).
+  const policy = gasPolicyFor(chainId);
+  const { chunkSize, maxChunks } = policy;
+  if (bytes.length > maxOnchainBytes(policy)) {
     throw new Error(
       `File too large for on-chain upload (${Math.round(bytes.length / 1024 / 1024)}MB). ` +
-        `Maximum is ~${MAX_ONCHAIN_SIZE / 1_000_000}MB (${MAX_CHUNKS} chunks). Use IPFS or Arweave for large files.`,
+        `Maximum is ~${maxOnchainBytes(policy) / 1_000_000}MB (${maxChunks} chunks). Use IPFS or Arweave for large files.`,
     );
   }
 
@@ -701,7 +712,7 @@ export async function uploadOnchainFile(args: UploadOnchainFileArgs): Promise<Up
   // exist on fresh chains, and older chains simply fall back when the anchor is
   // absent.
   const candidateDataUri =
-    bytes.length <= DATA_URI_MAX_BYTES ? `data:${contentType};base64,${bytesToBase64(bytes)}` : null;
+    bytes.length <= policy.inlineMaxBytes ? `data:${contentType};base64,${bytesToBase64(bytes)}` : null;
   const dataUri =
     candidateDataUri && utf8ByteLength(candidateDataUri) <= MIRROR_MAX_URI_BYTES ? candidateDataUri : null;
   const dataTransportUID = dataUri
@@ -727,15 +738,15 @@ export async function uploadOnchainFile(args: UploadOnchainFileArgs): Promise<Up
     // and chunk addresses are collected in submission order = the order the manager
     // needs). A signer that reorders/fee-bumps a middle tx could strand later nonces;
     // a future non-MetaMask SDK port should revisit this.
-    const totalChunks = Math.ceil(bytes.length / CHUNK_SIZE) || 1;
+    const totalChunks = Math.ceil(bytes.length / chunkSize) || 1;
     log(
       `Uploading ${Math.round(bytes.length / 1024) || 1}KB in ${totalChunks} chunk${totalChunks > 1 ? "s" : ""} via SSTORE2…`,
     );
 
     const chunkHashes: `0x${string}`[] = [];
-    for (let i = 0; i < bytes.length; i += CHUNK_SIZE) {
+    for (let i = 0; i < bytes.length; i += chunkSize) {
       checkCancelled();
-      const chunk = bytes.slice(i, i + CHUNK_SIZE);
+      const chunk = bytes.slice(i, i + chunkSize);
       const chunkHex = toHex(chunk);
       const sizeTotal = chunk.length + 1;
       const sizeHex = sizeTotal.toString(16).padStart(4, "0");

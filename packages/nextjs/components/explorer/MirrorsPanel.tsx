@@ -7,7 +7,7 @@ import { useAccount, usePublicClient, useWalletClient } from "wagmi";
 import { ArrowUpTrayIcon, LinkIcon, PlusIcon, TrashIcon } from "@heroicons/react/24/outline";
 import { useDeployedContractInfo, useScaffoldReadContract, useScaffoldWriteContract } from "~~/hooks/scaffold-eth";
 import { useTargetNetwork } from "~~/hooks/scaffold-eth/useTargetNetwork";
-import { CHUNK_SIZE, MAX_CHUNKS, MAX_ONCHAIN_SIZE } from "~~/lib/efs/sstore2";
+import { gasPolicyFor, maxOnchainBytes } from "~~/lib/efs/gasPolicy";
 import { EDGE_RESOLVER_ABI } from "~~/utils/efs/edgeResolver";
 import { clearFetchFileContentCache } from "~~/utils/efs/fetchFileContent";
 import { mirrorDisplay, mirrorWriteProblem, swarmGatewayUrl } from "~~/utils/efs/swarmDownload";
@@ -359,23 +359,26 @@ export const MirrorsPanel = ({
         return;
       }
 
-      if (dataBytes.length > MAX_ONCHAIN_SIZE || Math.ceil(dataBytes.length / CHUNK_SIZE) > MAX_CHUNKS) {
+      // Chunk size and chunk count are per chain (lib/efs/gasPolicy.ts).
+      const policy = gasPolicyFor(targetNetwork.id);
+      const { chunkSize, maxChunks } = policy;
+      if (dataBytes.length > maxOnchainBytes(policy)) {
         notification.error(
           `File too large for on-chain upload (${Math.round(dataBytes.length / 1024 / 1024)}MB). ` +
-            `Maximum is ~${MAX_ONCHAIN_SIZE / 1_000_000}MB (${MAX_CHUNKS} chunks). Use IPFS or Arweave for large files.`,
+            `Maximum is ~${maxOnchainBytes(policy) / 1_000_000}MB (${maxChunks} chunks). Use IPFS or Arweave for large files.`,
         );
         return;
       }
 
       // SSTORE2 chunking
-      const totalChunks = Math.ceil(dataBytes.length / CHUNK_SIZE) || 1;
+      const totalChunks = Math.ceil(dataBytes.length / chunkSize) || 1;
       notification.info(
         `Uploading ${Math.round(dataBytes.length / 1024) || 1}KB in ${totalChunks} chunk${totalChunks > 1 ? "s" : ""} via SSTORE2...`,
       );
       const chunkAddresses: string[] = [];
 
-      for (let i = 0; i < dataBytes.length; i += CHUNK_SIZE) {
-        const chunk = dataBytes.slice(i, i + CHUNK_SIZE);
+      for (let i = 0; i < dataBytes.length; i += chunkSize) {
+        const chunk = dataBytes.slice(i, i + chunkSize);
         const chunkHex = toHex(chunk);
         const sizeTotal = chunk.length + 1;
         const sizeHex = sizeTotal.toString(16).padStart(4, "0");

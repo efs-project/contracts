@@ -26,7 +26,7 @@ import { MarkdownEditor } from "~~/components/markdown/MarkdownEditor";
 import { useDeployedContractInfo } from "~~/hooks/scaffold-eth";
 import { useTargetNetwork } from "~~/hooks/scaffold-eth/useTargetNetwork";
 import { applySystemTag, createWalletClientAttest } from "~~/lib/efs/applySystemTag";
-import { CHUNK_SIZE } from "~~/lib/efs/sstore2";
+import { gasPolicyFor } from "~~/lib/efs/gasPolicy";
 import { uploadOnchainFile } from "~~/lib/efs/uploadOnchainFile";
 import { useBackgroundOps } from "~~/services/store/backgroundOps";
 import { EDGE_RESOLVER_ABI, getEdgeResolverAddress } from "~~/utils/efs/edgeResolver";
@@ -179,9 +179,15 @@ export const OverviewEditorModal = (props: OverviewEditorModalProps) => {
   // Honest popup estimate: the ~11 attestations collapse to ~4 `multiAttest`
   // popups plus the system TAG. Small markdown can store inline when
   // /transports/data is seeded; older chains fall back inside the upload seam.
-  const inlineEligible = encodedBytes > 0 && encodedBytes <= 4096;
-  const fallbackStorageTxs = 1 + Math.max(1, Math.ceil(encodedBytes / CHUNK_SIZE));
-  const estTxs = inlineEligible ? `~5-${5 + fallbackStorageTxs}` : `~${5 + fallbackStorageTxs}`;
+  // On a chain with a gas ceiling (lib/efs/gasPolicy.ts) the content layer and the
+  // PIN layer each go out as two transactions, so two more popups.
+  const { chunkSize, inlineMaxBytes, maxTxGas } = gasPolicyFor(targetNetwork.id);
+  const inlineEligible = encodedBytes > 0 && encodedBytes <= inlineMaxBytes;
+  const fallbackStorageTxs = 1 + Math.max(1, Math.ceil(encodedBytes / chunkSize));
+  const attestTxs = maxTxGas === undefined ? 5 : 7;
+  const estTxs = inlineEligible
+    ? `~${attestTxs}-${attestTxs + fallbackStorageTxs}`
+    : `~${attestTxs + fallbackStorageTxs}`;
   const storageCopy = inlineEligible
     ? "small saves inline when /transports/data is seeded; fallback storage adds one manager plus one chunk transaction"
     : "storage adds one manager plus one transaction per content chunk";
