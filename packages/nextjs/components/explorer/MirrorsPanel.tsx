@@ -7,7 +7,7 @@ import { useAccount, usePublicClient, useWalletClient } from "wagmi";
 import { ArrowUpTrayIcon, LinkIcon, PlusIcon, TrashIcon } from "@heroicons/react/24/outline";
 import { useDeployedContractInfo, useScaffoldReadContract, useScaffoldWriteContract } from "~~/hooks/scaffold-eth";
 import { useTargetNetwork } from "~~/hooks/scaffold-eth/useTargetNetwork";
-import { CHUNK_SIZE, MAX_CHUNKS, MAX_ONCHAIN_SIZE } from "~~/lib/efs/sstore2";
+import { CHUNK_SIZE, MAX_CHUNKS, MAX_ONCHAIN_SIZE, deployedAddress } from "~~/lib/efs/sstore2";
 import { EDGE_RESOLVER_ABI } from "~~/utils/efs/edgeResolver";
 import { clearFetchFileContentCache } from "~~/utils/efs/fetchFileContent";
 import { mirrorDisplay, mirrorWriteProblem, swarmGatewayUrl } from "~~/utils/efs/swarmDownload";
@@ -390,8 +390,7 @@ export const MirrorsPanel = ({
           chain: targetNetwork,
         });
         const chunkReceipt = await publicClient.waitForTransactionReceipt({ hash });
-        if (!chunkReceipt.contractAddress) throw new Error("Chunk deployment failed");
-        chunkAddresses.push(chunkReceipt.contractAddress);
+        chunkAddresses.push(deployedAddress(chunkReceipt, `Chunk ${chunkAddresses.length + 1} of ${totalChunks}`));
         notification.info(`Deployed chunk ${chunkAddresses.length} of ${totalChunks}...`);
       }
 
@@ -407,9 +406,9 @@ export const MirrorsPanel = ({
         chain: targetNetwork,
       });
       const managerReceipt = await publicClient.waitForTransactionReceipt({ hash: managerHash });
-      if (!managerReceipt.contractAddress) throw new Error("Manager deployment failed");
+      const managerAddress = deployedAddress(managerReceipt, "Chunk manager");
 
-      const mirrorUri = `web3://${managerReceipt.contractAddress}:${targetNetwork.id}`;
+      const mirrorUri = `web3://${managerAddress}:${targetNetwork.id}`;
       const submitted = await createMirrorAttestation("onchain", mirrorUri);
       if (!submitted) return;
 
