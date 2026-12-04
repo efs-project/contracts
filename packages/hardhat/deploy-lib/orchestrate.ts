@@ -134,7 +134,7 @@ export function eoaCeremonyAllowed(chainId: number): boolean {
 // ar:// → "arweave" are the two where the anchor name differs from the URI scheme; the other ten match
 // the scheme token. Fresh deploys seed these 12 defaults so common transports resolve out of the box.
 // `data` (ADR-0063) lets small files store INLINE as an RFC-2397 `data:` URI mirror (zero storage deploys).
-const BOOTSTRAP_SCAFFOLDING: { name: string; parentIndex: number }[] = [
+export const BOOTSTRAP_SCAFFOLDING: { name: string; parentIndex: number }[] = [
   { name: "root", parentIndex: -1 }, // 0
   { name: "tags", parentIndex: 0 }, // 1 → root
   { name: "transports", parentIndex: 0 }, // 2 → root
