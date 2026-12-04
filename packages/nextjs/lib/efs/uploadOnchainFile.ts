@@ -760,9 +760,9 @@ export async function uploadOnchainFile(args: UploadOnchainFileArgs): Promise<Up
       chunkBytecodes.push(`0x61${sizeHex}80600a3d393df300${chunkHex.slice(2)}` as `0x${string}`);
     }
     // On a chain with a gas ceiling every chunk is estimated BEFORE the first one is
-    // sent, so a chunk that cannot be estimated, or needs more than 2^24, stops the
-    // upload with nothing deployed. Elsewhere no estimate is made and the wallet
-    // picks each limit.
+    // sent, so a chunk that cannot be estimated, or needs more than 15,978,300 (5%
+    // headroom under 2^24), stops the upload with nothing deployed. Elsewhere no
+    // estimate is made and the wallet picks each limit.
     const chunkGas: (bigint | undefined)[] = [];
     for (const [i, bytecode] of chunkBytecodes.entries()) {
       checkCancelled();

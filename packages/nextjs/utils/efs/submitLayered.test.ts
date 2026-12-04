@@ -656,25 +656,39 @@ test("submitLayered estimates as the account that will send", async () => {
   assert.ok(fake.estimateAccounts.every(a => a === ACCOUNT));
 });
 
-test("submitLayered sends a single attestation between the ceiling and 2^24, at 2^24", async () => {
-  const fake = makeGasCtx(16_000_000n);
-  await submitLayered([plan({ ref: "big", layer: 1, schema: SCHEMA_A })], gasCtx(fake, { maxTxGas: 15_000_000n }));
-  assert.deepEqual(fake.sizes(), [1]);
-  assert.equal(fake.writes[0].gas, MAX_TX_GAS_LIMIT);
+test("submitLayered sends a single attestation between the split target and 15,978,300, at 2^24", async () => {
+  for (const estimate of [15_500_000n, 15_978_300n]) {
+    const fake = makeGasCtx(estimate);
+    await submitLayered([plan({ ref: "big", layer: 1, schema: SCHEMA_A })], gasCtx(fake, { maxTxGas: 15_000_000n }));
+    assert.deepEqual(fake.sizes(), [1]);
+    assert.equal(fake.writes[0].gas, MAX_TX_GAS_LIMIT);
+  }
 });
 
-test("submitLayered refuses a single attestation above 2^24 without sending it", async () => {
-  const fake = makeGasCtx(20_000_000n);
-  await assert.rejects(
-    submitLayered([plan({ ref: "huge", layer: 1, schema: SCHEMA_A })], gasCtx(fake, { maxTxGas: 15_000_000n })),
-    (e: unknown) =>
-      e instanceof LayeredWriteError &&
-      e.txHash === undefined &&
-      /layer 1 was not sent \(one attestation needs about 20000000 gas, more than a wallet can send in one transaction: 16777216\)/.test(
-        e.message,
-      ),
+test("submitLayered refuses a single attestation above 15,978,300 (5% headroom under 2^24) without sending it", async () => {
+  for (const estimate of [15_978_301n, 20_000_000n]) {
+    const fake = makeGasCtx(estimate);
+    await assert.rejects(
+      submitLayered([plan({ ref: "huge", layer: 1, schema: SCHEMA_A })], gasCtx(fake, { maxTxGas: 15_000_000n })),
+      (e: unknown) =>
+        e instanceof LayeredWriteError &&
+        e.txHash === undefined &&
+        e.message ===
+          `submitLayered: layer 1 was not sent (attestation 'huge' alone needs about ${estimate} gas, more than can ` +
+            "be sent safely in one transaction: at most 15,978,300 leaves 5% headroom under 2^24. One attestation " +
+            "cannot be split).",
+    );
+    assert.equal(fake.writes.length, 0);
+  }
+});
+
+test("submitLayered splits a batch over the headroom cap even when a chain's split target is higher", async () => {
+  const fake = makeGasCtx(8_000_000n);
+  await submitLayered(
+    ["a", "b"].map(ref => plan({ ref, layer: 1, schema: SCHEMA_A })),
+    gasCtx(fake, { maxTxGas: 16_000_000n }), // 16M is over 15,978,300
   );
-  assert.equal(fake.writes.length, 0);
+  assert.deepEqual(fake.sizes(), [1, 1]);
 });
 
 test("submitLayered stops, without sending or splitting, when the node names a revert reason", async () => {

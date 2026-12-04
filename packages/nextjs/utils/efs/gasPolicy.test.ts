@@ -27,9 +27,11 @@ registerHooks({
 
 const {
   DEFAULT_GAS_POLICY,
+  MAX_POLICY_ESTIMATE,
   MAX_TX_GAS_LIMIT,
   classifyEstimateError,
   estimateWithRetry,
+  fitsOneTransaction,
   gasPolicyFor,
   maxOnchainBytes,
   mirrorUriGasProblem,
@@ -106,6 +108,18 @@ test("policyGasLimit is the estimate + 20%, never above 2^24", () => {
   assert.equal(policyGasLimit(16_000_000n), TX_GAS_CAP);
 });
 
+test("a single transaction keeps 5% headroom under 2^24: estimates up to 15,978,300 (the v1 SDK's vectors)", () => {
+  assert.equal(MAX_POLICY_ESTIMATE, 15_978_300n);
+  assert.ok(MAX_POLICY_ESTIMATE * 21n <= TX_GAS_CAP * 20n);
+  assert.ok((MAX_POLICY_ESTIMATE + 1n) * 21n > TX_GAS_CAP * 20n);
+  assert.equal(fitsOneTransaction(15_978_300n), true);
+  assert.equal(fitsOneTransaction(15_978_301n), false);
+  assert.equal(policyGasLimit(15_978_300n), TX_GAS_CAP); // sent with gas 16,777,216
+  // Every Sepolia split target and fixed-size deploy is inside it.
+  assert.ok(fitsOneTransaction(gasPolicyFor(11155111).maxTxGas!));
+  assert.ok(fitsOneTransaction(14_864_195n)); // a 9,400-byte chunk with nonzero bytes
+});
+
 const revertedWith = (data: `0x${string}`) =>
   new ContractFunctionExecutionError(
     new ContractFunctionRevertedError({ abi: [], data, functionName: "multiAttest", message: "execution reverted" }),
@@ -179,9 +193,11 @@ test("policyGasFor: no estimate without a ceiling; under one, the padded limit o
   assert.equal(await policyGasFor({ policy: sepolia, what: "x", estimate: estimate(10_000_000n) }), 12_000_000n);
   // A 9,400-byte chunk with nonzero bytes (measured 14,864,195) goes out at exactly 2^24.
   assert.equal(await policyGasFor({ policy: sepolia, what: "x", estimate: estimate(14_864_195n) }), TX_GAS_CAP);
+  // The headroom boundary: 15,978,300 is sent at 2^24, one more is refused.
+  assert.equal(await policyGasFor({ policy: sepolia, what: "x", estimate: estimate(15_978_300n) }), TX_GAS_CAP);
   await assert.rejects(
-    policyGasFor({ policy: sepolia, what: "The chunk manager", estimate: estimate(TX_GAS_CAP + 1n) }),
-    /^GasRefusal: The chunk manager was not sent: it needs about 16777217 gas, more than a wallet can send in one transaction \(16777216\)\.$/,
+    policyGasFor({ policy: sepolia, what: "The chunk manager", estimate: estimate(15_978_301n) }),
+    /^GasRefusal: The chunk manager was not sent: it needs about 15978301 gas, more than can be sent safely in one transaction: at most 15,978,300 leaves 5% headroom under 2\^24\.$/,
   );
   await assert.rejects(
     policyGasFor({

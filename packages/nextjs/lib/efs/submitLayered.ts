@@ -58,16 +58,18 @@
  *     attestations is halved too;
  *   - it stops, sending nothing more, when the node names a revert reason, when the
  *     account cannot pay, when a single attestation cannot be estimated, or when a
- *     single attestation needs more than 2^24 (a single one between `maxTxGas` and
- *     2^24 is sent: it cannot be split and a wallet can still send it).
+ *     single attestation is estimated above `MAX_POLICY_ESTIMATE` (15,978,300, which
+ *     keeps 5% headroom under 2^24). A single one between `maxTxGas` and that is sent:
+ *     it cannot be split, and its limit still has room for drift.
  * Parts of a layer never depend on each other, so the split changes no UID
  * threading; it does add a partial-write boundary inside the layer.
  */
 import {
-  MAX_TX_GAS_LIMIT,
+  HEADROOM_REFUSAL,
   classifyEstimateError,
   describeEstimateFailure,
   estimateWithRetry,
+  fitsOneTransaction,
   policyGasLimit,
 } from "./gasPolicy";
 import { decodeEventLog, encodeAbiParameters, parseAbiItem, parseEventLogs } from "viem";
@@ -385,17 +387,17 @@ export async function submitLayered(
             `submitLayered: ${label} was not sent (${describeEstimateFailure(failure)}).`,
           );
         }
-        if (estimate > ctx.maxTxGas && part.length > 1) {
+        if ((estimate > ctx.maxTxGas || !fitsOneTransaction(estimate)) && part.length > 1) {
           halve();
           continue;
         }
-        if (estimate > MAX_TX_GAS_LIMIT) {
-          // One attestation cannot be split. Sending it would only fail later, in the
-          // wallet or on chain, with a less useful message.
+        if (!fitsOneTransaction(estimate)) {
+          // One attestation cannot be split, and with under 5% headroom drift between the
+          // estimate and inclusion could run it out of gas on chain, mined and paid for.
           throw new LayeredWriteError(
             layer,
             new Map(resolved),
-            `submitLayered: ${label} was not sent (one attestation needs about ${estimate} gas, more than a wallet can send in one transaction: ${MAX_TX_GAS_LIMIT}).`,
+            `submitLayered: ${label} was not sent (attestation '${part[0].ref}' alone needs about ${estimate} gas, ${HEADROOM_REFUSAL}. One attestation cannot be split).`,
           );
         }
         gas = policyGasLimit(estimate);

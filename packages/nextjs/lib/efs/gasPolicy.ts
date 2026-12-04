@@ -13,8 +13,9 @@
  * every upload transaction is estimated first and sent with an explicit gas limit
  * of the estimate + 20%, never above 2^24 (`policyGasLimit`), so a wallet does not
  * pad the limit past what it will send. A `multiAttest` estimated above `maxTxGas`
- * is split; a contract deploy or a single attestation estimated above 2^24 is
- * refused before it is sent.
+ * is split; a contract deploy or a single attestation estimated above
+ * `MAX_POLICY_ESTIMATE` (15,978,300, which keeps 5% headroom under 2^24) is refused
+ * before it is sent.
  *
  * The numbers are measured on live Sepolia (read-only, 2026-12-04):
  *   - 9,400-byte chunk deploy: 14.86M gas with nonzero bytes (14.75M zero-filled;
@@ -120,6 +121,25 @@ export function mirrorUriGasProblem(uri: string, policy: ChainGasPolicy): string
 export const MAX_TX_GAS_LIMIT = 16_777_216n;
 
 /**
+ * The largest estimate a single transaction may have under a gas policy: est × 21 ≤ 2^24 × 20,
+ * so its limit keeps at least 5% headroom over the estimate. Above it, `policyGasLimit` would
+ * leave so little room that drift between estimate and inclusion runs the transaction out of
+ * gas, a revert that is mined and paid for. A batch of several over it is split; a single
+ * attestation or a deploy over it is refused with nothing sent. The same rule and figure as
+ * the v1 SDK's `MAX_POLICY_ESTIMATE`.
+ */
+export const MAX_POLICY_ESTIMATE = 15_978_300n;
+
+/** Whether a transaction with this estimate may be sent at all under a gas policy. */
+export function fitsOneTransaction(estimate: bigint): boolean {
+  return estimate * 21n <= MAX_TX_GAS_LIMIT * 20n;
+}
+
+/** The shared wording for a refusal over `MAX_POLICY_ESTIMATE` (the v1 SDK uses the same). */
+export const HEADROOM_REFUSAL =
+  "more than can be sent safely in one transaction: at most 15,978,300 leaves 5% headroom under 2^24";
+
+/**
  * The explicit gas limit sent with a transaction on a chain with a gas policy: the
  * estimate + 20% for drift between estimate and inclusion, never above 2^24. Sent
  * because a wallet left to estimate pads on its own terms, which can turn a 15M
@@ -210,7 +230,7 @@ export class GasRefusal extends Error {
  * Without `maxTxGas` on the chain: undefined, and no estimate is made (the wallet
  * picks the limit, as before). With it: the estimate's `policyGasLimit`. Throws a
  * `GasRefusal`, before anything is sent, if the estimate fails (never a blind 2^24
- * send) or is above 2^24. `what` names the transaction in that error, e.g. "Chunk 3 of 5".
+ * send) or is above `MAX_POLICY_ESTIMATE`. `what` names the transaction in that error, e.g. "Chunk 3 of 5".
  */
 export async function policyGasFor(args: {
   policy: ChainGasPolicy;
@@ -226,10 +246,8 @@ export async function policyGasFor(args: {
   } catch (cause) {
     throw new GasRefusal(`${what} was not sent (${describeEstimateFailure(cause)}).`);
   }
-  if (gas > MAX_TX_GAS_LIMIT) {
-    throw new GasRefusal(
-      `${what} was not sent: it needs about ${gas} gas, more than a wallet can send in one transaction (${MAX_TX_GAS_LIMIT}).`,
-    );
+  if (!fitsOneTransaction(gas)) {
+    throw new GasRefusal(`${what} was not sent: it needs about ${gas} gas, ${HEADROOM_REFUSAL}.`);
   }
   return policyGasLimit(gas);
 }
