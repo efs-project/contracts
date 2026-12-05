@@ -1,5 +1,6 @@
 import * as chains from "viem/chains";
-// Import the chain-id constant directly from the file (not the barrel) to avoid an import cycle.
+// Import these directly from their files (not the barrel) to avoid an import cycle.
+import { HUMANODE_MAINNET_CHAIN_ID, HUMANODE_TESTNET5_CHAIN_ID } from "~~/utils/scaffold-eth/humanode";
 import { DEVNET_CHAIN_ID } from "~~/utils/scaffold-eth/networkLabel";
 
 export type ScaffoldConfig = {
@@ -108,6 +109,33 @@ const efsDevnetChain: chains.Chain = {
   testnet: true,
 };
 
+// Humanode: Testnet 5 (14853) and mainnet (5234), offered only when NEXT_PUBLIC_ENABLE_HUMANODE=true.
+// EFS isn't deployed on either yet, so the flag stays off in every published build until it is.
+// Name, currency and RPCs are the ethereum-lists chain registry's (eip155-14853 / eip155-5234);
+// NEXT_PUBLIC_HUMANODE_TESTNET5_RPC_URL / NEXT_PUBLIC_HUMANODE_RPC_URL point them elsewhere, such as
+// the local rehearsal chain (packages/hardhat: `yarn chain:humanode-local`). Every write on them bids
+// the latest block's base fee with no tip (utils/scaffold-eth/humanode.ts).
+export const HUMANODE_ENABLED = process.env.NEXT_PUBLIC_ENABLE_HUMANODE === "true";
+const HUMANODE_TESTNET5_RPC_URL =
+  (process.env.NEXT_PUBLIC_HUMANODE_TESTNET5_RPC_URL ?? "").trim() ||
+  "https://explorer-rpc-http.testnet5.stages.humanode.io";
+const HUMANODE_RPC_URL =
+  (process.env.NEXT_PUBLIC_HUMANODE_RPC_URL ?? "").trim() || "https://explorer-rpc-http.mainnet.stages.humanode.io";
+const humanodeNativeCurrency = { name: "eHMND", symbol: "eHMND", decimals: 18 } as const;
+const humanodeTestnet5Chain: chains.Chain = {
+  id: HUMANODE_TESTNET5_CHAIN_ID,
+  name: "Humanode Testnet 5",
+  nativeCurrency: humanodeNativeCurrency,
+  rpcUrls: { default: { http: [HUMANODE_TESTNET5_RPC_URL] } },
+  testnet: true,
+};
+const humanodeChain: chains.Chain = {
+  id: HUMANODE_MAINNET_CHAIN_ID,
+  name: "Humanode",
+  nativeCurrency: humanodeNativeCurrency,
+  rpcUrls: { default: { http: [HUMANODE_RPC_URL] } },
+};
+
 // Which network the UI defaults to (the chain reads run on before any wallet connects, and
 // the network the store starts on — `targetNetworks[0]`). The SWITCHER's display order is
 // independent of this (it sorts Sepolia → Devnet → Local; see NetworkSwitcher).
@@ -137,9 +165,11 @@ if ((TARGET_CHAIN === "devnet" || TARGET_CHAIN === "26001993") && !ALLOW_DEVNET_
   );
 }
 
-// Available networks: Sepolia + Devnet always; Local only when a node is around.
+// Available networks: Sepolia + Devnet always; Local only when a node is around; Humanode only
+// behind its flag. Humanode is never the default network.
 const available: chains.Chain[] = [sepoliaChain, efsDevnetChain];
 if (LOCAL_AVAILABLE) available.push(hardhatChain);
+if (HUMANODE_ENABLED) available.push(humanodeTestnet5Chain, humanodeChain);
 
 // Resolve the default (first) network. Explicit overrides win except production Devnet defaults,
 // which require the allow flag above; otherwise dev → Local, deployed → Sepolia.

@@ -8,8 +8,8 @@ import {
   walletConnectWallet,
 } from "@rainbow-me/rainbowkit/wallets";
 import * as chains from "viem/chains";
+import scaffoldConfig, { HUMANODE_ENABLED } from "~~/scaffold.config";
 import { rainbowkitBurnerWallet } from "~~/services/web3/chainAwareBurnerWallet";
-import scaffoldConfig from "~~/scaffold.config";
 import {
   BURNER_WALLET_PK_STORAGE_KEY,
   FAUCET_URL,
@@ -20,6 +20,7 @@ import {
   shouldSeedHardhatBurner,
 } from "~~/utils/scaffold-eth";
 import { HARDHAT_ACCOUNTS } from "~~/utils/scaffold-eth/hardhatAccounts";
+import { pinConnectorFees } from "~~/utils/scaffold-eth/humanode";
 
 // Polyfill indexedDB for server-side build/prerendering
 if (typeof window === "undefined" && !global.indexedDB) {
@@ -130,18 +131,22 @@ const wallets = [
 ];
 
 /**
- * wagmi connectors for the wagmi context
+ * wagmi connectors for the wagmi context. With NEXT_PUBLIC_ENABLE_HUMANODE on, each one's provider
+ * pins Humanode fees (utils/scaffold-eth/humanode.ts); with it off they are RainbowKit's as-is.
  */
-export const wagmiConnectors = connectorsForWallets(
-  [
-    {
-      groupName: "Supported Wallets",
-      wallets,
-    },
-  ],
+export const wagmiConnectors = pinConnectorFees(
+  connectorsForWallets(
+    [
+      {
+        groupName: "Supported Wallets",
+        wallets,
+      },
+    ],
 
-  {
-    appName: "scaffold-eth-2",
-    projectId: scaffoldConfig.walletConnectProjectId,
-  },
+    {
+      appName: "scaffold-eth-2",
+      projectId: scaffoldConfig.walletConnectProjectId,
+    },
+  ),
+  HUMANODE_ENABLED,
 );

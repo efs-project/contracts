@@ -26,6 +26,7 @@ import {
   classifyTopLevelSegment,
   defaultLensesForContainer,
 } from "~~/utils/efs/containers";
+import { hasEfsDeployment } from "~~/utils/efs/efsDeployment";
 import { classifyPathChange } from "~~/utils/efs/explorerPath";
 import { clearFetchFileContentCache } from "~~/utils/efs/fetchFileContent";
 import { formatHashRoute, pushHashRoute, replaceHashRoute } from "~~/utils/efs/hashRoute";
@@ -717,6 +718,20 @@ export default function ExplorerClient() {
   }
   if (route && (routeChain.kind === "unsupported" || routeChain.kind === "wallet-elsewhere")) {
     return <RouteChainNotice status={routeChain} route={route} />;
+  }
+
+  // A network offered before EFS exists on it (Humanode, behind NEXT_PUBLIC_ENABLE_HUMANODE): say so
+  // at once, instead of waiting on reads that can never answer and then calling the RPC unreachable.
+  if (!hasEfsDeployment(deployedContracts, targetNetwork.id)) {
+    return (
+      <div className="flex flex-col items-center gap-3 py-16 px-4 text-center">
+        <div className="text-2xl">EFS isn&apos;t deployed on this network yet</div>
+        <p className="opacity-70 max-w-md text-sm">
+          There are no EFS contracts on {networkLabel(targetNetwork)}, so there is nothing to browse or write here.
+          Switch network at the top-right.
+        </p>
+      </div>
+    );
   }
 
   if (

@@ -45,3 +45,10 @@ test("registryChainName: names for chains a link might name", () => {
   assert.equal(registryChainName(1), "Ethereum Mainnet");
   assert.equal(registryChainName(42), undefined);
 });
+
+test("Humanode's registry short names name its two chains", () => {
+  assert.deepEqual(resolveRouteChain("hmnd"), { kind: "id", chainId: 5234 });
+  assert.deepEqual(resolveRouteChain("hmnd-t5"), { kind: "id", chainId: 14853 });
+  assert.deepEqual(resolveRouteChain("HMND-T5"), { kind: "id", chainId: 14853 });
+  assert.equal(registryChainName(14853), "Humanode Testnet 5 Israfel");
+});
