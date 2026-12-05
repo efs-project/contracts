@@ -15,11 +15,15 @@
 export const CHAIN_SHORT_NAMES: Readonly<Record<string, number>> = Object.freeze({
   eth: 1,
   sep: 11155111,
+  hmnd: 5234,
+  "hmnd-t5": 14853,
 });
 
 const REGISTRY_NAMES: Readonly<Record<number, string>> = Object.freeze({
   1: "Ethereum Mainnet",
   11155111: "Ethereum Sepolia",
+  5234: "Humanode Mainnet",
+  14853: "Humanode Testnet 5 Israfel",
 });
 
 export type RouteChain = { kind: "default" } | { kind: "id"; chainId: number } | { kind: "unknown"; token: string };
