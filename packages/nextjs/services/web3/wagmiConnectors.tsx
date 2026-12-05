@@ -8,8 +8,7 @@ import {
   walletConnectWallet,
 } from "@rainbow-me/rainbowkit/wallets";
 import * as chains from "viem/chains";
-import type { CreateConnectorFn } from "wagmi";
-import scaffoldConfig from "~~/scaffold.config";
+import scaffoldConfig, { HUMANODE_ENABLED } from "~~/scaffold.config";
 import { rainbowkitBurnerWallet } from "~~/services/web3/chainAwareBurnerWallet";
 import {
   BURNER_WALLET_PK_STORAGE_KEY,
@@ -21,7 +20,7 @@ import {
   shouldSeedHardhatBurner,
 } from "~~/utils/scaffold-eth";
 import { HARDHAT_ACCOUNTS } from "~~/utils/scaffold-eth/hardhatAccounts";
-import { withHumanodeFeePin } from "~~/utils/scaffold-eth/humanode";
+import { pinConnectorFees } from "~~/utils/scaffold-eth/humanode";
 
 // Polyfill indexedDB for server-side build/prerendering
 if (typeof window === "undefined" && !global.indexedDB) {
@@ -132,35 +131,22 @@ const wallets = [
 ];
 
 /**
- * Every connector hands wagmi a provider wrapped by `withHumanodeFeePin`, so each wallet write
- * on a Humanode chain bids the latest block's base fee with no tip. This is the one place that
- * rule is applied; see utils/scaffold-eth/humanode.ts for why every write passes through it.
+ * wagmi connectors for the wagmi context. With NEXT_PUBLIC_ENABLE_HUMANODE on, each one's provider
+ * pins Humanode fees (utils/scaffold-eth/humanode.ts); with it off they are RainbowKit's as-is.
  */
-const withPinnedFees =
-  (createConnectorFn: CreateConnectorFn): CreateConnectorFn =>
-  config => {
-    const connector = createConnectorFn(config);
-    return {
-      ...connector,
-      async getProvider(parameters) {
-        return withHumanodeFeePin(await connector.getProvider.call(this, parameters));
+export const wagmiConnectors = pinConnectorFees(
+  connectorsForWallets(
+    [
+      {
+        groupName: "Supported Wallets",
+        wallets,
       },
-    };
-  };
+    ],
 
-/**
- * wagmi connectors for the wagmi context
- */
-export const wagmiConnectors = connectorsForWallets(
-  [
     {
-      groupName: "Supported Wallets",
-      wallets,
+      appName: "scaffold-eth-2",
+      projectId: scaffoldConfig.walletConnectProjectId,
     },
-  ],
-
-  {
-    appName: "scaffold-eth-2",
-    projectId: scaffoldConfig.walletConnectProjectId,
-  },
-).map(withPinnedFees);
+  ),
+  HUMANODE_ENABLED,
+);

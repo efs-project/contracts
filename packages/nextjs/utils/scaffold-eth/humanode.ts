@@ -67,14 +67,16 @@ async function transactionChainId(request: Eip1193Request, transaction: Record<s
   return isHex(chainId) ? hexToNumber(chainId) : undefined;
 }
 
+/** The send methods a wallet client may use; viem falls back to `wallet_sendTransaction`. */
+const SEND_METHODS = new Set(["eth_sendTransaction", "wallet_sendTransaction"]);
+
 /**
- * Wraps a wallet's EIP-1193 provider so that every `eth_sendTransaction` on a Humanode chain bids
+ * Wraps a wallet's EIP-1193 provider so that every send on a Humanode chain bids
  * `humanodeFeeFields`. Other methods and other chains pass through untouched.
  *
- * wagmiConnectors.tsx applies this to every connector's `getProvider`, and every wallet write in
- * the app (wagmi's writeContract, the wallet client's sendTransaction / writeContract, and the
- * burner) reaches the wallet through that provider. The only writes that don't are the faucet
- * top-ups, which run on the local fork and the devnet only (`isFundableForkChainId`).
+ * The wrapper is a Proxy over an empty object that forwards to the real provider, never a Proxy
+ * over the provider itself: a frozen provider (or one whose `request` can't be redefined) would
+ * make a Proxy over it throw on every read of `request`.
  */
 export function withHumanodeFeePin<TProvider>(provider: TProvider): TProvider {
   if (!isRecord(provider) || typeof provider.request !== "function") return provider;
@@ -85,7 +87,7 @@ export function withHumanodeFeePin<TProvider>(provider: TProvider): TProvider {
   const forward: Eip1193Request = args => target.request(args);
   const request: Eip1193Request = async args => {
     const params = args.params;
-    if (args.method !== "eth_sendTransaction" || !Array.isArray(params) || !isRecord(params[0])) {
+    if (!SEND_METHODS.has(args.method) || !Array.isArray(params) || !isRecord(params[0])) {
       return forward(args);
     }
     const transaction = params[0];
@@ -98,15 +100,60 @@ export function withHumanodeFeePin<TProvider>(provider: TProvider): TProvider {
   // Methods are bound to the real provider (some keep private state), once each, so that
   // `provider.on === provider.on` still holds for code that compares them.
   const bound = new WeakMap<object, unknown>();
-  const pinned = new Proxy(target, {
-    get(object, property) {
-      if (property === "request") return request;
-      const value = Reflect.get(object, property, object);
-      if (typeof value !== "function") return value;
-      if (!bound.has(value)) bound.set(value, value.bind(object));
-      return bound.get(value);
+  const pinned = new Proxy(
+    {},
+    {
+      get(_shadow, property) {
+        if (property === "request") return request;
+        const value = Reflect.get(target, property, target);
+        if (typeof value !== "function") return value;
+        if (!bound.has(value)) bound.set(value, value.bind(target));
+        return bound.get(value);
+      },
+      has: (_shadow, property) => Reflect.has(target, property),
+      set: (_shadow, property, value) => Reflect.set(target, property, value, target),
     },
-  });
+  );
   pinnedProviders.set(provider, pinned);
   return pinned as TProvider;
+}
+
+type ConnectorLike = { getProvider(parameters?: { chainId?: number }): Promise<unknown> };
+// wagmi's CreateConnectorFn, loosely: the config wagmi passes in is opaque here.
+type CreateConnectorLike = (config: any) => ConnectorLike;
+
+/**
+ * Hands wagmi each connector with its provider wrapped by `withHumanodeFeePin`, when Humanode is
+ * enabled; otherwise the connectors are returned as they are.
+ *
+ * Every wallet write in the app (wagmi's writeContract, the wallet client's sendTransaction /
+ * writeContract, the burner) reaches the wallet through `connector.getProvider()`. Two other routes
+ * exist, and both are closed when Humanode is on:
+ *   - wagmi also builds its own connectors for the wallets a browser announces (EIP-6963), which
+ *     would skip this wrapping. `multiInjectedProviderDiscovery(enabled)` turns that off, so
+ *     MetaMask and the rest connect through RainbowKit's wrapped connectors instead.
+ *   - the faucet top-ups build their own clients, but run only on the local fork and the devnet.
+ */
+export function pinConnectorFees<TCreate extends CreateConnectorLike>(
+  connectors: readonly TCreate[],
+  enabled: boolean,
+): TCreate[] {
+  if (!enabled) return [...connectors];
+  return connectors.map(
+    createConnector =>
+      ((config: Parameters<TCreate>[0]) => {
+        const connector = createConnector(config);
+        return {
+          ...connector,
+          async getProvider(this: unknown, parameters?: { chainId?: number }) {
+            return withHumanodeFeePin(await connector.getProvider.call(this, parameters));
+          },
+        };
+      }) as TCreate,
+  );
+}
+
+/** wagmi's EIP-6963 wallet discovery: off when Humanode is enabled (see `pinConnectorFees`). */
+export function multiInjectedProviderDiscovery(humanodeEnabled: boolean): boolean {
+  return !humanodeEnabled;
 }

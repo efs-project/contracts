@@ -2,8 +2,9 @@ import { wagmiConnectors } from "./wagmiConnectors";
 import { Chain, createClient, fallback, http } from "viem";
 import { hardhat, mainnet } from "viem/chains";
 import { createConfig } from "wagmi";
-import scaffoldConfig from "~~/scaffold.config";
+import scaffoldConfig, { HUMANODE_ENABLED } from "~~/scaffold.config";
 import { createPageLoadWalletTracker, getPreferredRpcUrls } from "~~/utils/scaffold-eth";
+import { multiInjectedProviderDiscovery } from "~~/utils/scaffold-eth/humanode";
 
 const { targetNetworks } = scaffoldConfig;
 
@@ -15,6 +16,9 @@ export const enabledChains = targetNetworks.find((network: Chain) => network.id 
 export const wagmiConfig = createConfig({
   chains: enabledChains,
   connectors: wagmiConnectors,
+  // With Humanode on, wallets connect only through RainbowKit's connectors, whose providers pin
+  // Humanode fees; wagmi's own EIP-6963 connectors would skip that (utils/scaffold-eth/humanode.ts).
+  multiInjectedProviderDiscovery: multiInjectedProviderDiscovery(HUMANODE_ENABLED),
   ssr: true,
   client({ chain }) {
     // Same endpoint order as the burner wallet's writes (explicit NEXT_PUBLIC_*_RPC_URL

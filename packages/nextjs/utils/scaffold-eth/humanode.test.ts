@@ -43,7 +43,8 @@ const node = createServer((req, res) => {
       eth_chainId: "0x3a05",
       eth_getTransactionCount: "0x0",
       eth_estimateGas: "0x5208",
-      eth_maxPriorityFeePerGas: "0x0",
+      // A nonzero tip quote, so a pin that dropped the tip would show in the signed transaction.
+      eth_maxPriorityFeePerGas: "0x3b9aca00",
       eth_gasPrice: `0x${BASE_FEE.toString(16)}`,
       eth_getBlockByNumber: { number: "0x10", baseFeePerGas: `0x${BASE_FEE.toString(16)}` },
     };
@@ -59,9 +60,15 @@ after(() => node.close());
 process.env.NEXT_PUBLIC_ENABLE_HUMANODE = "true";
 process.env.NEXT_PUBLIC_HUMANODE_TESTNET5_RPC_URL = `http://127.0.0.1:${(node.address() as AddressInfo).port}`;
 
-const { HumanodeFeePinError, humanodeFeeFields, isHumanodeChainId, pinHumanodeFees, withHumanodeFeePin } = await import(
-  "./humanode.ts"
-);
+const {
+  HumanodeFeePinError,
+  humanodeFeeFields,
+  isHumanodeChainId,
+  multiInjectedProviderDiscovery,
+  pinConnectorFees,
+  pinHumanodeFees,
+  withHumanodeFeePin,
+} = await import("./humanode.ts");
 const { default: scaffoldConfig } = await import("../../scaffold.config.ts");
 const { chainAwareBurner } = await import("../../services/web3/chainAwareBurnerWallet.ts");
 const { createWalletClient, custom, parseTransaction } = await import("viem");
@@ -82,7 +89,9 @@ function walletProvider(chainId: number, block: unknown = { baseFeePerGas: BASE_
       if (call.method === "eth_chainId") return `0x${chainId.toString(16)}`;
       if (call.method === "eth_accounts" || call.method === "eth_requestAccounts") return [FROM];
       if (call.method === "eth_getBlockByNumber") return block;
-      if (call.method === "eth_sendTransaction") return `0x${"cd".repeat(32)}`;
+      if (call.method === "eth_sendTransaction" || call.method === "wallet_sendTransaction") {
+        return `0x${"cd".repeat(32)}`;
+      }
       throw new Error(`unexpected ${call.method}`);
     },
   };
@@ -205,12 +214,14 @@ test("the burner signs a Humanode transaction at the pinned fees (real HTTP node
   assert.equal(pinned.type, "eip1559");
   assert.equal(pinned.chainId, 14853);
   assert.equal(pinned.maxFeePerGas, BASE_FEE);
-  // A zero tip is RLP-encoded as empty bytes, which viem's parser leaves out of the result.
+  // A zero tip is RLP-encoded as empty bytes, which viem's parser leaves out of the result. The node
+  // quotes a 1 gwei tip, so a pin that lost the tip would sign 1 gwei here.
   assert.equal(pinned.maxPriorityFeePerGas ?? 0n, 0n);
 
-  // Without the pin, viem prices the burner's transaction itself: base fee × 1.2.
+  // Without the pin, viem prices the burner's transaction itself: base fee × 1.2 plus the quoted tip.
   const unpinned = await send(false);
-  assert.equal(unpinned.maxFeePerGas, (BASE_FEE * 12n) / 10n);
+  assert.equal(unpinned.maxPriorityFeePerGas, 10n ** 9n);
+  assert.equal(unpinned.maxFeePerGas, (BASE_FEE * 12n) / 10n + 10n ** 9n);
 });
 
 test("without the flag, the Explorer offers no Humanode network", async () => {
@@ -235,4 +246,138 @@ test("without the flag, the Explorer offers no Humanode network", async () => {
   assert.ok(ids.includes(11155111));
   assert.equal(ids.includes(14853), false);
   assert.equal(ids.includes(5234), false);
+});
+
+test("viem's wallet_sendTransaction fallback is pinned too", async () => {
+  const { provider, calls } = walletProvider(14853);
+  await withHumanodeFeePin(provider).request({
+    method: "wallet_sendTransaction",
+    params: [{ from: FROM, to: TO, gasPrice: "0x1" }],
+  });
+  const sent = (calls.find(call => call.method === "wallet_sendTransaction")?.params as Record<string, unknown>[])[0];
+  assert.equal(sent.maxFeePerGas, BASE_FEE_HEX);
+  assert.equal(sent.maxPriorityFeePerGas, "0x0");
+  assert.equal("gasPrice" in sent, false);
+});
+
+test("a transaction that names its chain is judged by that chain, not the wallet's", async () => {
+  const { provider, calls } = walletProvider(11155111);
+  await withHumanodeFeePin(provider).request({
+    method: "eth_sendTransaction",
+    params: [{ from: FROM, to: TO, chainId: "0x3a05" }],
+  });
+  assert.equal(sentTransaction(calls)?.maxFeePerGas, BASE_FEE_HEX);
+  assert.equal(
+    calls.some(call => call.method === "eth_chainId"),
+    false,
+  );
+});
+
+test("a frozen provider still works through the wrapper", async () => {
+  const { provider, calls } = walletProvider(14853);
+  const on = () => "listening";
+  const frozen = Object.freeze({ request: provider.request.bind(provider), on, isMetaMask: true });
+  const pinned = withHumanodeFeePin(frozen);
+  assert.equal(pinned.isMetaMask, true);
+  assert.equal(pinned.on(), "listening");
+  assert.equal(pinned.on, pinned.on, "methods keep one identity");
+  assert.equal("isMetaMask" in pinned, true);
+  const client = createWalletClient({ account: FROM, transport: custom(pinned) });
+  await client.sendTransaction({ chain: null, to: TO, value: 1n });
+  assert.equal(sentTransaction(calls)?.maxFeePerGas, BASE_FEE_HEX);
+});
+
+// A minimal wagmi connector over the wallet stand-in, to run the real wagmi createConfig.
+const { createConfig, createConnector, getConnectorClient } = await import("@wagmi/core");
+const { sendTransaction } = await import("viem/actions");
+function standInConnector(provider: { request(call: Call): Promise<unknown> }) {
+  return createConnector(() => ({
+    id: "stand-in",
+    name: "Stand-in wallet",
+    type: "stand-in",
+    async connect() {
+      return { accounts: [FROM], chainId: 14853 };
+    },
+    async disconnect() {},
+    async getAccounts() {
+      return [FROM];
+    },
+    async getChainId() {
+      return 14853;
+    },
+    async getProvider() {
+      return provider;
+    },
+    async isAuthorized() {
+      return true;
+    },
+    onAccountsChanged() {},
+    onChainChanged() {},
+    onDisconnect() {},
+  }));
+}
+
+test("with Humanode on, a wagmi config's connectors hand out the pinned provider", async () => {
+  const humanode = scaffoldConfig.targetNetworks.find(chain => chain.id === 14853)!;
+  const { provider, calls } = walletProvider(14853);
+  const config = createConfig({
+    chains: [humanode],
+    connectors: pinConnectorFees([standInConnector(provider)], true),
+    multiInjectedProviderDiscovery: multiInjectedProviderDiscovery(true),
+    transports: { [humanode.id]: custom(provider) },
+  });
+  const [connector] = config.connectors;
+  await connector.connect({ chainId: humanode.id });
+  config.setState(state => ({
+    ...state,
+    status: "connected",
+    current: connector.uid,
+    connections: new Map([[connector.uid, { accounts: [FROM], chainId: humanode.id, connector }]]),
+  }));
+  const client = await getConnectorClient(config, { chainId: humanode.id });
+  // The same client wagmi's writeContract and useWalletClient use.
+  await sendTransaction(client, { to: TO, value: 1n });
+  assert.equal(sentTransaction(calls)?.maxFeePerGas, BASE_FEE_HEX);
+  assert.equal(sentTransaction(calls)?.maxPriorityFeePerGas, "0x0");
+});
+
+test("with Humanode off, connectors are left exactly as they were", async () => {
+  const { provider } = walletProvider(14853);
+  const createFn = standInConnector(provider);
+  const [same] = pinConnectorFees([createFn], false);
+  assert.equal(same, createFn);
+  assert.equal(multiInjectedProviderDiscovery(false), true);
+});
+
+test("with Humanode on, a wallet the browser announces (EIP-6963) gets no unpinned connector", async () => {
+  // A browser with one announced wallet, the way MetaMask announces itself.
+  const { provider } = walletProvider(14853);
+  const fakeWindow = new EventTarget();
+  fakeWindow.addEventListener("eip6963:requestProvider", () => {
+    fakeWindow.dispatchEvent(
+      new CustomEvent("eip6963:announceProvider", {
+        detail: Object.freeze({
+          info: { uuid: "00000000-0000-4000-8000-000000000000", name: "MetaMask", icon: "data:,", rdns: "io.metamask" },
+          provider,
+        }),
+      }),
+    );
+  });
+  const humanode = scaffoldConfig.targetNetworks.find(chain => chain.id === 14853)!;
+  const connectorIds = (discovery: boolean) =>
+    createConfig({
+      chains: [humanode],
+      connectors: pinConnectorFees([standInConnector(provider)], true),
+      multiInjectedProviderDiscovery: discovery,
+      transports: { [humanode.id]: custom(provider) },
+    }).connectors.map(connector => connector.id);
+  (globalThis as { window?: unknown }).window = fakeWindow;
+  try {
+    // wagmi's default would add its own, unwrapped connector for the announced wallet...
+    assert.ok(connectorIds(true).includes("io.metamask"));
+    // ...which the Humanode setting turns off.
+    assert.deepEqual(connectorIds(multiInjectedProviderDiscovery(true)), ["stand-in"]);
+  } finally {
+    delete (globalThis as { window?: unknown }).window;
+  }
 });
