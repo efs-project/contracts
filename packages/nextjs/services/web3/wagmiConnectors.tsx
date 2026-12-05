@@ -8,8 +8,9 @@ import {
   walletConnectWallet,
 } from "@rainbow-me/rainbowkit/wallets";
 import * as chains from "viem/chains";
-import { rainbowkitBurnerWallet } from "~~/services/web3/chainAwareBurnerWallet";
+import type { CreateConnectorFn } from "wagmi";
 import scaffoldConfig from "~~/scaffold.config";
+import { rainbowkitBurnerWallet } from "~~/services/web3/chainAwareBurnerWallet";
 import {
   BURNER_WALLET_PK_STORAGE_KEY,
   FAUCET_URL,
@@ -20,6 +21,7 @@ import {
   shouldSeedHardhatBurner,
 } from "~~/utils/scaffold-eth";
 import { HARDHAT_ACCOUNTS } from "~~/utils/scaffold-eth/hardhatAccounts";
+import { withHumanodeFeePin } from "~~/utils/scaffold-eth/humanode";
 
 // Polyfill indexedDB for server-side build/prerendering
 if (typeof window === "undefined" && !global.indexedDB) {
@@ -130,6 +132,23 @@ const wallets = [
 ];
 
 /**
+ * Every connector hands wagmi a provider wrapped by `withHumanodeFeePin`, so each wallet write
+ * on a Humanode chain bids the latest block's base fee with no tip. This is the one place that
+ * rule is applied; see utils/scaffold-eth/humanode.ts for why every write passes through it.
+ */
+const withPinnedFees =
+  (createConnectorFn: CreateConnectorFn): CreateConnectorFn =>
+  config => {
+    const connector = createConnectorFn(config);
+    return {
+      ...connector,
+      async getProvider(parameters) {
+        return withHumanodeFeePin(await connector.getProvider.call(this, parameters));
+      },
+    };
+  };
+
+/**
  * wagmi connectors for the wagmi context
  */
 export const wagmiConnectors = connectorsForWallets(
@@ -144,4 +163,4 @@ export const wagmiConnectors = connectorsForWallets(
     appName: "scaffold-eth-2",
     projectId: scaffoldConfig.walletConnectProjectId,
   },
-);
+).map(withPinnedFees);

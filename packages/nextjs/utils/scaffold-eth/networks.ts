@@ -1,3 +1,4 @@
+import { isHumanodeChainId } from "./humanode";
 import { DEVNET_CHAIN_ID } from "./networkLabel";
 import * as chains from "viem/chains";
 import scaffoldConfig from "~~/scaffold.config";
@@ -48,6 +49,8 @@ function hasExplicitRpcOverride(chainRpcUrls: readonly string[]): boolean {
     process.env.NEXT_PUBLIC_SEPOLIA_RPC_URL,
     process.env.NEXT_PUBLIC_DEVNET_RPC_URL,
     process.env.NEXT_PUBLIC_HARDHAT_RPC_URL,
+    process.env.NEXT_PUBLIC_HUMANODE_TESTNET5_RPC_URL,
+    process.env.NEXT_PUBLIC_HUMANODE_RPC_URL,
   ]
     .map(url => url?.trim())
     .filter((url): url is string => !!url);
@@ -160,6 +163,10 @@ export function getBlockExplorerAddressLink(network: chains.Chain, address: stri
   // localhost WS (`useFetchBlocks`), so it can't serve devnet — and Etherscan would show mainnet,
   // not fork state. Emit no link rather than a misleading one; callers treat "" as "not linkable".
   if (network.id === DEVNET_CHAIN_ID) {
+    return "";
+  }
+  // Humanode: no EVM block explorer is configured, and Etherscan would show mainnet Ethereum.
+  if (isHumanodeChainId(network.id) && !blockExplorerBaseURL) {
     return "";
   }
 
