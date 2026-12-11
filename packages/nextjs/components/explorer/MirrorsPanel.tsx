@@ -7,7 +7,7 @@ import { useAccount, usePublicClient, useWalletClient } from "wagmi";
 import { ArrowUpTrayIcon, LinkIcon, PlusIcon, TrashIcon } from "@heroicons/react/24/outline";
 import { useDeployedContractInfo, useScaffoldReadContract, useScaffoldWriteContract } from "~~/hooks/scaffold-eth";
 import { useTargetNetwork } from "~~/hooks/scaffold-eth/useTargetNetwork";
-import { CHUNK_SIZE, MAX_CHUNKS, MAX_ONCHAIN_SIZE } from "~~/lib/efs/sstore2";
+import { CHUNK_SIZE, MAX_CHUNKS, MAX_ONCHAIN_SIZE, deployedAddress } from "~~/lib/efs/sstore2";
 import { EDGE_RESOLVER_ABI } from "~~/utils/efs/edgeResolver";
 import { clearFetchFileContentCache } from "~~/utils/efs/fetchFileContent";
 import { mirrorDisplay, mirrorWriteProblem, swarmGatewayUrl } from "~~/utils/efs/swarmDownload";
@@ -267,13 +267,21 @@ export const MirrorsPanel = ({
     }
   };
 
-  /** Create a MIRROR attestation referencing the DATA UID. Returns true if a tx was sent. */
-  const createMirrorAttestation = async (transportName: string, mirrorUri: string): Promise<boolean> => {
+  /**
+   * Create a MIRROR attestation referencing the DATA UID. Returns true if a tx was sent.
+   * Pass `knownTransportAnchorUID` when the caller already resolved it (the upload does,
+   * before it spends gas on storage).
+   */
+  const createMirrorAttestation = async (
+    transportName: string,
+    mirrorUri: string,
+    knownTransportAnchorUID?: `0x${string}`,
+  ): Promise<boolean> => {
     if (!mirrorSchemaUID || !dataUID) {
       notification.error("Mirror schema or DATA UID not available.");
       return false;
     }
-    const transportAnchorUID = await resolveTransportAnchorUID(transportName);
+    const transportAnchorUID = knownTransportAnchorUID ?? (await resolveTransportAnchorUID(transportName));
     if (!transportAnchorUID) {
       notification.error(
         transportName === "swarm"
@@ -367,6 +375,14 @@ export const MirrorsPanel = ({
         return;
       }
 
+      // Look up the transport first: a chain without it can't take the MIRROR, so find
+      // that out before paying for any storage deploy.
+      const onchainTransportUID = await resolveTransportAnchorUID("onchain");
+      if (!onchainTransportUID) {
+        notification.error("Transport anchor '/transports/onchain' not found. Nothing was deployed.");
+        return;
+      }
+
       // SSTORE2 chunking
       const totalChunks = Math.ceil(dataBytes.length / CHUNK_SIZE) || 1;
       notification.info(
@@ -390,8 +406,7 @@ export const MirrorsPanel = ({
           chain: targetNetwork,
         });
         const chunkReceipt = await publicClient.waitForTransactionReceipt({ hash });
-        if (!chunkReceipt.contractAddress) throw new Error("Chunk deployment failed");
-        chunkAddresses.push(chunkReceipt.contractAddress);
+        chunkAddresses.push(deployedAddress(chunkReceipt, `Chunk ${chunkAddresses.length + 1} of ${totalChunks}`));
         notification.info(`Deployed chunk ${chunkAddresses.length} of ${totalChunks}...`);
       }
 
@@ -407,10 +422,10 @@ export const MirrorsPanel = ({
         chain: targetNetwork,
       });
       const managerReceipt = await publicClient.waitForTransactionReceipt({ hash: managerHash });
-      if (!managerReceipt.contractAddress) throw new Error("Manager deployment failed");
+      const managerAddress = deployedAddress(managerReceipt, "Chunk manager");
 
-      const mirrorUri = `web3://${managerReceipt.contractAddress}:${targetNetwork.id}`;
-      const submitted = await createMirrorAttestation("onchain", mirrorUri);
+      const mirrorUri = `web3://${managerAddress}:${targetNetwork.id}`;
+      const submitted = await createMirrorAttestation("onchain", mirrorUri, onchainTransportUID);
       if (!submitted) return;
 
       clearFetchFileContentCache();
@@ -421,7 +436,9 @@ export const MirrorsPanel = ({
       fetchMirrors();
     } catch (e) {
       console.error("Failed to upload on-chain mirror:", e);
-      notification.error("Failed to upload. See console.");
+      // Show why (a reverted deploy names itself); the full error is in the console.
+      const why = e instanceof Error ? e.message.split("\n")[0].slice(0, 300) : "";
+      notification.error(why ? `Failed to upload: ${why}` : "Failed to upload. See console.");
     } finally {
       setIsSubmitting(false);
     }

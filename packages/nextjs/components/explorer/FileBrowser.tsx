@@ -38,6 +38,7 @@ import {
   useTargetNetwork,
 } from "~~/hooks/scaffold-eth";
 import { useBackgroundOps } from "~~/services/store/backgroundOps";
+import { FolderWalkError, readFolderChildren } from "~~/utils/efs/directoryPaging";
 import { EDGE_RESOLVER_ABI, getEdgeResolverAddress } from "~~/utils/efs/edgeResolver";
 import { isFile, isList, isTopic } from "~~/utils/efs/efsTypes";
 import { computeExcludesPending, tagsRootGateDecision } from "~~/utils/efs/excludeFilter";
@@ -1720,6 +1721,7 @@ export const FileBrowser = ({
       !connectedAddress ||
       !dataSchemaUID ||
       !efsFileViewInfo ||
+      !indexerInfo ||
       !tagSchemaUID
     ) {
       throw new Error("Not ready — reconnect wallet and try again.");
@@ -1759,50 +1761,55 @@ export const FileBrowser = ({
       })) as `0x${string}`;
       if (visibilityTagUID && visibilityTagUID !== zeroHash) tagUIDs.push(visibilityTagUID);
 
-      // Walk direct children in 500-item pages.
-      let start = 0n;
-      const PAGE = 500n;
-      // Hard safety cap — 50 pages = 25K children per folder. If a folder is bigger than that
-      // we stop paginating (the user can delete remaining content by navigating in).
-      for (let page = 0; page < 50; page++) {
-        let children: any[] = [];
-        try {
-          children = (await publicClient.readContract({
-            address: efsFileViewInfo.address as `0x${string}`,
-            abi: efsFileViewInfo.abi,
-            functionName: "getDirectoryPage",
-            args: [folder, start, PAGE, dataSchema, propertySchema],
-          })) as any[];
-        } catch (e) {
-          console.warn("Subtree walk: getDirectoryPage failed at folder", folder, e);
-          break;
-        }
-        if (!children || children.length === 0) break;
+      // Every direct child, paged by the indexer's child count (directoryPaging.ts): a failed
+      // read, a folder over 25,000 children or one that changes mid-walk stops the scan here,
+      // before anything is revoked, instead of returning part of the folder as all of it.
+      let children: any[];
+      try {
+        children = await readFolderChildren(
+          async () =>
+            (await publicClient.readContract({
+              address: indexerInfo.address as `0x${string}`,
+              abi: CHILDREN_COUNT_ABI,
+              functionName: "getChildrenCount",
+              args: [folder],
+            })) as bigint,
+          async (start, length) =>
+            (await publicClient.readContract({
+              address: efsFileViewInfo.address as `0x${string}`,
+              abi: efsFileViewInfo.abi,
+              functionName: "getDirectoryPage",
+              args: [folder, start, length, dataSchema, propertySchema],
+            })) as any[],
+        );
+      } catch (e) {
+        if (e instanceof FolderWalkError) throw e;
+        throw new Error(
+          "Could not read everything inside this folder, so nothing was removed. Check your connection and try again.",
+          { cause: e },
+        );
+      }
 
-        for (const child of children) {
-          const childUID = child.uid as `0x${string}`;
-          if (!childUID || childUID === zeroHash) continue;
-          if (childUID === tagsRoot || childUID === sortsAnchorUID) continue;
-          const schema = (child.schema as string | undefined)?.toLowerCase();
-          if (schema === (dataSchema as string).toLowerCase()) {
-            // File anchor — collect placement PINs under this file.
-            fileCount += 1;
-            const childPins = await collectUserFilePlacementPins(childUID);
-            pinUIDs.push(...childPins);
-          } else if (listSchemaUID && schema === (listSchemaUID as string).toLowerCase()) {
-            // List anchor — placed like a file (not a folder). Collect the user's list
-            // placement PIN and do NOT recurse (a list anchor has no folder children).
-            fileCount += 1;
-            const listPins = await collectUserListPlacementPin(childUID);
-            pinUIDs.push(...listPins);
-          } else {
-            // Subfolder — queue for recursion.
-            queue.push(childUID);
-          }
+      for (const child of children) {
+        const childUID = child.uid as `0x${string}`;
+        if (!childUID || childUID === zeroHash) continue;
+        if (childUID === tagsRoot || childUID === sortsAnchorUID) continue;
+        const schema = (child.schema as string | undefined)?.toLowerCase();
+        if (schema === (dataSchema as string).toLowerCase()) {
+          // File anchor — collect placement PINs under this file.
+          fileCount += 1;
+          const childPins = await collectUserFilePlacementPins(childUID);
+          pinUIDs.push(...childPins);
+        } else if (listSchemaUID && schema === (listSchemaUID as string).toLowerCase()) {
+          // List anchor — placed like a file (not a folder). Collect the user's list
+          // placement PIN and do NOT recurse (a list anchor has no folder children).
+          fileCount += 1;
+          const listPins = await collectUserListPlacementPin(childUID);
+          pinUIDs.push(...listPins);
+        } else {
+          // Subfolder — queue for recursion.
+          queue.push(childUID);
         }
-
-        if (BigInt(children.length) < PAGE) break;
-        start += PAGE;
       }
     }
 
@@ -1816,7 +1823,7 @@ export const FileBrowser = ({
     ops: ReturnType<typeof useBackgroundOps.getState>,
     opId: string,
   ) => {
-    if (!publicClient) return;
+    if (!publicClient) throw new Error("Not ready — reconnect wallet and try again.");
     const CHUNK_SIZE = 50;
     const total = edgesBySchema.reduce((acc, g) => acc + g.uids.length, 0);
     if (total === 0) return;
@@ -1832,7 +1839,16 @@ export const FileBrowser = ({
           },
           { silent: true },
         );
-        if (txHash) await publicClient.waitForTransactionReceipt({ hash: txHash });
+        // easWrite answers undefined, after its own toast, when it sends nothing (wallet on another
+        // network, no wallet). Reporting the delete as done then would be a write that never happened.
+        if (!txHash) {
+          throw new Error(
+            done === 0
+              ? "No transaction was sent, so nothing was removed. Check your wallet's network and try again."
+              : `Stopped after ${done} of ${total}: the next transaction was not sent. Check your wallet's network and try again.`,
+          );
+        }
+        await publicClient.waitForTransactionReceipt({ hash: txHash }); // a revert already threw in easWrite
         done += chunk.length;
       }
     }
@@ -2042,7 +2058,35 @@ export const FileBrowser = ({
       const msg = e?.shortMessage ?? e?.message ?? "Delete failed.";
       notification.error(msg);
       ops.fail(opId, msg);
-      setDeleteConfirm(prev => (prev ? { ...prev, status: "ready", error: msg } : prev));
+      // Some batches may have landed. Their UIDs are revoked now, and EAS refuses to revoke one
+      // twice, so a retry with the old list would fail on its first batch. Scan again and offer
+      // only what is still active, with the scope shown, so a retry says what it will do.
+      setDeleteConfirm(prev => (prev ? { ...prev, status: "scanning", error: msg } : prev));
+      try {
+        const scan = await scanSubtree(item.uid as `0x${string}`);
+        const left = scan.pinUIDs.length + scan.tagUIDs.length;
+        setDeleteConfirm(prev =>
+          prev && prev.item.uid === item.uid
+            ? {
+                ...prev,
+                status: "ready",
+                pinUIDs: scan.pinUIDs,
+                tagUIDs: scan.tagUIDs,
+                folderCount: scan.folderCount,
+                fileCount: scan.fileCount,
+                error: left === 0 ? `${msg} A new scan finds nothing of yours left in this folder.` : msg,
+              }
+            : prev,
+        );
+        if (left === 0) await refetchLensItems();
+      } catch (rescan: any) {
+        const why = rescan?.shortMessage ?? rescan?.message ?? "Scan failed.";
+        setDeleteConfirm(prev =>
+          prev && prev.item.uid === item.uid
+            ? { ...prev, status: "ready", pinUIDs: [], tagUIDs: [], error: `${msg} ${why}` }
+            : prev,
+        );
+      }
     }
   };
 
@@ -2689,7 +2733,9 @@ export const FileBrowser = ({
                 return (
                   <div className="mt-4 space-y-2 text-sm">
                     {deleteConfirm.error && <div className="text-error">{deleteConfirm.error}</div>}
-                    {totalEdges === 0 ? (
+                    {deleteConfirm.error && totalEdges === 0 ? null : totalEdges === 0 ? (
+                      // Only when the scan FINISHED and found nothing: after a failed scan this
+                      // sentence would claim the folder is empty of the person's content.
                       <div className="text-base-content/70">
                         Nothing of yours to delete here. Anchors are permanent, and this folder contains no file
                         placements or visibility tags you authored.
