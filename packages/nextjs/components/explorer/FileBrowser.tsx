@@ -166,6 +166,7 @@ export const FileBrowser = ({
   sortRefreshKey = 0,
   directoryRefreshKey = 0,
   excludeRefreshKey = 0,
+  onFolderDeleted,
   reverseOrder = false,
 }: {
   currentAnchorUID: string | null;
@@ -203,6 +204,10 @@ export const FileBrowser = ({
    *  /tags/system on the fly). Drives the tagsRoot + exclude resolvers only — NOT
    *  the parent-driven directory refetch — so it can't race an unfiltered read. */
   excludeRefreshKey?: number;
+  /** Called after a folder delete in this folder ends, so the parent can
+   *  refresh views outside FileBrowser (the sidebar tree). Also called when
+   *  the delete fails partway, since earlier revokes may have landed. */
+  onFolderDeleted?: () => void;
   reverseOrder?: boolean;
 }) => {
   const [selectedDebugItem, setSelectedDebugItem] = useState<any | null>(null);
@@ -2026,10 +2031,14 @@ export const FileBrowser = ({
       );
       clearFetchFileContentCache();
       if (selectedFile?.uid === item.uid) closePreview();
+      onFolderDeleted?.();
       await refetchLensItems();
       setDeleteConfirm(null);
     } catch (e: any) {
       console.error("Folder delete failed:", e);
+      // Revokes go in chunks, so some may have landed before this one failed.
+      // A tree re-read is harmless if none did.
+      onFolderDeleted?.();
       const msg = e?.shortMessage ?? e?.message ?? "Delete failed.";
       notification.error(msg);
       ops.fail(opId, msg);

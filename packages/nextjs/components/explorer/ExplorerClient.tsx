@@ -10,7 +10,7 @@ import { OverviewPane } from "~~/components/explorer/OverviewPane";
 import { PathBar } from "~~/components/explorer/PathBar";
 import { RouteChainNotice } from "~~/components/explorer/RouteChainNotice";
 import { TagFilterDrawer } from "~~/components/explorer/TagFilterDrawer";
-import { TopicTree } from "~~/components/explorer/TopicTree";
+import { TopicTree, type TreeRefresh } from "~~/components/explorer/TopicTree";
 import type { PathItem } from "~~/components/explorer/types";
 import deployedContracts from "~~/contracts/deployedContracts";
 import { useContainerName } from "~~/hooks/efs/useContainerName";
@@ -81,6 +81,14 @@ export default function ExplorerClient() {
   // parallel escape hatch for create. Without it, users had to hard-refresh to
   // see a newly-created file/folder appear.
   const [directoryRefreshKey, setDirectoryRefreshKey] = useState(0);
+  // Set when a folder is created or deleted, so the sidebar tree re-reads the
+  // folder it was made in. In lens mode the tree's read doesn't watch blocks,
+  // and directoryRefreshKey only reaches FileBrowser. The callbacks below name
+  // the folder from their own render (FileActionsBar and FileBrowser remount
+  // per folder), so a change that lands after the user moved on still
+  // refreshes the right node.
+  const [treeRefresh, setTreeRefresh] = useState<TreeRefresh>({ key: 0, folderUID: null });
+  const refreshTreeFolder = (folderUID: string | null) => setTreeRefresh(r => ({ key: r.key + 1, folderUID }));
   // Bumped by an Overview save to re-resolve the exclude tag DEFS (the save may
   // create /tags/system on the fly). Separate from directoryRefreshKey so the
   // exclude resolver re-runs (holding the directory) WITHOUT the parent-driven
@@ -855,6 +863,7 @@ export default function ExplorerClient() {
               activeSortInfoUID={activeSortInfoUID}
               sortOverlayAddress={sortOverlayAddress}
               sortRefreshKey={sortRefreshKey}
+              treeRefresh={treeRefresh}
               onSelect={(_uid, path) => {
                 navigateToPath(path);
                 setIsSidebarOpen(false);
@@ -957,6 +966,7 @@ export default function ExplorerClient() {
                 onFolderCreated={() => {
                   setSortRefreshKey(k => k + 1);
                   setDirectoryRefreshKey(k => k + 1);
+                  refreshTreeFolder(currentAnchorUID);
                 }}
                 onListCreated={() => {
                   setDirectoryRefreshKey(k => k + 1);
@@ -984,6 +994,7 @@ export default function ExplorerClient() {
                     sortRefreshKey={sortRefreshKey}
                     directoryRefreshKey={directoryRefreshKey}
                     excludeRefreshKey={excludeRefreshKey}
+                    onFolderDeleted={() => refreshTreeFolder(currentAnchorUID)}
                     reverseOrder={reverseOrder}
                     onNavigate={(uid, name) => navigateToPath([...currentPath, { uid, name }])}
                     // The file the URL points at, and the URL write-back when the
