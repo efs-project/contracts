@@ -34,7 +34,7 @@ shipped `FORK_BLOCK=` empty (`Number("")===0`), so **every `*.fork.test` had bee
   exactly all 3 batches), but via a hand-written node one-liner each time. Add `yarn safe:txbuilder <network>`
   to emit the upload JSON so the ceremony has no ad-hoc decoding step.
 - **`expectRevert` must FAIL CLOSED on non-revert errors (verify-gate initializer-lock check).** The gate's
-  `expectRevert` (`deploy-lib/verify.ts`) treats *any* rejected promise as "reverted as required". Now that
+  `expectRevert` (`deploy-lib/verify.ts`) treats _any_ rejected promise as "reverted as required". Now that
   the 2026-06-23 fix points the initializer-lock check at an external RPC via `.staticCall` (eth_call), a
   transient RPC error (timeout / 5xx / rate-limit) on a live Sepolia/mainnet freeze would be miscounted as
   "lock proven" — a false positive on a one-shot, irreversible gate. Assert the caught error is a genuine EVM
@@ -142,7 +142,7 @@ A subgraph-indexability audit found EFS is **not** reconstructable from event lo
 
 **Done (PR #37, ADR-0066):** `index()`/`indexBatch()` are now **discovery-only** — `_indexGlobal` takes a `propagateFolderPresence` flag that is `true` only on the native `onAttest` path and `false` for the permissionless `index()` path, so a discovery call no longer walks `_containsAttestations`/`_childrenByAttester`. Universal discovery is preserved (every schema, incl. WHITEOUT + foreign, is findable + keeps its accurate schema-scoped `_containsSchemaAttestations` fact); folder presence stays owned by intentional placement (PIN/TAG via `EdgeResolver.propagateContains`, anchor creation). This closes BOTH the general spam/bloat vector below AND the PR #37 WHITEOUT-positive-presence finding. Original write-up retained for context:
 
-(From the 2026-06-17 STRIDE sweep.) The permissionless `index()`/`indexBatch()` path runs `_indexGlobal`, which sets `_containsAttestations[ancestor][attester]` and appends to `_childrenByAttester` for ANY EAS attestation whose `refUID` hits an EFS anchor — including a garbage foreign-schema attestation. So an attacker can make themselves appear as a "contributor" in a popular folder's lens-scoped directory listing (and permanently bloat the append-only `_childrenByAttester` arrays) without placing real EFS content. Not a content-injection (PIN reads stay empty/lens-gated); a listing-noise + state-bloat vector. **WHITEOUT is a concrete instance of this general property, flagged in PR #37 review:** because WHITEOUT's `refUID` is a path anchor, feeding a WHITEOUT UID to `index()` makes a purely-*negative* marker contribute *positive* folder presence in the schema-blind `getChildrenByAddressList`/`getDirectoryPageByAddressList` view (self-lens only — `_indexGlobal` keys on the attester; the per-schema listing, router, and `getFilesAtPath` are unaffected; `WhiteoutResolver` never calls `index()`, so only deliberate `index()`/bulk-helper misuse triggers it). The allowlist mitigation below covers WHITEOUT for free — and is strictly better than teaching the kernel WHITEOUT's UID, which the frozen kernel can't know (WHITEOUT is additive post-freeze). Mitigation: gate the `_containsAttestations`/`_childrenByAttester` propagation behind an EFS-wired-schema **allowlist** (PIN/TAG/MIRROR/LIST_ENTRY/REDIRECT — the positive-contribution schemas the kernel already knows) before the propagation loop; everything else (foreign schemas, WHITEOUT) is indexed for discovery but does not propagate folder presence. Upgrade-safe (resolver/kernel logic, no schema change).
+(From the 2026-06-17 STRIDE sweep.) The permissionless `index()`/`indexBatch()` path runs `_indexGlobal`, which sets `_containsAttestations[ancestor][attester]` and appends to `_childrenByAttester` for ANY EAS attestation whose `refUID` hits an EFS anchor — including a garbage foreign-schema attestation. So an attacker can make themselves appear as a "contributor" in a popular folder's lens-scoped directory listing (and permanently bloat the append-only `_childrenByAttester` arrays) without placing real EFS content. Not a content-injection (PIN reads stay empty/lens-gated); a listing-noise + state-bloat vector. **WHITEOUT is a concrete instance of this general property, flagged in PR #37 review:** because WHITEOUT's `refUID` is a path anchor, feeding a WHITEOUT UID to `index()` makes a purely-_negative_ marker contribute _positive_ folder presence in the schema-blind `getChildrenByAddressList`/`getDirectoryPageByAddressList` view (self-lens only — `_indexGlobal` keys on the attester; the per-schema listing, router, and `getFilesAtPath` are unaffected; `WhiteoutResolver` never calls `index()`, so only deliberate `index()`/bulk-helper misuse triggers it). The allowlist mitigation below covers WHITEOUT for free — and is strictly better than teaching the kernel WHITEOUT's UID, which the frozen kernel can't know (WHITEOUT is additive post-freeze). Mitigation: gate the `_containsAttestations`/`_childrenByAttester` propagation behind an EFS-wired-schema **allowlist** (PIN/TAG/MIRROR/LIST_ENTRY/REDIRECT — the positive-contribution schemas the kernel already knows) before the propagation loop; everything else (foreign schemas, WHITEOUT) is indexed for discovery but does not propagate folder presence. Upgrade-safe (resolver/kernel logic, no schema change).
 
 ### `expirationTime` policy: keep `== 0` or allow time-bounded? [pre-burn decision]
 
@@ -368,9 +368,25 @@ Currently you must know attester addresses to query. An `attestersInFolder(uid, 
 
 ## UX & Frontend (internal devtools)
 
+### Sidebar folder tree doesn't refresh after New Folder or a folder delete (lens mode)
+
+In lens mode, after creating or deleting a folder the Explorer grid updates but the `TopicTree` sidebar keeps the old tree (a deleted folder stays listed) until a reload: its lens read (`useLensesDirectoryPage`) never refetches. Creates bump `directoryRefreshKey`, which only `FileBrowser` receives; deletes refetch inside `FileBrowser` (`refetchLensItems`) without telling its parent. (The unscoped read re-fetches every block, so it has no gap.) Fix: have `FileBrowser` report deletes upward and pass `directoryRefreshKey` to `TopicTree`. Seen on a local chain on 2026-12-04 while exercising PR #73, which doesn't touch the sidebar.
+
 ### Standard (unscoped) folder view shows dead LIST/file anchors after delete + navigation
 
 Deleting a list or file revokes the user's placement PIN, but the standard non-lens listing comes from `getDirectoryPage`, which returns the permanent anchor regardless of whether any placement PIN is active. The `deletedListAnchors` session-local suppression hides the dead card only until a refresh / folder navigation clears it; the card then returns and `openList()` can only report the placement missing. **Systemic to the standard raw-anchor view** (dead _file_ anchors behave identically) — not list-specific. Proper fix: filter the standard list/file path by an active placement PIN at render time (an RPC-per-anchor fanout — fold into "Dev-UI: batch / cache PIN resolution" above), or persist suppression (localStorage) until an active placement is re-observed. Ephemeral debug UI; **deferred per maintainer de-scoping of debug-UI polish (2026-05-31)** — future agents can pick this up. Flagged repeatedly by Codex on PR #20.
+
+### Explorer write paths: gaps left after PR #73 (2026-12-04)
+
+PR #73 stopped three writes from reporting success that didn't happen (New Folder on a taken name, reverted storage deploys, a folder delete over a partial scan). Its bug hunt and review left these open; each is Ephemeral debug UI.
+
+- **Paste Link / Add Mirror accept `web3://` URIs the router can't serve** (a path or query after the address, another chain). The router now redirects those (PR #74); the paste flow could warn first.
+- **Mirrors panel "Upload File" doesn't compare the bytes with the file's `contentHash`.** A person can attach a mirror of different bytes to a file.
+- **Create and tag writes aren't gated when the wallet is outside the lens list.** The Overview editor has such a gate; New Folder, upload and Tag don't, so a write can land in a lens the page isn't showing.
+- **A failed ancestor-visibility step during upload is still swallowed** (`uploadOnchainFile.ts`, the ancestor walk).
+- **New Folder writes no ancestor-walk TAGs.** Upload tags every untagged generic ancestor (overview, upload step 7); New Folder tags only the new folder. A folder made inside one that only another lens shows can't be reached from root under the person's own lens. Predates PR #73.
+- **Two tabs creating the same folder name** both read "new" and both send an ANCHOR; the second reverts as a duplicate and shows an error (the first tab finishes and the folder shows). One tab can't do this any more (a synchronous submit lock). A fix: after an ANCHOR failure, look the name up again and go on to the TAG.
+- **Test gap:** `scanSubtree` (FileBrowser), the Mirrors panel upload and the modal's `exists` branch run only in the browser. Pulling `scanSubtree` into a plain module like `createFolder` would let its cap and failure paths be unit-tested.
 
 ### Runtime-switchable NetworkChip (auto-probe local + dropdown switcher)
 
@@ -464,6 +480,10 @@ Track gas usage of hot paths (upload flow, directory listing, router resolution)
 ---
 
 ## Security & Audit
+
+### A DATA PIN on a generic (folder) anchor resolves differently per reader [P3; no live instances]
+
+EdgeResolver accepts any attestation as a PIN definition, so a DATA placement PIN can sit on a generic (`forSchema` 0) anchor instead of a DATA-bucket one (`forSchema` = `DATA_SCHEMA_UID`); on chain that is the same shape as a file anchor written with `forSchema` 0 before sdk 1042784 (2026-06-20). The router's leaf tries the DATA-bucket anchor first and falls back to the generic one (since 66e5665), and the v1 SDK's `resolveFilePathToAnchor` copies that order for those legacy anchors, so both serve the PIN as a file, while the Explorer and EFSFileView listings treat the anchor as a folder (shown only where a lens has a visibility TAG on it). The bytes served are always that lens's own, but anyone can shadow the path for every lens by creating a same-name DATA-bucket anchor (the lens recovers with one placement there), and the Explorer's folder delete revokes only visibility TAGs, so such a PIN on the deleted folder or its subfolders keeps serving. No first-party upload path produces the shape (the Explorer writes DATA-bucket anchors and the SDK's `pins.place` refuses others; the `/debug/schemas` PIN form can), and a read-only scan of live Sepolia on 2026-12-04 found none, so there are no legacy files to protect either (block 12,268,909, eth_call only: `EFSIndexer.getAttestationsBySchema(PIN)` with revoked included, then `EAS.getAttestation` on each PIN, target and definition: 447 PINs, 100 placing DATA, all on DATA-bucket anchors). `EFSRouter.test.ts` ("a DATA placement PIN on a generic (folder) anchor") pins today's behaviour. Two ways to make readers agree, both router changes that need an ADR and a `specs/04` update: drop the generic fallback at the leaf, or keep it and fall back to the generic anchor's PIN when the DATA-bucket anchor has no placement for the lens (closes the shadowing). Related spec question in `docs/QUESTIONS.md`.
 
 ### Uniform `includeRevoked` opt-in across the generic referencing getters [ADR-0051]
 
@@ -653,4 +673,3 @@ wagmi per-chain transports and fine now that each network is a real chain.
 ### Load the explorer lazily on the landing page
 
 ADR-0071 moved the explorer onto the root page, so plain `/` now ships the explorer's JavaScript (root first-load ~658 kB). Loading `ExplorerClient` with `next/dynamic` only when a fragment route is present would keep the landing page light, at the cost of one more chunk round trip on a cold explorer link.
-

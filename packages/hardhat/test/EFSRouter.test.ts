@@ -494,6 +494,77 @@ describe("EFSRouter Web3 Capabilities", function () {
     });
   });
 
+  // Nothing at write time ties a PIN's target to the kind of anchor it sits on: EdgeResolver keys
+  // the slot by (definition, attester, targetSchema) and accepts any attestation as the definition.
+  // The router's leaf tries the DATA-bucket anchor (forSchema = DATA_SCHEMA_UID) first and falls back
+  // to the generic (folder, forSchema 0) one; the v1 SDK's resolveFilePathToAnchor copies that order
+  // so file anchors written with forSchema 0 before sdk 1042784 still resolve. On chain, such a legacy
+  // file and a DATA PIN on a folder are the same shape. These pin down what the leaf does with it.
+  // Listings (the Explorer, EFSFileView) treat the same anchor as a folder.
+  describe("a DATA placement PIN on a generic (folder) anchor", function () {
+    it("is served as a file at that path while no same-name DATA-bucket anchor exists", async function () {
+      const folder = await createFolder(ideasUID, "both");
+      await uploadOnchain(
+        "bytes pinned to a folder",
+        "text/plain",
+        "0x00000000000000000000000000000000000f0001",
+        folder,
+      );
+
+      const [status, body] = await router.request(["ideas", "both"], ownerParams());
+      expect(status).to.equal(200);
+      expect(Buffer.from(ethers.getBytes(body)).toString("utf8")).to.equal("bytes pinned to a folder");
+    });
+
+    it("is shadowed for every lens once anyone creates a same-name DATA-bucket anchor", async function () {
+      const folder = await createFolder(ideasUID, "both");
+      await uploadOnchain(
+        "bytes pinned to a folder",
+        "text/plain",
+        "0x00000000000000000000000000000000000f0002",
+        folder,
+      );
+      expect((await router.request(["ideas", "both"], ownerParams()))[0]).to.equal(200);
+
+      // A stranger creates the DATA-bucket anchor; it holds nothing. The leaf now resolves to it first.
+      await (
+        await eas.connect(_user1).attest({
+          schema: anchorSchemaUID,
+          data: {
+            recipient: ZeroAddress,
+            expirationTime: NO_EXPIRATION,
+            revocable: false,
+            refUID: ideasUID,
+            data: enc.encode(["string", "bytes32"], ["both", dataSchemaUID]),
+            value: 0n,
+          },
+        })
+      ).wait();
+      const [status, body] = await router.request(["ideas", "both"], ownerParams());
+      expect(status).to.equal(404);
+      // The leaf found the new anchor (not "Path does not exist") and it has no placement for the lens.
+      expect(ethers.toUtf8String(body)).to.equal("Not Found: No data attached or lens unset");
+
+      // The lens recovers with one placement at the new anchor.
+      const fileAnchor = await indexer.resolveAnchor(ideasUID, "both", dataSchemaUID);
+      await uploadOnchain("placed again", "text/plain", "0x00000000000000000000000000000000000f0005", fileAnchor);
+      const [after, afterBody] = await router.request(["ideas", "both"], ownerParams());
+      expect(after).to.equal(200);
+      expect(ethers.toUtf8String(afterBody)).to.equal("placed again");
+    });
+
+    it("does not change how a well-formed file resolves: the DATA-bucket anchor is read first", async function () {
+      const file = await createFileAnchor(ideasUID, "same.txt");
+      await uploadOnchain("file bytes", "text/plain", "0x00000000000000000000000000000000000f0003", file);
+      const folder = await createFolder(ideasUID, "same.txt");
+      await uploadOnchain("folder bytes", "text/plain", "0x00000000000000000000000000000000000f0004", folder);
+
+      const [status, body] = await router.request(["ideas", "same.txt"], ownerParams());
+      expect(status).to.equal(200);
+      expect(Buffer.from(ethers.getBytes(body)).toString("utf8")).to.equal("file bytes");
+    });
+  });
+
   describe("On-chain file serving", function () {
     it("Should return 200, Content-Type, and ACTUAL file bytes for valid on-chain file", async function () {
       const fileContent = "Hello Decentralized World!";

@@ -32,7 +32,14 @@
  * orphaned intermediate artifacts from the failed attempt linger. This is strictly
  * fewer partial-failure surfaces than the old ~11-independent-tx path.
  */
-import { CHUNK_SIZE, MAX_CHUNKS, MAX_ONCHAIN_SIZE, MOCK_CHUNKED_FILE_ABI, MOCK_CHUNKED_FILE_BYTECODE } from "./sstore2";
+import {
+  CHUNK_SIZE,
+  MAX_CHUNKS,
+  MAX_ONCHAIN_SIZE,
+  MOCK_CHUNKED_FILE_ABI,
+  MOCK_CHUNKED_FILE_BYTECODE,
+  deployedAddress,
+} from "./sstore2";
 import type { PlannedAttestation } from "./submitLayered";
 import { SUBMIT_CANCELLED, submitLayered } from "./submitLayered";
 import { encodeAbiParameters, encodeDeployData, toHex, zeroHash } from "viem";
@@ -718,20 +725,31 @@ export async function uploadOnchainFile(args: UploadOnchainFileArgs): Promise<Up
     mirrorUri = dataUri;
     transportAnchorUID = dataTransportUID;
   } else {
-    // On-chain SSTORE2. The chunk deploys are independent, so we fire them back-to-
-    // back (one wallet popup each, sequential confirmations) and await all receipts
-    // in PARALLEL — N chunks mine in ~1–2 blocks instead of N×~12s of sequential
-    // receipt waits.
-    // AGENT-NOTE: pipelining assumes the wallet preserves SUBMISSION nonce order
-    // (MetaMask serializes eth_sendTransaction approvals + assigns sequential nonces,
-    // and chunk addresses are collected in submission order = the order the manager
-    // needs). A signer that reorders/fee-bumps a middle tx could strand later nonces;
-    // a future non-MetaMask SDK port should revisit this.
+    // On-chain SSTORE2. Look the transport anchor up BEFORE any deploy: without it the
+    // MIRROR cannot be attested, and every chunk and the manager would be gas spent on
+    // bytes no record points at.
+    transportAnchorUID = await resolveTransportAnchor({
+      publicClient,
+      indexerAddress,
+      indexerAbi,
+      transportName: "onchain",
+      onProgress,
+    });
+    if (!transportAnchorUID) throw new Error("Transport anchor '/transports/onchain' not found. Aborting upload.");
+
     const totalChunks = Math.ceil(bytes.length / CHUNK_SIZE) || 1;
     log(
       `Uploading ${Math.round(bytes.length / 1024) || 1}KB in ${totalChunks} chunk${totalChunks > 1 ? "s" : ""} via SSTORE2…`,
     );
 
+    // The chunk deploys are independent, so we fire them back-to-back (one wallet popup
+    // each, sequential confirmations) and await all receipts in PARALLEL — N chunks mine
+    // in ~1–2 blocks instead of N×~12s of sequential receipt waits.
+    // AGENT-NOTE: pipelining assumes the wallet preserves SUBMISSION nonce order
+    // (MetaMask serializes eth_sendTransaction approvals + assigns sequential nonces,
+    // and chunk addresses are collected in submission order = the order the manager
+    // needs). A signer that reorders/fee-bumps a middle tx could strand later nonces;
+    // a future non-MetaMask SDK port should revisit this.
     const chunkHashes: `0x${string}`[] = [];
     for (let i = 0; i < bytes.length; i += CHUNK_SIZE) {
       checkCancelled();
@@ -748,10 +766,9 @@ export async function uploadOnchainFile(args: UploadOnchainFileArgs): Promise<Up
     checkCancelled();
     log(`Confirming ${totalChunks} chunk${totalChunks > 1 ? "s" : ""}…`);
     const chunkReceipts = await Promise.all(chunkHashes.map(hash => publicClient.waitForTransactionReceipt({ hash })));
-    const chunkAddresses: `0x${string}`[] = chunkReceipts.map(r => {
-      if (!r.contractAddress) throw new Error("Chunk deployment failed");
-      return r.contractAddress;
-    });
+    const chunkAddresses: `0x${string}`[] = chunkReceipts.map((r, i) =>
+      deployedAddress(r, `Chunk ${i + 1} of ${totalChunks}`),
+    );
     checkCancelled();
 
     log("Deploying chunk manager…");
@@ -762,18 +779,10 @@ export async function uploadOnchainFile(args: UploadOnchainFileArgs): Promise<Up
     });
     const managerHash = await walletClient.sendTransaction({ data: deployData, account, chain });
     const managerReceipt = await publicClient.waitForTransactionReceipt({ hash: managerHash });
-    if (!managerReceipt.contractAddress) throw new Error("Manager deployment failed");
+    const managerAddress = deployedAddress(managerReceipt, "Chunk manager");
     checkCancelled();
 
-    mirrorUri = `web3://${managerReceipt.contractAddress}:${chainId}`;
-    transportAnchorUID = await resolveTransportAnchor({
-      publicClient,
-      indexerAddress,
-      indexerAbi,
-      transportName: "onchain",
-      onProgress,
-    });
-    if (!transportAnchorUID) throw new Error("Transport anchor '/transports/onchain' not found. Aborting upload.");
+    mirrorUri = `web3://${managerAddress}:${chainId}`;
   }
 
   return submitFileRecordWithMirror({
