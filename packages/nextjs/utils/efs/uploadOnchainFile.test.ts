@@ -1297,3 +1297,104 @@ test("uploadOnchainFile refuses a file above the chain's on-chain size limit bef
   assert.equal(fake.sends.length, 0);
   assert.equal(fake.deployEstimates(), 0);
 });
+
+// ── Storage deploys that fail must stop the upload before any record is written ──
+
+/**
+ * A one-chunk SSTORE2 upload (no /transports/data, so "hello" goes on chain) whose
+ * storage receipts and `/transports/onchain` lookup the caller controls.
+ */
+function storageDeployHarness(opts: {
+  /** Receipt status per storage deploy, in send order (chunk first, then manager). */
+  deployStatus?: ("success" | "reverted")[];
+  onchainTransport?: `0x${string}`;
+}) {
+  const sent: unknown[] = [];
+  const written: unknown[] = [];
+  const receipts = new Map<`0x${string}`, unknown>();
+  let nextTx = 1;
+  const walletClient = {
+    account: { address: account },
+    chain: { id: 31337 },
+    sendTransaction: async (args: unknown) => {
+      const status = opts.deployStatus?.[sent.length] ?? "success";
+      sent.push(args);
+      const hash = tx(nextTx++);
+      // A reverted creation still names the address it WOULD have used.
+      receipts.set(hash, { status, contractAddress: address(20 + sent.length), transactionHash: hash, logs: [] });
+      return hash;
+    },
+    writeContract: async ({ args }: { args: readonly unknown[] }) => {
+      written.push(args[0]);
+      const requests = args[0] as { schema: `0x${string}`; data: readonly { data: `0x${string}` }[] }[];
+      const hash = tx(nextTx++);
+      let nextUID = 900 + written.length * 20;
+      const logs = requests.flatMap(request => request.data.map(() => attestedLog(request.schema, uid(nextUID++))));
+      receipts.set(hash, { status: "success", logs });
+      return hash;
+    },
+  };
+  const publicClient = {
+    readContract: async ({ functionName, args }: { functionName: string; args?: readonly unknown[] }) => {
+      if (functionName === "rootAnchorUID") return rootUID;
+      if (functionName === "resolvePath") {
+        if (args?.[0] === rootUID && args?.[1] === "transports") return transportsUID;
+        if (args?.[0] === transportsUID && args?.[1] === "data") return zero;
+        if (args?.[0] === transportsUID && args?.[1] === "onchain") return opts.onchainTransport ?? onchainTransportUID;
+      }
+      if (functionName === "resolveAnchor") return zero;
+      if (functionName === "dataByContentKey") return zero;
+      throw new Error(`unexpected readContract call: ${functionName}`);
+    },
+    waitForTransactionReceipt: async ({ hash }: { hash: `0x${string}` }) => {
+      const receipt = receipts.get(hash);
+      if (!receipt) throw new Error(`missing receipt for ${hash}`);
+      return receipt;
+    },
+  };
+  const upload = () =>
+    uploadOnchainFile({
+      name: "tiny.md",
+      bytes: new TextEncoder().encode("hello"),
+      contentType: "text/markdown",
+      parentAnchorUID,
+      fileAnchorRefUID: zero,
+      fileAnchorRecipient: account,
+      walletClient: walletClient as any,
+      publicClient: publicClient as any,
+      chainId: 31337,
+      easAddress,
+      indexerAddress,
+      indexerAbi: [],
+      anchorSchemaUID,
+      dataSchemaUID,
+      propertySchemaUID,
+      pinSchemaUID,
+      tagSchemaUID,
+      mirrorSchemaUID,
+      edgeResolverAddress,
+      edgeResolverAbi: [],
+    });
+  return { upload, sent, written };
+}
+
+test("uploadOnchainFile stops at a reverted chunk deploy: no manager, no file record", async () => {
+  const h = storageDeployHarness({ deployStatus: ["reverted"] });
+  await assert.rejects(h.upload(), /Chunk 1 of 1 was not deployed: its transaction reverted/);
+  assert.equal(h.sent.length, 1, "the manager must not be deployed over a chunk with no code");
+  assert.equal(h.written.length, 0, "no attestation may point at storage that is not there");
+});
+
+test("uploadOnchainFile stops at a reverted manager deploy: no file record", async () => {
+  const h = storageDeployHarness({ deployStatus: ["success", "reverted"] });
+  await assert.rejects(h.upload(), /Chunk manager was not deployed: its transaction reverted/);
+  assert.equal(h.sent.length, 2);
+  assert.equal(h.written.length, 0, "no MIRROR may name a manager address with no code");
+});
+
+test("uploadOnchainFile finds /transports/onchain before it deploys anything", async () => {
+  const h = storageDeployHarness({ onchainTransport: zero });
+  await assert.rejects(h.upload(), /Transport anchor '\/transports\/onchain' not found/);
+  assert.equal(h.sent.length, 0, "no chunk may be paid for when the MIRROR could never be attested");
+  assert.equal(h.written.length, 0);
+});

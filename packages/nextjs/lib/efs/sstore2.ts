@@ -33,6 +33,30 @@ import type { Abi } from "viem";
 export const CHUNK_SIZE = 24000;
 export const MAX_CHUNKS = 1000;
 
+/**
+ * The address a storage deploy left behind, or a thrown error when it left nothing.
+ *
+ * A contract-creation receipt names a `contractAddress` even when the transaction
+ * REVERTED (nodes derive it from sender + nonce), so the address alone proves
+ * nothing. A reverted chunk deploy would hand the manager an address with no code;
+ * the file record would then confirm on chain and never read back (the router
+ * answers "Storage contract has no code"). Every chunk and manager receipt goes
+ * through here before its address is used.
+ */
+export function deployedAddress(
+  receipt: { status: "success" | "reverted"; contractAddress?: `0x${string}` | null; transactionHash?: `0x${string}` },
+  what: string,
+): `0x${string}` {
+  if (receipt.status !== "success" || !receipt.contractAddress) {
+    const why = receipt.status === "success" ? "created no contract" : "reverted";
+    const tx = receipt.transactionHash ? ` (${receipt.transactionHash})` : "";
+    throw new Error(
+      `${what} was not deployed: its transaction ${why}${tx}. The upload stopped before anything was attested.`,
+    );
+  }
+  return receipt.contractAddress;
+}
+
 export const MOCK_CHUNKED_FILE_ABI = [
   {
     inputs: [{ internalType: "address[]", name: "_chunks", type: "address[]" }],

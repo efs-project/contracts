@@ -8,6 +8,7 @@ import { ArrowUpTrayIcon, LinkIcon, PlusIcon, TrashIcon } from "@heroicons/react
 import { useDeployedContractInfo, useScaffoldReadContract, useScaffoldWriteContract } from "~~/hooks/scaffold-eth";
 import { useTargetNetwork } from "~~/hooks/scaffold-eth/useTargetNetwork";
 import { GasRefusal, gasPolicyFor, mirrorUriGasProblem, onchainSizeProblem, policyGasFor } from "~~/lib/efs/gasPolicy";
+import { deployedAddress } from "~~/lib/efs/sstore2";
 import { EDGE_RESOLVER_ABI } from "~~/utils/efs/edgeResolver";
 import { clearFetchFileContentCache } from "~~/utils/efs/fetchFileContent";
 import { mirrorDisplay, mirrorWriteProblem, swarmGatewayUrl } from "~~/utils/efs/swarmDownload";
@@ -268,8 +269,16 @@ export const MirrorsPanel = ({
     }
   };
 
-  /** Create a MIRROR attestation referencing the DATA UID. Returns true if a tx was sent. */
-  const createMirrorAttestation = async (transportName: string, mirrorUri: string): Promise<boolean> => {
+  /**
+   * Create a MIRROR attestation referencing the DATA UID. Returns true if a tx was sent.
+   * Pass `knownTransportAnchorUID` when the caller already resolved it (the upload does,
+   * before it spends gas on storage).
+   */
+  const createMirrorAttestation = async (
+    transportName: string,
+    mirrorUri: string,
+    knownTransportAnchorUID?: `0x${string}`,
+  ): Promise<boolean> => {
     if (!mirrorSchemaUID || !dataUID) {
       notification.error("Mirror schema or DATA UID not available.");
       return false;
@@ -280,7 +289,7 @@ export const MirrorsPanel = ({
       notification.error(uriProblem);
       return false;
     }
-    const transportAnchorUID = await resolveTransportAnchorUID(transportName);
+    const transportAnchorUID = knownTransportAnchorUID ?? (await resolveTransportAnchorUID(transportName));
     if (!transportAnchorUID) {
       notification.error(
         transportName === "swarm"
@@ -401,6 +410,14 @@ export const MirrorsPanel = ({
       }
       const account = walletClient.account!;
 
+      // Look up the transport first: a chain without it can't take the MIRROR, so find
+      // that out before paying for any storage deploy.
+      const onchainTransportUID = await resolveTransportAnchorUID("onchain");
+      if (!onchainTransportUID) {
+        notification.error("Transport anchor '/transports/onchain' not found. Nothing was deployed.");
+        return;
+      }
+
       // SSTORE2 chunking
       const totalChunks = Math.ceil(dataBytes.length / chunkSize) || 1;
       notification.info(
@@ -441,8 +458,7 @@ export const MirrorsPanel = ({
           ...(gas !== undefined ? { gas } : {}),
         });
         const chunkReceipt = await publicClient.waitForTransactionReceipt({ hash });
-        if (!chunkReceipt.contractAddress) throw new Error("Chunk deployment failed");
-        chunkAddresses.push(chunkReceipt.contractAddress);
+        chunkAddresses.push(deployedAddress(chunkReceipt, `Chunk ${chunkAddresses.length + 1} of ${totalChunks}`));
         notification.info(`Deployed chunk ${chunkAddresses.length} of ${totalChunks}...`);
       }
 
@@ -464,10 +480,10 @@ export const MirrorsPanel = ({
         ...(managerGas !== undefined ? { gas: managerGas } : {}),
       });
       const managerReceipt = await publicClient.waitForTransactionReceipt({ hash: managerHash });
-      if (!managerReceipt.contractAddress) throw new Error("Manager deployment failed");
+      const managerAddress = deployedAddress(managerReceipt, "Chunk manager");
 
-      const mirrorUri = `web3://${managerReceipt.contractAddress}:${targetNetwork.id}`;
-      const submitted = await createMirrorAttestation("onchain", mirrorUri);
+      const mirrorUri = `web3://${managerAddress}:${targetNetwork.id}`;
+      const submitted = await createMirrorAttestation("onchain", mirrorUri, onchainTransportUID);
       if (!submitted) return;
 
       clearFetchFileContentCache();
@@ -478,7 +494,14 @@ export const MirrorsPanel = ({
       fetchMirrors();
     } catch (e) {
       console.error("Failed to upload on-chain mirror:", e);
-      notification.error(e instanceof GasRefusal ? e.message : "Failed to upload. See console.");
+      // A gas refusal is already written for the person; any other error shows its first
+      // line (a reverted deploy names itself), and the full error is in the console.
+      if (e instanceof GasRefusal) {
+        notification.error(e.message);
+      } else {
+        const why = e instanceof Error ? e.message.split("\n")[0].slice(0, 300) : "";
+        notification.error(why ? `Failed to upload: ${why}` : "Failed to upload. See console.");
+      }
     } finally {
       setIsSubmitting(false);
     }
