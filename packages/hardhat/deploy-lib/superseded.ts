@@ -1,5 +1,5 @@
 import { HardhatRuntimeEnvironment } from "hardhat/types";
-import { CREATEX_ADDRESS } from "./addresses";
+import { chainAddresses } from "./chain";
 
 // Phase D neutralization helper.
 //
@@ -12,7 +12,7 @@ import { CREATEX_ADDRESS } from "./addresses";
 // circuits. On a bare hardhat node with no CreateX they remain inert too (the core skips there as
 // well). Rebinding the downstream consumer scripts (02/03/06/07/08) to the proxies is deferred to D2.
 export async function legacySuperseded(hre: HardhatRuntimeEnvironment, script: string): Promise<boolean> {
-  const code = await hre.ethers.provider.getCode(CREATEX_ADDRESS);
+  const code = await hre.ethers.provider.getCode((await chainAddresses()).createx);
   if (code !== "0x") {
     console.log(`[${script}] superseded by deploy/00_efs_core.ts (orchestrated CREATE3 deploy) — skipping.`);
     return true;

@@ -1,7 +1,8 @@
 import * as dotenv from "dotenv";
 dotenv.config();
 import { boolEnv, envOr, positiveIntEnvOr } from "./env";
-import { HardhatUserConfig } from "hardhat/config";
+import { HUMANODE_BASE_FEE_GWEI } from "./deploy-lib/addresses";
+import { HardhatUserConfig, extendProvider } from "hardhat/config";
 import "@nomicfoundation/hardhat-ethers";
 import "@nomicfoundation/hardhat-chai-matchers";
 import "@typechain/hardhat";
@@ -13,6 +14,8 @@ import "hardhat-deploy-ethers";
 import "@openzeppelin/hardhat-upgrades";
 import { task } from "hardhat/config";
 import generateTsAbis from "./scripts/generateTsAbis";
+import { TxGasCapProvider } from "./gasCap";
+import "./tasks/deployChainPrereqs";
 import "./tasks/deployEfs";
 import "./tasks/deployEfsViews";
 import "./tasks/mirrorUpgrade";
@@ -109,6 +112,16 @@ const config: HardhatUserConfig = {
       // right node without editing this file. See AGENTS.md -> "Running alongside another project".
       url: envOr("LOCALHOST_RPC_URL", "http://127.0.0.1:8545"),
       gasPrice: 2_000_000_000, // 2 gwei - comfortably above any forked baseFee
+    },
+    // LOCAL rehearsal of a Humanode deploy — never a real network. Point it at the anvil that
+    // scripts/humanodeLocalChain.ts starts (chain id 14853, Shanghai, base fee pinned at Humanode's
+    // fixed fee). No `accounts`: transactions are signed by that node's own dev accounts.
+    humanodeLocal: {
+      url: envOr("HUMANODE_LOCAL_RPC_URL", "http://127.0.0.1:8571"),
+      // Bid exactly the fixed base fee as a legacy gas price. Asking the node would not do: like
+      // Humanode's eth_feeHistory, it quotes the next block below the fee it then charges. Set
+      // HUMANODE_BASE_FEE_GWEI for both this and the chain script if Humanode's fee has moved.
+      gasPrice: positiveIntEnvOr("HUMANODE_BASE_FEE_GWEI", HUMANODE_BASE_FEE_GWEI) * 1_000_000_000,
     },
     mainnet: {
       url: `https://eth-mainnet.alchemyapi.io/v2/${providerApiKey}`,
@@ -231,6 +244,9 @@ const config: HardhatUserConfig = {
     enabled: false,
   },
 };
+
+// Clamp every transaction's gas limit on chains that cap it (Humanode); a pass-through elsewhere.
+extendProvider(provider => new TxGasCapProvider(provider));
 
 // Extend the deploy task
 task("deploy").setAction(async (args, hre, runSuper) => {
