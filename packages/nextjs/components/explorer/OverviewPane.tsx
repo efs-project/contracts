@@ -80,7 +80,11 @@ export function OverviewPane(props: OverviewPaneProps) {
     indexerAddress
   );
   const hasContent =
-    state.kind === "markdown" || state.kind === "binary" || state.kind === "too-large" || state.kind === "error";
+    state.kind === "markdown" ||
+    state.kind === "binary" ||
+    state.kind === "too-large" ||
+    state.kind === "swarm" ||
+    state.kind === "error";
   const canCreate = state.kind === "none" && writeReady; // no README, and we can add one
   const canShowEdit = state.kind === "markdown" && state.source === "onchain" && writeReady;
   const showMirrorDisabled = state.kind === "markdown" && state.source === "mirror";
@@ -190,6 +194,12 @@ export function OverviewPane(props: OverviewPaneProps) {
       </div>
       <div className="p-3">
         {state.kind === "error" && <p className="text-error text-sm">{state.message}</p>}
+        {state.kind === "swarm" && (
+          <p className="text-sm opacity-80">
+            This folder&apos;s README.md is stored on Swarm, which the Overview doesn&apos;t show. Open it in the file
+            list to download it.
+          </p>
+        )}
         {state.kind === "too-large" && (
           <p className="text-sm opacity-70">Too large to preview ({Math.ceil(state.size / 1024)} KB).</p>
         )}

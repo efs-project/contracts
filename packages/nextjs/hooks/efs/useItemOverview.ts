@@ -10,7 +10,10 @@
  */
 import { useEffect, useState } from "react";
 import type { Abi, PublicClient } from "viem";
+import { useClaimReader } from "~~/hooks/efs/useClaimReader";
 import { FileNotFoundError, FileTooLargeError, fetchFileContent } from "~~/utils/efs/fetchFileContent";
+import { SwarmDownloadOnly, checkMirrorBytes, mirrorAction, mirrorKind, withTimeout } from "~~/utils/efs/swarmDownload";
+import { resolveGatewayUrl } from "~~/utils/efs/transports";
 import { MAX_RENDER_BYTES } from "~~/utils/markdown/limits";
 import { sniffContent } from "~~/utils/markdown/sniff";
 
@@ -30,6 +33,8 @@ export type OverviewState =
       source: "onchain" | "mirror";
     }
   | { kind: "too-large"; size: number }
+  /** The README is stored on Swarm, which the Overview never fetches (download it from the file list). */
+  | { kind: "swarm" }
   | { kind: "error"; message: string };
 
 export interface UseItemOverviewArgs {
@@ -49,6 +54,7 @@ export interface UseItemOverviewArgs {
 
 export function useItemOverview(args: UseItemOverviewArgs): OverviewState {
   const [state, setState] = useState<OverviewState>({ kind: "none" });
+  const claimReader = useClaimReader();
   useEffect(() => {
     const ready =
       args.enabled &&
@@ -84,6 +90,39 @@ export function useItemOverview(args: UseItemOverviewArgs): OverviewState {
           maxBytes: MAX_RENDER_BYTES,
         });
         if (cancelled) return;
+        // Like the file preview: a README fetched from an external mirror is checked against its
+        // author's fingerprint, and a mismatch isn't shown. A failed lookup doesn't block it.
+        if (fetched.source === "mirror" && fetched.mirrorUri && resolveGatewayUrl(fetched.mirrorUri)) {
+          // Not loaded yet: stay "loading". This effect re-runs when the reader arrives, so mirror bytes
+          // are never shown before they could be checked.
+          if (!claimReader) return;
+          let fileAnchor: string | null = null;
+          try {
+            fileAnchor = await withTimeout(
+              claimReader.resolveAnchor(args.anchorUID!, OVERVIEW_NAME, claimReader.dataSchema),
+              20_000,
+              "The README lookup timed out.",
+            );
+          } catch {
+            // Treated as a failed lookup below.
+          }
+          const outcome = fileAnchor
+            ? await checkMirrorBytes(claimReader, {
+                fileAnchor,
+                lenses: args.lensAddresses,
+                uri: fetched.mirrorUri,
+                bytes: fetched.bytes,
+              })
+            : "lookup-failed";
+          if (cancelled) return;
+          if (mirrorAction(mirrorKind(fetched.mirrorUri), outcome) === "refuse") {
+            setState({
+              kind: "error",
+              message: `Not shown. This copy of ${OVERVIEW_NAME} doesn't match the fingerprint its publisher recorded.`,
+            });
+            return;
+          }
+        }
         // Size cap (belt — the fetch already aborts past maxBytes), then sniff.
         if (fetched.bytes.length > MAX_RENDER_BYTES) {
           setState({ kind: "too-large", size: fetched.bytes.length });
@@ -105,6 +144,10 @@ export function useItemOverview(args: UseItemOverviewArgs): OverviewState {
         if (cancelled) return;
         if (e instanceof FileNotFoundError) {
           setState({ kind: "none" });
+          return;
+        }
+        if (e instanceof SwarmDownloadOnly) {
+          setState({ kind: "swarm" });
           return;
         }
         if (e instanceof FileTooLargeError) {
@@ -130,6 +173,7 @@ export function useItemOverview(args: UseItemOverviewArgs): OverviewState {
     args.routerAddress,
     !!args.routerAbi,
     !!args.publicClient,
+    claimReader,
   ]);
   return state;
 }

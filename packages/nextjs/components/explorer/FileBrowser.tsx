@@ -6,7 +6,9 @@ import { ListPreviewPane } from "./ListPreviewPane";
 import { MirrorsPanel } from "./MirrorsPanel";
 import { PdfJsFrame } from "./PdfJsFrame";
 import { PropertiesModal } from "./PropertiesModal";
+import { SwarmFileNotice } from "./SwarmFileNotice";
 import { TagModal } from "./TagModal";
+import { type Verification, VerificationBadge } from "./VerificationBadge";
 import { createPortal } from "react-dom";
 import { type Abi, zeroHash } from "viem";
 import { useAccount, usePublicClient, useReadContract } from "wagmi";
@@ -26,6 +28,7 @@ import {
   XMarkIcon,
 } from "@heroicons/react/24/outline";
 import { MarkdownView } from "~~/components/markdown/MarkdownView";
+import { useClaimReader } from "~~/hooks/efs/useClaimReader";
 import { useLensesDirectoryPage } from "~~/hooks/efs/useLensesDirectoryPage";
 import { useSortedData } from "~~/hooks/efs/useSortedData";
 import {
@@ -35,12 +38,24 @@ import {
   useTargetNetwork,
 } from "~~/hooks/scaffold-eth";
 import { useBackgroundOps } from "~~/services/store/backgroundOps";
+import { FolderWalkError, readFolderChildren } from "~~/utils/efs/directoryPaging";
 import { EDGE_RESOLVER_ABI, getEdgeResolverAddress } from "~~/utils/efs/edgeResolver";
 import { isFile, isList, isTopic } from "~~/utils/efs/efsTypes";
 import { computeExcludesPending, tagsRootGateDecision } from "~~/utils/efs/excludeFilter";
 import { clearFetchFileContentCache, fetchFileContent as fetchFileContentUtil } from "~~/utils/efs/fetchFileContent";
 import { SORT_OVERLAY_ABI } from "~~/utils/efs/sortOverlay";
-import { TRANSPORT_LABELS } from "~~/utils/efs/transports";
+import {
+  type CheckOutcome,
+  SwarmDownloadOnly,
+  type SwarmSelection,
+  currentSwarmSelection,
+  lookupAuthorClaim,
+  mirrorAction,
+  mirrorKind,
+  outcomeOf,
+  swarmReadScope,
+} from "~~/utils/efs/swarmDownload";
+import { TRANSPORT_LABELS, detectTransport, resolveGatewayUrl } from "~~/utils/efs/transports";
 import { safeDownloadName } from "~~/utils/markdown/downloadName";
 import { MAX_RENDER_BYTES } from "~~/utils/markdown/limits";
 import { looksLikePdf, sniffContent } from "~~/utils/markdown/sniff";
@@ -152,6 +167,7 @@ export const FileBrowser = ({
   sortRefreshKey = 0,
   directoryRefreshKey = 0,
   excludeRefreshKey = 0,
+  onFolderDeleted,
   reverseOrder = false,
 }: {
   currentAnchorUID: string | null;
@@ -161,7 +177,7 @@ export const FileBrowser = ({
   currentPathNames: string[];
   lensAddresses: string[];
   onNavigate: (uid: string, name: string) => void;
-  /** The file a deep link (`/explorer/<folder>/<file>`) points at. Opened in the
+  /** The file a deep link (`/#/<folder>/<file>`) points at. Opened in the
    *  side preview once it shows up in this folder's listing; closed when cleared. */
   urlFile?: { uid: string; name: string } | null;
   /** Writes a user's file selection back to the URL: `null` = preview closed,
@@ -189,6 +205,10 @@ export const FileBrowser = ({
    *  /tags/system on the fly). Drives the tagsRoot + exclude resolvers only — NOT
    *  the parent-driven directory refetch — so it can't race an unfiltered read. */
   excludeRefreshKey?: number;
+  /** Called after a folder delete in this folder ends, so the parent can
+   *  refresh views outside FileBrowser (the sidebar tree). Also called when
+   *  the delete fails partway, since earlier revokes may have landed. */
+  onFolderDeleted?: () => void;
   reverseOrder?: boolean;
 }) => {
   const [selectedDebugItem, setSelectedDebugItem] = useState<any | null>(null);
@@ -211,7 +231,19 @@ export const FileBrowser = ({
   const [fileContentType, setFileContentType] = useState<string | null>(null);
   const [fileTransportType, setFileTransportType] = useState<string>("onchain");
   const [isFileLoading, setIsFileLoading] = useState(false);
-  const [fetchError, setFetchError] = useState<string | null>(null);
+  const [fetchError, setFetchError] = useState<{
+    message: string;
+    swarm?: SwarmSelection & { contentType: string | null };
+    /** The fetched copy didn't match its author's fingerprint. */
+    mismatch?: boolean;
+  } | null>(null);
+  // How the previewed external bytes fared against their author's `contentHash` (null: on-chain bytes).
+  const [verification, setVerification] = useState<Verification | null>(null);
+  const claimReader = useClaimReader();
+  // The fetch reads the reader through a ref, so a fetch started before the contracts load waits for
+  // it instead of treating "not loaded yet" as a failed lookup (which would show unchecked bytes).
+  const claimReaderRef = useRef(claimReader);
+  claimReaderRef.current = claimReader;
   // PDF preview needs real PDF bytes. Browsers with a built-in viewer get the
   // native frame; without one (e.g. Android Chrome) that frame would just
   // download the file, so they get the sandboxed pdf.js renderer (ADR-0070).
@@ -806,6 +838,22 @@ export const FileBrowser = ({
   // pending — there's nothing to resolve, so we never deadlock there.
   const excludesPending = computeExcludesPending(drawerExcludeNamesKey, excludeResolved);
 
+  /** Show fetched bytes through the preview path for their type (blob URL for media/PDF, else text). */
+  const showFileBytes = (bytes: Uint8Array, contentTypeStr: string) => {
+    setFileContentType(contentTypeStr);
+    setFileBytes(bytes);
+    const useBlobUrl =
+      (contentTypeStr.startsWith("image/") && !contentTypeStr.includes("svg")) ||
+      contentTypeStr.startsWith("video/") ||
+      contentTypeStr.startsWith("audio/") ||
+      contentTypeStr === "application/pdf";
+    if (useBlobUrl) {
+      setFileContent(URL.createObjectURL(new Blob([bytes], { type: contentTypeStr })));
+    } else {
+      setFileContent(new TextDecoder().decode(bytes));
+    }
+  };
+
   const fetchFileContent = async (item: any) => {
     if (!efsRouter) {
       notification.error("EFSRouter not found. Please deploy.");
@@ -819,6 +867,7 @@ export const FileBrowser = ({
     setFileContentType(null);
     setFileTransportType("onchain");
     setFetchError(null);
+    setVerification(null);
     try {
       // Preview reads go straight through the same-origin wagmi transport:
       //   EFSRouter.request([...pathSegs], [{key:"lenses",value:csv}, ...]) via publicClient
@@ -849,13 +898,35 @@ export const FileBrowser = ({
       // Router-read + chunk-reassembly + external-mirror logic now lives in the
       // pure util (utils/efs/fetchFileContent.ts), shared with the Overview hook.
       // Cancellation (fetchId) and all setState stay here in the component.
-      const { bytes, contentType, transport } = await fetchFileContentUtil({
+      // The fingerprint lookup needs only the mirror URI, so it starts as soon as the router names
+      // the mirror and runs while the gateway download does. It waits for the chain reader rather
+      // than treat "not loaded yet" as a failed lookup, and stops waiting if the download fails.
+      let downloadFailed = false;
+      const startClaimLookup = (uri: string) =>
+        (async () => {
+          let reader = claimReaderRef.current;
+          for (let waited = 0; !reader && waited < 15_000; waited += 100) {
+            await new Promise(resolve => setTimeout(resolve, 100));
+            if (fetchId !== fetchIdRef.current || downloadFailed) return null;
+            reader = claimReaderRef.current;
+          }
+          return lookupAuthorClaim(reader, { fileAnchor: item.uid, lenses: lensAddresses, uri });
+        })();
+      let claimLookup: ReturnType<typeof startClaimLookup> | null = null;
+
+      const { bytes, contentType, transport, source, mirrorUri } = await fetchFileContentUtil({
         chainId: targetNetwork.id,
         routerAddress: efsRouter.address as `0x${string}`,
         routerAbi: efsRouter.abi as Abi,
         publicClient,
         lensAddresses,
         resourcePath: [...currentPathNames, item.name],
+        onMirrorUri: uri => {
+          if (detectTransport(uri) !== "data" && resolveGatewayUrl(uri)) claimLookup = startClaimLookup(uri);
+        },
+      }).catch((e: unknown) => {
+        downloadFailed = true;
+        throw e;
       });
 
       // Discard results from a superseded fetch (user clicked a different file).
@@ -864,37 +935,60 @@ export const FileBrowser = ({
       // type with A's value (then bail), leaving B showing A's transport (Gemini).
       if (fetchId !== fetchIdRef.current) return;
 
+      // An external mirror's bytes are checked against the winning author's own `contentHash` before
+      // they're shown: a mismatch is refused. No claim, one this Explorer can't read, or a failed lookup
+      // still previews, badged "Not checked" with the reason (live curated files carry legacy claims,
+      // and this path never blocked them).
+      let checked: Verification | null = null;
+      // Only bytes actually fetched over HTTP(S) can be checked (a magnet: mirror is never fetched).
+      if (source === "mirror" && mirrorUri && resolveGatewayUrl(mirrorUri)) {
+        // A cache hit doesn't call onMirrorUri, so the lookup starts here instead.
+        const claim = await (claimLookup ?? startClaimLookup(mirrorUri));
+        const outcome: CheckOutcome = claim ? outcomeOf(claim, bytes) : "lookup-failed";
+        if (fetchId !== fetchIdRef.current) return;
+        if (outcome === "mismatch" || mirrorAction(mirrorKind(mirrorUri), outcome) === "refuse") {
+          setFetchError({
+            message:
+              "This copy doesn't match the fingerprint the publisher recorded, so it may have been changed or damaged.",
+            mismatch: true,
+          });
+          return;
+        }
+        checked = outcome;
+      }
+      if (fetchId !== fetchIdRef.current) return;
+
       // External mirrors set a specific transport (ipfs/arweave/https/…); on-chain
       // bodies keep the default "onchain" set above. Matches the prior inline
       // setFileTransportType(detectTransport(externalUri)) behavior.
       if (transport !== "onchain") setFileTransportType(transport);
-
-      const contentTypeStr = contentType ?? "text/plain";
-      setFileContentType(contentTypeStr);
-      setFileBytes(bytes);
-
-      const useBlobUrl =
-        (contentTypeStr.startsWith("image/") && !contentTypeStr.includes("svg")) ||
-        contentTypeStr.startsWith("video/") ||
-        contentTypeStr.startsWith("audio/") ||
-        contentTypeStr === "application/pdf";
-
-      if (useBlobUrl) {
-        const blob = new Blob([bytes], { type: contentTypeStr });
-        const objectUrl = URL.createObjectURL(blob);
-        setFileContent(objectUrl);
-      } else {
-        // parse as utf-8 string
-        const text = new TextDecoder().decode(bytes);
-        setFileContent(text);
-      }
+      setVerification(checked);
+      showFileBytes(bytes, contentType ?? "text/plain");
     } catch (e: unknown) {
       if (fetchId !== fetchIdRef.current) return;
       const err = e as Error;
-      console.error("Failed to fetch file content", err);
+      if (!(err instanceof SwarmDownloadOnly)) console.error("Failed to fetch file content", err);
       setFileContent(null);
       setFileBytes(null);
-      setFetchError(err.message || String(e));
+      setVerification(null);
+      setFetchError({
+        message: err.message || String(e),
+        ...(err instanceof SwarmDownloadOnly
+          ? {
+              swarm: {
+                uri: err.publicUri,
+                contentType: err.contentType,
+                scope: swarmReadScope(
+                  targetNetwork.id,
+                  efsRouter.address,
+                  item.uid,
+                  [...currentPathNames, item.name],
+                  lensAddresses,
+                ),
+              },
+            }
+          : {}),
+      });
     } finally {
       // Only clear the loading flag if this fetch is still the active one —
       // a stale fetch completing should not stop the spinner for the newer request.
@@ -1497,7 +1591,45 @@ export const FileBrowser = ({
     setFileBytes(null);
     setFileContentType(null);
     setFetchError(null);
+    setVerification(null);
     setPreviewFullscreen(false);
+  };
+
+  // A router-selected public Swarm root for the file on screen, or null. The selection is
+  // scoped to the chain, router, anchor, path and ordered lenses it was read for.
+  const swarmUri = selectedFile
+    ? currentSwarmSelection(
+        fetchError?.swarm,
+        swarmReadScope(
+          targetNetwork.id,
+          efsRouter?.address,
+          selectedFile.uid,
+          [...currentPathNames, selectedFile.name],
+          lensAddresses,
+        ),
+      )
+    : null;
+  // The fetch this render's Swarm notice belongs to (read at render; checked when its bytes arrive).
+  const swarmFetchId = fetchIdRef.current;
+  // One notice per file and view: a new file never inherits the last one's check or download.
+  const swarmNoticeKey = selectedFile
+    ? JSON.stringify([targetNetwork.id, selectedFile.uid, swarmUri, lensAddresses])
+    : "";
+  // Swarm bytes that matched the publisher's fingerprint preview like any verified file, through the
+  // normal preview path for their type; clearing the Swarm selection swaps the notice for that preview.
+  const showVerifiedSwarm = (bytes: Uint8Array, forFetch: number) => {
+    // Only for the fetch the notice was rendered for: never land one file's bytes under the next.
+    if (forFetch !== fetchIdRef.current) return;
+    const contentType = fetchError?.swarm?.contentType ?? "application/octet-stream";
+    setFetchError(null);
+    setFileTransportType("swarm");
+    setVerification("verified");
+    showFileBytes(bytes, contentType);
+  };
+  const reloadSelectedFile = () => {
+    if (!selectedFile) return;
+    clearFetchFileContentCache();
+    fetchFileContent(selectedFile).catch(e => console.error("Failed to reload file", e));
   };
 
   // Download the currently-previewed file from the raw fetched bytes — NOT from
@@ -1589,6 +1721,7 @@ export const FileBrowser = ({
       !connectedAddress ||
       !dataSchemaUID ||
       !efsFileViewInfo ||
+      !indexerInfo ||
       !tagSchemaUID
     ) {
       throw new Error("Not ready — reconnect wallet and try again.");
@@ -1628,50 +1761,55 @@ export const FileBrowser = ({
       })) as `0x${string}`;
       if (visibilityTagUID && visibilityTagUID !== zeroHash) tagUIDs.push(visibilityTagUID);
 
-      // Walk direct children in 500-item pages.
-      let start = 0n;
-      const PAGE = 500n;
-      // Hard safety cap — 50 pages = 25K children per folder. If a folder is bigger than that
-      // we stop paginating (the user can delete remaining content by navigating in).
-      for (let page = 0; page < 50; page++) {
-        let children: any[] = [];
-        try {
-          children = (await publicClient.readContract({
-            address: efsFileViewInfo.address as `0x${string}`,
-            abi: efsFileViewInfo.abi,
-            functionName: "getDirectoryPage",
-            args: [folder, start, PAGE, dataSchema, propertySchema],
-          })) as any[];
-        } catch (e) {
-          console.warn("Subtree walk: getDirectoryPage failed at folder", folder, e);
-          break;
-        }
-        if (!children || children.length === 0) break;
+      // Every direct child, paged by the indexer's child count (directoryPaging.ts): a failed
+      // read, a folder over 25,000 children or one that changes mid-walk stops the scan here,
+      // before anything is revoked, instead of returning part of the folder as all of it.
+      let children: any[];
+      try {
+        children = await readFolderChildren(
+          async () =>
+            (await publicClient.readContract({
+              address: indexerInfo.address as `0x${string}`,
+              abi: CHILDREN_COUNT_ABI,
+              functionName: "getChildrenCount",
+              args: [folder],
+            })) as bigint,
+          async (start, length) =>
+            (await publicClient.readContract({
+              address: efsFileViewInfo.address as `0x${string}`,
+              abi: efsFileViewInfo.abi,
+              functionName: "getDirectoryPage",
+              args: [folder, start, length, dataSchema, propertySchema],
+            })) as any[],
+        );
+      } catch (e) {
+        if (e instanceof FolderWalkError) throw e;
+        throw new Error(
+          "Could not read everything inside this folder, so nothing was removed. Check your connection and try again.",
+          { cause: e },
+        );
+      }
 
-        for (const child of children) {
-          const childUID = child.uid as `0x${string}`;
-          if (!childUID || childUID === zeroHash) continue;
-          if (childUID === tagsRoot || childUID === sortsAnchorUID) continue;
-          const schema = (child.schema as string | undefined)?.toLowerCase();
-          if (schema === (dataSchema as string).toLowerCase()) {
-            // File anchor — collect placement PINs under this file.
-            fileCount += 1;
-            const childPins = await collectUserFilePlacementPins(childUID);
-            pinUIDs.push(...childPins);
-          } else if (listSchemaUID && schema === (listSchemaUID as string).toLowerCase()) {
-            // List anchor — placed like a file (not a folder). Collect the user's list
-            // placement PIN and do NOT recurse (a list anchor has no folder children).
-            fileCount += 1;
-            const listPins = await collectUserListPlacementPin(childUID);
-            pinUIDs.push(...listPins);
-          } else {
-            // Subfolder — queue for recursion.
-            queue.push(childUID);
-          }
+      for (const child of children) {
+        const childUID = child.uid as `0x${string}`;
+        if (!childUID || childUID === zeroHash) continue;
+        if (childUID === tagsRoot || childUID === sortsAnchorUID) continue;
+        const schema = (child.schema as string | undefined)?.toLowerCase();
+        if (schema === (dataSchema as string).toLowerCase()) {
+          // File anchor — collect placement PINs under this file.
+          fileCount += 1;
+          const childPins = await collectUserFilePlacementPins(childUID);
+          pinUIDs.push(...childPins);
+        } else if (listSchemaUID && schema === (listSchemaUID as string).toLowerCase()) {
+          // List anchor — placed like a file (not a folder). Collect the user's list
+          // placement PIN and do NOT recurse (a list anchor has no folder children).
+          fileCount += 1;
+          const listPins = await collectUserListPlacementPin(childUID);
+          pinUIDs.push(...listPins);
+        } else {
+          // Subfolder — queue for recursion.
+          queue.push(childUID);
         }
-
-        if (BigInt(children.length) < PAGE) break;
-        start += PAGE;
       }
     }
 
@@ -1685,7 +1823,7 @@ export const FileBrowser = ({
     ops: ReturnType<typeof useBackgroundOps.getState>,
     opId: string,
   ) => {
-    if (!publicClient) return;
+    if (!publicClient) throw new Error("Not ready — reconnect wallet and try again.");
     const CHUNK_SIZE = 50;
     const total = edgesBySchema.reduce((acc, g) => acc + g.uids.length, 0);
     if (total === 0) return;
@@ -1701,7 +1839,16 @@ export const FileBrowser = ({
           },
           { silent: true },
         );
-        if (txHash) await publicClient.waitForTransactionReceipt({ hash: txHash });
+        // easWrite answers undefined, after its own toast, when it sends nothing (wallet on another
+        // network, no wallet). Reporting the delete as done then would be a write that never happened.
+        if (!txHash) {
+          throw new Error(
+            done === 0
+              ? "No transaction was sent, so nothing was removed. Check your wallet's network and try again."
+              : `Stopped after ${done} of ${total}: the next transaction was not sent. Check your wallet's network and try again.`,
+          );
+        }
+        await publicClient.waitForTransactionReceipt({ hash: txHash }); // a revert already threw in easWrite
         done += chunk.length;
       }
     }
@@ -1900,14 +2047,46 @@ export const FileBrowser = ({
       );
       clearFetchFileContentCache();
       if (selectedFile?.uid === item.uid) closePreview();
+      onFolderDeleted?.();
       await refetchLensItems();
       setDeleteConfirm(null);
     } catch (e: any) {
       console.error("Folder delete failed:", e);
+      // Revokes go in chunks, so some may have landed before this one failed.
+      // A tree re-read is harmless if none did.
+      onFolderDeleted?.();
       const msg = e?.shortMessage ?? e?.message ?? "Delete failed.";
       notification.error(msg);
       ops.fail(opId, msg);
-      setDeleteConfirm(prev => (prev ? { ...prev, status: "ready", error: msg } : prev));
+      // Some batches may have landed. Their UIDs are revoked now, and EAS refuses to revoke one
+      // twice, so a retry with the old list would fail on its first batch. Scan again and offer
+      // only what is still active, with the scope shown, so a retry says what it will do.
+      setDeleteConfirm(prev => (prev ? { ...prev, status: "scanning", error: msg } : prev));
+      try {
+        const scan = await scanSubtree(item.uid as `0x${string}`);
+        const left = scan.pinUIDs.length + scan.tagUIDs.length;
+        setDeleteConfirm(prev =>
+          prev && prev.item.uid === item.uid
+            ? {
+                ...prev,
+                status: "ready",
+                pinUIDs: scan.pinUIDs,
+                tagUIDs: scan.tagUIDs,
+                folderCount: scan.folderCount,
+                fileCount: scan.fileCount,
+                error: left === 0 ? `${msg} A new scan finds nothing of yours left in this folder.` : msg,
+              }
+            : prev,
+        );
+        if (left === 0) await refetchLensItems();
+      } catch (rescan: any) {
+        const why = rescan?.shortMessage ?? rescan?.message ?? "Scan failed.";
+        setDeleteConfirm(prev =>
+          prev && prev.item.uid === item.uid
+            ? { ...prev, status: "ready", pinUIDs: [], tagUIDs: [], error: `${msg} ${why}` }
+            : prev,
+        );
+      }
     }
   };
 
@@ -2129,14 +2308,17 @@ export const FileBrowser = ({
               <h3 className="font-bold text-sm truncate">{selectedFile.name}</h3>
             </div>
             <div className="flex items-center gap-1 flex-shrink-0">
-              <button
-                className="btn btn-ghost btn-sm btn-circle"
-                onClick={handleDownload}
-                disabled={!fileBytes}
-                title="Download"
-              >
-                <ArrowDownTrayIcon className="w-4 h-4" />
-              </button>
+              {/* A Swarm file is downloaded from its notice, through the fingerprint check. */}
+              {!swarmUri && (
+                <button
+                  className="btn btn-ghost btn-sm btn-circle"
+                  onClick={handleDownload}
+                  disabled={!fileBytes}
+                  title="Download"
+                >
+                  <ArrowDownTrayIcon className="w-4 h-4" />
+                </button>
+              )}
               <button
                 className="btn btn-ghost btn-sm btn-circle"
                 onClick={() => setPreviewFullscreen(true)}
@@ -2156,6 +2338,7 @@ export const FileBrowser = ({
               <span className="badge badge-sm badge-outline">
                 {TRANSPORT_LABELS[fileTransportType as keyof typeof TRANSPORT_LABELS] || fileTransportType}
               </span>
+              {verification && <VerificationBadge state={verification} />}
               <span className="text-xs text-base-content/50">{fileContentType}</span>
             </div>
           )}
@@ -2165,11 +2348,31 @@ export const FileBrowser = ({
               <div className="flex items-center justify-center h-32">
                 <span className="loading loading-spinner loading-lg text-primary"></span>
               </div>
+            ) : swarmUri ? (
+              <SwarmFileNotice
+                key={swarmNoticeKey}
+                uri={swarmUri === "unsupported" ? null : swarmUri}
+                fileAnchorUID={selectedFile.uid}
+                lensAddresses={lensAddresses}
+                fileName={selectedFile.name}
+                onReload={reloadSelectedFile}
+                onVerified={bytes => showVerifiedSwarm(bytes, swarmFetchId)}
+              />
             ) : fetchError ? (
-              <div className="text-center text-error">
-                <p className="font-semibold mb-1">Failed to load file</p>
-                <p className="text-xs opacity-70 break-all">{fetchError}</p>
-              </div>
+              fetchError.mismatch ? (
+                <div className="mx-auto max-w-md text-left" role="alert">
+                  <h4 className="font-semibold text-error mb-1">Not shown</h4>
+                  <p className="text-sm">{fetchError.message}</p>
+                  <p className="text-sm mt-2">
+                    Try again later, or open another copy from the Mirrors list (those aren&apos;t checked).
+                  </p>
+                </div>
+              ) : (
+                <div className="text-center text-error">
+                  <p className="font-semibold mb-1">Failed to load file</p>
+                  <p className="text-xs opacity-70 break-all">{fetchError.message}</p>
+                </div>
+              )
             ) : fileContent ? (
               fileContentType?.includes("image/svg") ? (
                 // Render SVG as <img> data URI to prevent XSS from untrusted content
@@ -2300,9 +2503,21 @@ export const FileBrowser = ({
               <XMarkIcon className="w-6 h-6" />
             </button>
 
-            {/* File name */}
-            <div className="absolute top-4 left-1/2 -translate-x-1/2 text-white/70 text-sm font-medium">
-              {selectedFile.name}
+            {/* File name, with the same transport and fingerprint badges as the side preview.
+                Clicks here must not reach the backdrop, which closes the viewer. */}
+            <div
+              className="absolute top-4 left-1/2 -translate-x-1/2 max-w-[60vw] flex flex-col items-center gap-1"
+              onClick={e => e.stopPropagation()}
+            >
+              <div className="text-white/70 text-sm font-medium truncate max-w-full">{selectedFile.name}</div>
+              {fileContent && !isFileLoading && fileContentType && (
+                <div className="flex gap-1.5 items-center">
+                  <span className="badge badge-sm badge-outline text-white/70">
+                    {TRANSPORT_LABELS[fileTransportType as keyof typeof TRANSPORT_LABELS] || fileTransportType}
+                  </span>
+                  {verification && <VerificationBadge state={verification} />}
+                </div>
+              )}
             </div>
 
             {/* Gallery nav arrows */}
@@ -2333,11 +2548,32 @@ export const FileBrowser = ({
             <div className="max-w-[90vw] max-h-[85vh] overflow-auto" onClick={e => e.stopPropagation()}>
               {isFileLoading ? (
                 <span className="loading loading-spinner loading-lg text-white"></span>
+              ) : swarmUri ? (
+                <SwarmFileNotice
+                  key={swarmNoticeKey}
+                  uri={swarmUri === "unsupported" ? null : swarmUri}
+                  fileAnchorUID={selectedFile.uid}
+                  lensAddresses={lensAddresses}
+                  fileName={selectedFile.name}
+                  onReload={reloadSelectedFile}
+                  onVerified={bytes => showVerifiedSwarm(bytes, swarmFetchId)}
+                  dark
+                />
               ) : fetchError ? (
-                <div className="text-center text-error">
-                  <p className="font-semibold mb-1">Failed to load file</p>
-                  <p className="text-xs opacity-70 break-all">{fetchError}</p>
-                </div>
+                fetchError.mismatch ? (
+                  <div className="mx-auto max-w-md text-left text-white" role="alert">
+                    <h4 className="font-semibold text-error mb-1">Not shown</h4>
+                    <p className="text-sm">{fetchError.message}</p>
+                    <p className="text-sm mt-2">
+                      Try again later, or open another copy from the Mirrors list (those aren&apos;t checked).
+                    </p>
+                  </div>
+                ) : (
+                  <div className="text-center text-error">
+                    <p className="font-semibold mb-1">Failed to load file</p>
+                    <p className="text-xs opacity-70 break-all">{fetchError.message}</p>
+                  </div>
+                )
               ) : fileContent ? (
                 fileContentType?.includes("image/svg") ? (
                   // Render SVG as <img> data URI to prevent XSS from untrusted content
@@ -2497,7 +2733,9 @@ export const FileBrowser = ({
                 return (
                   <div className="mt-4 space-y-2 text-sm">
                     {deleteConfirm.error && <div className="text-error">{deleteConfirm.error}</div>}
-                    {totalEdges === 0 ? (
+                    {deleteConfirm.error && totalEdges === 0 ? null : totalEdges === 0 ? (
+                      // Only when the scan FINISHED and found nothing: after a failed scan this
+                      // sentence would claim the folder is empty of the person's content.
                       <div className="text-base-content/70">
                         Nothing of yours to delete here. Anchors are permanent, and this folder contains no file
                         placements or visibility tags you authored.

@@ -7,10 +7,18 @@ import { useAccount, usePublicClient, useWalletClient } from "wagmi";
 import { ArrowUpTrayIcon, LinkIcon, PlusIcon, TrashIcon } from "@heroicons/react/24/outline";
 import { useDeployedContractInfo, useScaffoldReadContract, useScaffoldWriteContract } from "~~/hooks/scaffold-eth";
 import { useTargetNetwork } from "~~/hooks/scaffold-eth/useTargetNetwork";
-import { CHUNK_SIZE, MAX_CHUNKS, MAX_ONCHAIN_SIZE } from "~~/lib/efs/sstore2";
+import { CHUNK_SIZE, MAX_CHUNKS, MAX_ONCHAIN_SIZE, deployedAddress } from "~~/lib/efs/sstore2";
 import { EDGE_RESOLVER_ABI } from "~~/utils/efs/edgeResolver";
 import { clearFetchFileContentCache } from "~~/utils/efs/fetchFileContent";
-import { TRANSPORT_DISPLAY_ORDER, TRANSPORT_LABELS, detectTransport, resolveGatewayUrl } from "~~/utils/efs/transports";
+import { mirrorDisplay, mirrorWriteProblem, swarmGatewayUrl } from "~~/utils/efs/swarmDownload";
+import {
+  SWARM_TRANSPORT_MISSING,
+  TRANSPORT_DISPLAY_ORDER,
+  TRANSPORT_LABELS,
+  detectTransport,
+  isWritableTransport,
+  resolveGatewayUrl,
+} from "~~/utils/efs/transports";
 import { ensureWalletChain, notification } from "~~/utils/scaffold-eth";
 
 const MOCK_CHUNKED_FILE_ABI = [
@@ -259,15 +267,27 @@ export const MirrorsPanel = ({
     }
   };
 
-  /** Create a MIRROR attestation referencing the DATA UID. Returns true if a tx was sent. */
-  const createMirrorAttestation = async (transportName: string, mirrorUri: string): Promise<boolean> => {
+  /**
+   * Create a MIRROR attestation referencing the DATA UID. Returns true if a tx was sent.
+   * Pass `knownTransportAnchorUID` when the caller already resolved it (the upload does,
+   * before it spends gas on storage).
+   */
+  const createMirrorAttestation = async (
+    transportName: string,
+    mirrorUri: string,
+    knownTransportAnchorUID?: `0x${string}`,
+  ): Promise<boolean> => {
     if (!mirrorSchemaUID || !dataUID) {
       notification.error("Mirror schema or DATA UID not available.");
       return false;
     }
-    const transportAnchorUID = await resolveTransportAnchorUID(transportName);
+    const transportAnchorUID = knownTransportAnchorUID ?? (await resolveTransportAnchorUID(transportName));
     if (!transportAnchorUID) {
-      notification.error(`Transport anchor '/transports/${transportName}' not found.`);
+      notification.error(
+        transportName === "swarm"
+          ? SWARM_TRANSPORT_MISSING
+          : `Transport anchor '/transports/${transportName}' not found.`,
+      );
       return false;
     }
     const encodedMirror = ethers.AbiCoder.defaultAbiCoder().encode(
@@ -304,12 +324,18 @@ export const MirrorsPanel = ({
       // `data:` is not a paste-able mirror target — inline bytes are created by the
       // upload path (which seeds them only when /transports/data exists). Reject here
       // too so a pasted data: URI can't attempt a MIRROR against the dormant anchor.
-      if (detected === "unknown" || detected === "data") {
+      if (!isWritableTransport(detected)) {
         notification.error(
           detected === "data"
             ? "Inline data: URIs aren't a mirror target — upload the file instead."
-            : "Unrecognized URI scheme. Use web3://, ipfs://, ar://, https://, or magnet:",
+            : "Unrecognized URI scheme. Use web3://, ipfs://, ar://, https://, bzz:// or magnet:",
         );
+        setIsSubmitting(false);
+        return;
+      }
+      const problem = mirrorWriteProblem(newUri);
+      if (problem) {
+        notification.error(problem);
         setIsSubmitting(false);
         return;
       }
@@ -349,6 +375,14 @@ export const MirrorsPanel = ({
         return;
       }
 
+      // Look up the transport first: a chain without it can't take the MIRROR, so find
+      // that out before paying for any storage deploy.
+      const onchainTransportUID = await resolveTransportAnchorUID("onchain");
+      if (!onchainTransportUID) {
+        notification.error("Transport anchor '/transports/onchain' not found. Nothing was deployed.");
+        return;
+      }
+
       // SSTORE2 chunking
       const totalChunks = Math.ceil(dataBytes.length / CHUNK_SIZE) || 1;
       notification.info(
@@ -372,8 +406,7 @@ export const MirrorsPanel = ({
           chain: targetNetwork,
         });
         const chunkReceipt = await publicClient.waitForTransactionReceipt({ hash });
-        if (!chunkReceipt.contractAddress) throw new Error("Chunk deployment failed");
-        chunkAddresses.push(chunkReceipt.contractAddress);
+        chunkAddresses.push(deployedAddress(chunkReceipt, `Chunk ${chunkAddresses.length + 1} of ${totalChunks}`));
         notification.info(`Deployed chunk ${chunkAddresses.length} of ${totalChunks}...`);
       }
 
@@ -389,10 +422,10 @@ export const MirrorsPanel = ({
         chain: targetNetwork,
       });
       const managerReceipt = await publicClient.waitForTransactionReceipt({ hash: managerHash });
-      if (!managerReceipt.contractAddress) throw new Error("Manager deployment failed");
+      const managerAddress = deployedAddress(managerReceipt, "Chunk manager");
 
-      const mirrorUri = `web3://${managerReceipt.contractAddress}:${targetNetwork.id}`;
-      const submitted = await createMirrorAttestation("onchain", mirrorUri);
+      const mirrorUri = `web3://${managerAddress}:${targetNetwork.id}`;
+      const submitted = await createMirrorAttestation("onchain", mirrorUri, onchainTransportUID);
       if (!submitted) return;
 
       clearFetchFileContentCache();
@@ -403,7 +436,9 @@ export const MirrorsPanel = ({
       fetchMirrors();
     } catch (e) {
       console.error("Failed to upload on-chain mirror:", e);
-      notification.error("Failed to upload. See console.");
+      // Show why (a reverted deploy names itself); the full error is in the console.
+      const why = e instanceof Error ? e.message.split("\n")[0].slice(0, 300) : "";
+      notification.error(why ? `Failed to upload: ${why}` : "Failed to upload. See console.");
     } finally {
       setIsSubmitting(false);
     }
@@ -469,12 +504,22 @@ export const MirrorsPanel = ({
             // raw URI a live link — only a RESOLVED http(s) gateway URL is clickable, so javascript:/data:
             // and other active-content schemes render as inert text and can't be navigated. The raw URI is
             // still shown (truncated, in title) for inspection. Render/scheme safety is the client's job.
-            const gwUrl = resolveGatewayUrl(m.uri);
+            // This all-attester discovery list never offers a Swarm download: the download lives in the
+            // preview, bound to the router's lens-scoped choice. A bzz:// row is labelled Swarm whatever
+            // transport anchor it was filed under.
+            const shown = mirrorDisplay(m.uri);
+            const label = shown.label;
+            // A public Swarm root links to the build's gateway: a convenience copy, not the checked preview.
+            // Never for a plain-http (local) Bee: /bzz/ shares the node's API origin, so a publisher's
+            // HTML opened there would run same-origin with that node's API.
+            const swarmLink = shown.swarm && !shown.hidden ? swarmGatewayUrl(m.uri) : null;
+            const swarmHref = swarmLink?.startsWith("https://") ? swarmLink : null;
+            const gwUrl = shown.hidden ? null : shown.swarm ? swarmHref : resolveGatewayUrl(m.uri);
             const safeHref = gwUrl && /^https?:\/\//i.test(gwUrl) ? gwUrl : null;
             return (
               <div key={m.uid} className="flex items-center gap-1.5 text-xs group">
                 <span className="badge badge-xs badge-outline shrink-0">
-                  {getTransportLabel(m.transportDefinition)}
+                  {shown.swarm ? TRANSPORT_LABELS.swarm : getTransportLabel(m.transportDefinition)}
                 </span>
                 {safeHref ? (
                   <a
@@ -482,13 +527,14 @@ export const MirrorsPanel = ({
                     target="_blank"
                     rel="noopener noreferrer nofollow"
                     className="truncate text-primary hover:underline"
-                    title={m.uri}
+                    title={swarmHref ? `Opens an unverified copy on ${new URL(swarmHref).host}` : label}
                   >
-                    {m.uri}
+                    {label}
+                    {swarmHref && <span className="sr-only"> (opens an unverified copy)</span>}
                   </a>
                 ) : (
-                  <span className="truncate text-base-content/50" title={m.uri}>
-                    {m.uri}
+                  <span className="truncate text-base-content/50" title={label}>
+                    {label}
                   </span>
                 )}
                 {connectedAddress && m.attester.toLowerCase() === connectedAddress.toLowerCase() && (

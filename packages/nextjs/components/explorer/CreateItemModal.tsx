@@ -2,22 +2,26 @@
 
 import { useEffect, useRef, useState } from "react";
 import { ethers } from "ethers";
-import { decodeEventLog, encodeAbiParameters, parseAbiItem, zeroAddress, zeroHash } from "viem";
+import { type Abi, decodeEventLog, encodeAbiParameters, parseAbiItem, zeroAddress, zeroHash } from "viem";
 import { usePublicClient, useReadContract, useWalletClient } from "wagmi";
 import { Cog6ToothIcon, StopIcon } from "@heroicons/react/24/outline";
 import { useSortDiscovery } from "~~/hooks/efs/useSortDiscovery";
 import { useDeployedContractInfo, useScaffoldWriteContract } from "~~/hooks/scaffold-eth";
 import { useTargetNetwork } from "~~/hooks/scaffold-eth/useTargetNetwork";
-import { createExternalFileReference, uploadOnchainFile } from "~~/lib/efs/uploadOnchainFile";
+import { createFolder } from "~~/lib/efs/createFolder";
+import { type AttestFn, createExternalFileReference, uploadOnchainFile } from "~~/lib/efs/uploadOnchainFile";
 import { useBackgroundOps } from "~~/services/store/backgroundOps";
 import { type ClassifiedContainer, childAnchorParent } from "~~/utils/efs/containers";
 import { EDGE_RESOLVER_ABI, getEdgeResolverAddress } from "~~/utils/efs/edgeResolver";
 import { SORT_OVERLAY_ABI } from "~~/utils/efs/sortOverlay";
+import { fetchSwarmBytes, mirrorWriteProblem } from "~~/utils/efs/swarmDownload";
 import {
   CANONICAL_CONTENT_HASH,
+  SWARM_TRANSPORT_MISSING,
   TRANSPORT_LABELS,
   computeContentHash,
   detectTransport,
+  isWritableTransport,
   resolveGatewayUrl,
 } from "~~/utils/efs/transports";
 import { ensureWalletChain, notification } from "~~/utils/scaffold-eth";
@@ -257,6 +261,32 @@ export const CreateItemModal = ({
   // break cleanly on the next safe boundary (can't abort an already-broadcast tx).
   const cancelledRef = useRef(false);
   const publicClient = usePublicClient({ chainId: targetNetwork.id });
+
+  // Whether this chain can file a Swarm mirror: it needs a /transports/swarm anchor. Checked when a
+  // bzz:// link is pasted, so the person learns it before Fetch Info or Create, not after.
+  const [swarmTransportMissing, setSwarmTransportMissing] = useState(false);
+  const pastedSwarm = detectTransport(pasteUri) === "swarm";
+  useEffect(() => {
+    setSwarmTransportMissing(false);
+    if (!pastedSwarm || !publicClient || !indexer) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const read = (functionName: string, args?: readonly unknown[]) =>
+          publicClient.readContract({ address: indexer.address, abi: indexer.abi as Abi, functionName, args });
+        const root = (await read("rootAnchorUID")) as `0x${string}`;
+        const transports = (await read("resolvePath", [root, "transports"])) as `0x${string}`;
+        const swarm =
+          transports === zeroHash ? zeroHash : ((await read("resolvePath", [transports, "swarm"])) as string);
+        if (!cancelled) setSwarmTransportMissing(swarm === zeroHash);
+      } catch {
+        // Unknown: the write path checks again and says so if it's missing.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [pastedSwarm, publicClient, indexer]);
   const { data: walletClient } = useWalletClient();
 
   // Sync external `creationType` prop to internal state + dialog visibility.
@@ -297,6 +327,25 @@ export const CreateItemModal = ({
   /** Fetch content info from a pasted URI via its gateway. */
   const handleFetchInfo = async () => {
     if (!pasteUri) return;
+    if (detectTransport(pasteUri) === "swarm") {
+      // Through the build's Swarm gateway, with the same bounded, no-redirect fetch the Explorer reads with.
+      // The hash is computed from the bytes; Bee's content type isn't trusted, so set that by hand.
+      const fetchedUri = pasteUri;
+      setIsFetchingInfo(true);
+      setShowPasteDetails(true);
+      try {
+        const bytes = await fetchSwarmBytes(fetchedUri);
+        if (latestPasteUriRef.current !== fetchedUri) return;
+        setPasteSize(String(bytes.length));
+        setPasteContentHash(computeContentHash(bytes));
+        notification.success("Size and fingerprint computed from the Swarm copy. Set the content type yourself.");
+      } catch (e) {
+        notification.error(e instanceof Error ? e.message : "Couldn't fetch the Swarm file.");
+      } finally {
+        setIsFetchingInfo(false);
+      }
+      return;
+    }
     const gatewayUrl = resolveGatewayUrl(pasteUri);
     if (!gatewayUrl) {
       notification.error("Cannot fetch info for this URI type. Enter values manually.");
@@ -622,7 +671,21 @@ export const CreateItemModal = ({
     }
   };
 
+  // One submit at a time. `isSubmitting` is state, so it disables the button only after a
+  // re-render, and Enter in the name field doesn't check it at all: a second press during the
+  // balance read used to start a second write (two ANCHORs, one reverting as a duplicate).
+  const submitLockRef = useRef(false);
   const handleSubmit = async () => {
+    if (submitLockRef.current) return;
+    submitLockRef.current = true;
+    try {
+      await submitItem();
+    } finally {
+      submitLockRef.current = false;
+    }
+  };
+
+  const submitItem = async () => {
     if (!currentAnchorUID || !newName || !walletClient || !publicClient || !internalType) return;
     if (!ensureWalletChain(walletClient, targetNetwork.id, targetNetwork.name)) return;
     const nameError = validateAnchorName(newName);
@@ -673,86 +736,47 @@ export const CreateItemModal = ({
 
     try {
       if (internalType === "Folder") {
-        const encodedName = ethers.AbiCoder.defaultAbiCoder().encode(["string", "bytes32"], [nfcName, ethers.ZeroHash]);
+        // Folder creation lives in the `createFolder` seam: it ends with THIS account's
+        // visibility TAG active, whether or not the name's anchor already existed, and
+        // reports what it actually wrote. (It used to skip the TAG when the anchor was
+        // already there, and to toast success when the TAG failed — both left a folder
+        // that confirmed on chain and never showed in the listing.)
+        if (!indexer) throw new Error("Indexer contract is not available on this network.");
+        const edgeResolverAddress = await getEdgeResolverAddress(targetNetwork.id);
+        if (!edgeResolverAddress) throw new Error("Could not find EdgeResolver address.");
+        const outcome = await createFolder({
+          name: nfcName,
+          parentAnchorUID: currentAnchorUID as `0x${string}`,
+          anchorParent: anchorParent(),
+          account: walletClient.account.address,
+          publicClient,
+          attest: attest as unknown as AttestFn,
+          indexerAddress: indexer.address as `0x${string}`,
+          indexerAbi: indexer.abi as Abi,
+          edgeResolverAddress,
+          edgeResolverAbi: EDGE_RESOLVER_ABI as unknown as Abi,
+          anchorSchemaUID: anchorSchemaUID as `0x${string}`,
+          tagSchemaUID: tagSchemaUID as `0x${string}`,
+          dataSchemaUID: dataSchemaUID as `0x${string}`,
+          onProgress: msg => ops.log(opId, msg),
+        });
+        const newAnchorUID = outcome.anchorUID;
 
-        let newAnchorUID: `0x${string}` | undefined;
-        if (indexer) {
-          try {
-            const existingUID = (await publicClient.readContract({
-              address: indexer.address as `0x${string}`,
-              abi: indexer.abi,
-              functionName: "resolveAnchor",
-              args: [currentAnchorUID as `0x${string}`, nfcName, ethers.ZeroHash as `0x${string}`],
-            })) as `0x${string}`;
-            if (existingUID && existingUID !== ethers.ZeroHash) {
-              newAnchorUID = existingUID;
-              ops.log(opId, "Folder already exists; reusing anchor.");
-            }
-          } catch (e) {
-            console.warn("Failed to check if anchor exists", e);
-          }
+        if (outcome.kind === "exists") {
+          // Nothing was written, so say so plainly instead of reporting a creation.
+          notification.info(`A folder named "${nfcName}" already exists here. Nothing was written.`);
+          handleClose();
+          // The listing may predate it (another tab, another device): refresh it anyway.
+          onFolderCreated?.(newAnchorUID, nfcName);
+          ops.complete(opId, "Folder already exists; nothing was written.");
+          return;
         }
 
-        if (!newAnchorUID) {
-          const parent = anchorParent();
-          const txHash = await attest(
-            {
-              functionName: "attest",
-              args: [
-                {
-                  schema: anchorSchemaUID as `0x${string}`,
-                  data: {
-                    recipient: parent.recipient,
-                    expirationTime: 0n,
-                    revocable: false,
-                    refUID: parent.refUID,
-                    data: encodedName as `0x${string}`,
-                    value: 0n,
-                  },
-                },
-              ],
-            },
-            { silent: true },
-          );
-          if (!txHash) throw new Error("No txHash returned for ANCHOR creation.");
-          const receipt = await publicClient.waitForTransactionReceipt({ hash: txHash });
-          newAnchorUID = extractUIDFromReceipt(receipt);
-          if (!newAnchorUID) throw new Error("Could not extract new Anchor UID");
-
-          // Visibility TAG — folder visibility is tag-only (ADR-0038 / ADR-0041).
-          // A folder appears in a lens-scoped listing iff at least one lens attester
-          // has an active TAG(definition=dataSchemaUID, refUID=folder). A TAG is active iff
-          // it exists and is not EAS-revoked — weight is opaque metadata (ADR-0041 §4).
-          // weight=1n is the conventional default; the kernel does not interpret it.
-          const encodedTag = ethers.AbiCoder.defaultAbiCoder().encode(["bytes32", "int256"], [dataSchemaUID, 1n]);
-          try {
-            const tagTx = await attest(
-              {
-                functionName: "attest",
-                args: [
-                  {
-                    schema: tagSchemaUID as `0x${string}`,
-                    data: {
-                      recipient: ethers.ZeroAddress,
-                      expirationTime: 0n,
-                      revocable: true,
-                      refUID: newAnchorUID,
-                      data: encodedTag as `0x${string}`,
-                      value: 0n,
-                    },
-                  },
-                ],
-              },
-              { silent: true },
-            );
-            if (!tagTx) throw new Error("Visibility TAG attestation failed.");
-            await publicClient.waitForTransactionReceipt({ hash: tagTx });
-          } catch (e) {
-            console.warn("Empty-folder visibility tag failed; folder will remain hidden until it has content.", e);
-          }
-        }
-
-        notification.success("Folder created successfully.");
+        notification.success(
+          outcome.kind === "created"
+            ? "Folder created successfully."
+            : `A folder named "${nfcName}" was already here; it is now listed under your account.`,
+        );
         handleClose();
 
         if (sortOverlayAddress && indexerAddress && currentAnchorUID && walletClient?.account && publicClient) {
@@ -834,7 +858,7 @@ export const CreateItemModal = ({
           }
         }
 
-        if (newAnchorUID) onFolderCreated?.(newAnchorUID, nfcName);
+        onFolderCreated?.(newAnchorUID, nfcName);
         ops.complete(opId, "Folder ready.");
         return;
       }
@@ -941,13 +965,19 @@ export const CreateItemModal = ({
       // SSTORE2). Pasting a data: URI as an external "link" is nonsensical and, on a
       // deploy without /transports/data, would burn DATA/PROPERTY writes then abort on
       // the missing transport anchor. Reject before any attestation is sent.
-      if (detected === "unknown" || detected === "data") {
+      if (!isWritableTransport(detected)) {
         const msg =
           detected === "data"
             ? `Inline data: URIs aren't a paste-link target — upload the file instead.`
-            : `Unsupported URI scheme. Supported: web3://, ipfs://, ar://, https://, magnet:`;
+            : `Unsupported URI scheme. Supported: web3://, ipfs://, ar://, https://, bzz://, magnet:`;
         notification.error(msg);
         ops.fail(opId, msg);
+        return;
+      }
+      const problem = mirrorWriteProblem(pasteUri);
+      if (problem) {
+        notification.error(problem);
+        ops.fail(opId, problem);
         return;
       }
       const transportName = detected;
@@ -1253,9 +1283,15 @@ export const CreateItemModal = ({
               />
               {pasteUri && (
                 <label className="label">
-                  <span className="label-text-alt text-base-content/50">
-                    Detected: {TRANSPORT_LABELS[detectTransport(pasteUri)]}
-                  </span>
+                  {mirrorWriteProblem(pasteUri) || (pastedSwarm && swarmTransportMissing) ? (
+                    <span className="label-text-alt text-error">
+                      {mirrorWriteProblem(pasteUri) ?? SWARM_TRANSPORT_MISSING}
+                    </span>
+                  ) : (
+                    <span className="label-text-alt text-base-content/50">
+                      Detected: {TRANSPORT_LABELS[detectTransport(pasteUri)]}
+                    </span>
+                  )}
                 </label>
               )}
             </div>
@@ -1276,19 +1312,24 @@ export const CreateItemModal = ({
                     </span>
                   )}
                 </span>
-                {pasteUri && detectTransport(pasteUri) !== "magnet" && detectTransport(pasteUri) !== "onchain" && (
-                  <button
-                    type="button"
-                    className="btn btn-xs btn-outline"
-                    onClick={e => {
-                      e.stopPropagation();
-                      handleFetchInfo();
-                    }}
-                    disabled={isFetchingInfo}
-                  >
-                    {isFetchingInfo ? "Fetching..." : "Fetch Info"}
-                  </button>
-                )}
+                {pasteUri &&
+                  isWritableTransport(detectTransport(pasteUri)) &&
+                  !mirrorWriteProblem(pasteUri) &&
+                  !(pastedSwarm && swarmTransportMissing) &&
+                  detectTransport(pasteUri) !== "magnet" &&
+                  detectTransport(pasteUri) !== "onchain" && (
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-outline"
+                      onClick={e => {
+                        e.stopPropagation();
+                        handleFetchInfo();
+                      }}
+                      disabled={isFetchingInfo}
+                    >
+                      {isFetchingInfo ? "Fetching..." : "Fetch Info"}
+                    </button>
+                  )}
               </button>
               {showPasteDetails && (
                 <div className="mt-2 pl-4 border-l-2 border-base-300 flex flex-col gap-2">

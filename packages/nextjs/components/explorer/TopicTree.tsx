@@ -1,7 +1,6 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useRouter } from "next/navigation";
 import type { PathItem } from "./types";
 import { zeroHash } from "viem";
 import { useAccount } from "wagmi";
@@ -14,12 +13,14 @@ import {
   UserCircleIcon,
 } from "@heroicons/react/24/outline";
 import { useDisplayName } from "~~/hooks/efs/useDisplayName";
+import { useHashRoute } from "~~/hooks/efs/useHashRoute";
 import { useLensesDirectoryPage } from "~~/hooks/efs/useLensesDirectoryPage";
 import { useSortedData } from "~~/hooks/efs/useSortedData";
 import { useDeployedContractInfo, useScaffoldReadContract } from "~~/hooks/scaffold-eth";
 import { useTargetNetwork } from "~~/hooks/scaffold-eth/useTargetNetwork";
 import type { ClassifiedContainer } from "~~/utils/efs/containers";
 import { isTopic } from "~~/utils/efs/efsTypes";
+import { formatHashRoute, pushHashRoute } from "~~/utils/efs/hashRoute";
 
 const RECENT_ADDRESSES_KEY = "efs.recentAddresses";
 const RECENT_ATTESTATIONS_KEY = "efs.recentAttestations";
@@ -31,6 +32,9 @@ const RECENT_MAX = 20;
 // name is a schema/attestation UID in lowercase 0x-hex (64 hex chars). Cheap
 // string test; no extra chain reads.
 const ALIAS_ANCHOR_NAME_RE = /^0x[0-9a-f]{64}$/;
+
+/** A folder create or delete: `key` goes up by one each time, `folderUID` is the folder it was made in. */
+export type TreeRefresh = { key: number; folderUID: string | null };
 
 const TreeNode = ({
   uid,
@@ -49,6 +53,7 @@ const TreeNode = ({
   activeSortInfoUID,
   sortOverlayAddress,
   sortRefreshKey,
+  treeRefresh,
 }: {
   uid: string;
   name: string;
@@ -68,6 +73,8 @@ const TreeNode = ({
   activeSortInfoUID?: string | null;
   sortOverlayAddress?: `0x${string}`;
   sortRefreshKey?: number;
+  /** Set after a folder is created or deleted, naming the folder it changed. */
+  treeRefresh?: TreeRefresh;
 }) => {
   const hasLenses = lensAddresses && lensAddresses.length > 0;
   const lockedToLenses = useRef(false);
@@ -97,7 +104,11 @@ const TreeNode = ({
   // in this sidebar. Partial break of the folder-hide guarantee, tracked in
   // docs/FUTURE_WORK.md ("TopicTree navigation pane is not exclude-filtered").
   // Fix = thread the resolved exclude defs through here too.
-  const { items: lensChildren, isLoading: isLensLoading } = useLensesDirectoryPage({
+  const {
+    items: lensChildren,
+    isLoading: isLensLoading,
+    refresh: refreshLensChildren,
+  } = useLensesDirectoryPage({
     parentAnchor: uid as `0x${string}`,
     dataSchemaUID: dataSchemaUID as `0x${string}`,
     lensAddresses,
@@ -110,6 +121,22 @@ const TreeNode = ({
     // tree would render spinners for a deliberately-empty scope.
     enabled: useLensesQuery && lensAddresses.length > 0,
   });
+
+  // The lens read above doesn't watch blocks (the unscoped read does), so a
+  // folder created or deleted under this one only shows once this node
+  // re-reads. The node for the folder the change was made in does, even if
+  // the user has since opened another folder. A node that mounts after a
+  // change already reads fresh, so it skips the key it was born with.
+  // refresh() empties this node's children while it re-reads, so the whole
+  // subtree below it mounts again: open folders under it re-read too, and
+  // folders expanded by hand there close.
+  const handledTreeRefreshKey = useRef(treeRefresh?.key);
+  useEffect(() => {
+    if (!treeRefresh || treeRefresh.key === handledTreeRefreshKey.current) return;
+    handledTreeRefreshKey.current = treeRefresh.key;
+    if (uid !== treeRefresh.folderUID) return;
+    refreshLensChildren().catch(e => console.error("Folder tree refetch failed", e));
+  }, [treeRefresh, uid, refreshLensChildren]);
 
   const isLoading = useLensesQuery ? isLensLoading : isStandardLoading;
   const children = useLensesQuery ? (lensAddresses.length === 0 ? [] : lensChildren) : standardChildren;
@@ -207,6 +234,7 @@ const TreeNode = ({
                 activeSortInfoUID={activeSortInfoUID}
                 sortOverlayAddress={sortOverlayAddress}
                 sortRefreshKey={sortRefreshKey}
+                treeRefresh={treeRefresh}
               />
             ))}
           </ul>
@@ -304,7 +332,8 @@ const AddressEntry = ({
 };
 
 const AddressesBranch = ({ activeAddress }: { activeAddress?: string | null }) => {
-  const router = useRouter();
+  const route = useHashRoute();
+  const go = (segment: string) => pushHashRoute(formatHashRoute({ chain: route?.chain, segments: [segment] }));
   const { address: connectedAddress } = useAccount();
   // System default lens = SystemAccount (ADR-0053), the bootstrap/system author.
   // Not `Indexer.DEPLOYER()` (which now returns `owner()` — the Safe post-transfer,
@@ -327,8 +356,6 @@ const AddressesBranch = ({ activeAddress }: { activeAddress?: string | null }) =
       /* ignore */
     }
   }, [activeAddress]);
-
-  const go = (addr: string) => router.push(`/explorer/${addr}`);
 
   const activeLower = activeAddress?.toLowerCase();
   const connectedLower = connectedAddress?.toLowerCase();
@@ -391,7 +418,8 @@ const AddressesBranch = ({ activeAddress }: { activeAddress?: string | null }) =
 };
 
 const SchemasBranch = ({ activeUID }: { activeUID?: string | null }) => {
-  const router = useRouter();
+  const route = useHashRoute();
+  const go = (segment: string) => pushHashRoute(formatHashRoute({ chain: route?.chain, segments: [segment] }));
   const { data: anchorUID } = useScaffoldReadContract({ contractName: "Indexer", functionName: "ANCHOR_SCHEMA_UID" });
   const { data: propertyUID } = useScaffoldReadContract({
     contractName: "Indexer",
@@ -410,7 +438,7 @@ const SchemasBranch = ({ activeUID }: { activeUID?: string | null }) => {
 
   // Per ADR-0033 an alias anchor at root whose *name* is the schema UID in lowercase 0x-hex
   // is the EFS-native representation of the schema. The router prefers the alias anchor over
-  // the raw schema UID when walking, so linking to `/explorer/<schemaUID>` lands on the alias
+  // the raw schema UID when walking, so linking to `#/<schemaUID>` lands on the alias
   // whenever one exists and falls through to raw JSON otherwise.
   const items: { label: string; uid: string | undefined }[] = [
     { label: "ANCHOR", uid: anchorUID as string | undefined },
@@ -435,7 +463,7 @@ const SchemasBranch = ({ activeUID }: { activeUID?: string | null }) => {
               className={`w-full flex items-center gap-2 px-2 py-1 rounded-md hover:bg-base-200 disabled:opacity-40 ${
                 isActive ? "bg-primary/20 text-primary font-bold border-l-2 border-primary" : ""
               }`}
-              onClick={() => it.uid && router.push(`/explorer/${it.uid.toLowerCase()}`)}
+              onClick={() => it.uid && go(it.uid.toLowerCase())}
               disabled={!it.uid || it.uid === zeroHash}
             >
               <CircleStackIcon className="w-4 h-4 opacity-70 flex-shrink-0" />
@@ -507,7 +535,8 @@ const AttestationEntry = ({
 };
 
 const AttestationsBranch = ({ activeUID }: { activeUID?: string | null }) => {
-  const router = useRouter();
+  const route = useHashRoute();
+  const openSegment = (segment: string) => pushHashRoute(formatHashRoute({ chain: route?.chain, segments: [segment] }));
   const { address: connectedAddress } = useAccount();
   // System default lens = SystemAccount (ADR-0053), not `Indexer.DEPLOYER()`
   // (now `owner()` — the Safe, which authors nothing). See AddressesBranch.
@@ -542,7 +571,7 @@ const AttestationsBranch = ({ activeUID }: { activeUID?: string | null }) => {
     } catch {
       /* ignore */
     }
-    router.push(`/explorer/${trimmed}`);
+    openSegment(trimmed);
     setInput("");
   };
 
@@ -601,6 +630,8 @@ export type TopicTreeProps = {
   activeSortInfoUID?: string | null;
   sortOverlayAddress?: `0x${string}`;
   sortRefreshKey?: number;
+  /** Set after a folder is created or deleted, so the lens-mode tree re-reads the folder it changed. */
+  treeRefresh?: TreeRefresh;
 };
 
 export const TopicTree = ({
@@ -614,6 +645,7 @@ export const TopicTree = ({
   activeSortInfoUID,
   sortOverlayAddress,
   sortRefreshKey,
+  treeRefresh,
 }: TopicTreeProps) => {
   const { targetNetwork } = useTargetNetwork();
 
@@ -671,6 +703,7 @@ export const TopicTree = ({
               activeSortInfoUID={activeSortInfoUID}
               sortOverlayAddress={resolvedSortOverlayAddress}
               sortRefreshKey={sortRefreshKey}
+              treeRefresh={treeRefresh}
             />
 
             <Branch

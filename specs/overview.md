@@ -80,9 +80,9 @@ The Sepolia freeze set is **nine** schemas: ANCHOR, DATA, MIRROR, PIN, TAG, PROP
 | **LIST** | no | Curated collection declaration. Permanent identity (like DATA). Fields: `bool allowsDuplicates, bool appendOnly, uint8 targetType, bytes32 targetSchema, uint256 maxEntries`. Three modes: ANY (0), ADDR (1), SCHEMA (2). Enforced by ListResolver. ADR-0044, ADR-0047. |
 | **LIST_ENTRY** | yes | Member entry in a LIST — pure membership identity. Fields: `bytes32 listUID, bytes32 target` (ADR-0046; order + free-text label are PIN-bound PROPERTYs on the stable entry UID, not fields). Per-attester lens storage with wide EntryRecord[] for O(N) on-chain iteration. Enforced by ListEntryResolver. ADR-0044, ADR-0046. |
 | **REDIRECT** | yes | Trust-scoped "this points at that" — canonical/dedup (`sameAs`), version supersession (`supersededBy`), path symlinks. Fields: `bytes32 target, uint16 kind` (FROZEN). `refUID` = source. Kinds `0=sameAs / 1=supersededBy / 2=symlink / 3+=reserved` (taxonomy is resolver+client logic, not in the UID). Write-time guards only (no self-loop, per-kind typing) by AliasResolver; read-time multi-hop resolution is client/spec. ADR-0050. |
-| **WHITEOUT** | yes | **Additive 10th schema — registered post-freeze (ADR-0055), NOT in the frozen nine.** Cross-lens negative mask / overlay delete: an empty-payload pure-identity marker on a path ANCHOR (`refUID` = the suppressed child) that, in a lens scan, is a *negative terminal* — serve empty, stop, no fall-through to lower lenses. Own `WhiteoutResolver`. Applied by `EFSRouter`/`EFSFileView` (listing + path walk + `getFilesAtPath`); a deep link into a whited path 404s. Un-delete = `eas.revoke()`; `WhiteoutResolver.getActiveWhiteout(parent,attester,child)` recovers the live UID. |
+| **WHITEOUT** | yes | **Additive 10th schema (ADR-0055), NOT in the frozen nine. Sepolia: implemented in source, not deployed** (no resolver, schema not registered, live router/file view not wired — readback in `docs/CHAINS.md`). Cross-lens negative mask / overlay delete: an empty-payload pure-identity marker on a path ANCHOR (`refUID` = the suppressed child) that, in a lens scan, is a *negative terminal* — serve empty, stop, no fall-through to lower lenses. Own `WhiteoutResolver`. Applied by `EFSRouter`/`EFSFileView` (listing + path walk + `getFilesAtPath`); a deep link into a whited path 404s. Un-delete = `eas.revoke()`; `WhiteoutResolver.getActiveWhiteout(parent,attester,child)` recovers the live UID. |
 
-Full field definitions and resolver wiring: `02-Data-Models-and-Schemas.md`. The Sepolia **freeze set is the nine schemas above**; WHITEOUT is added *additively after* the freeze (a new schema + resolver orphans nothing), exactly how SORT_INFO and any future primitive join.
+Full field definitions and resolver wiring: `02-Data-Models-and-Schemas.md`. The Sepolia **freeze set is the nine schemas above**; WHITEOUT is designed to be added *additively after* the freeze (a new schema + resolver orphans nothing), exactly how SORT_INFO and any future primitive join; on Sepolia that additive deploy has **not** happened yet.
 
 **Cardinality lives in the schema UID** (ADR-0041). PIN and TAG share one resolver contract but distinct schema UIDs. Smart-contract readers and subgraph indexers see the schema UID and know whether to call a singular or list-shaped reader — zero EFS-specific decoding.
 
@@ -100,7 +100,7 @@ Full field definitions and resolver wiring: `02-Data-Models-and-Schemas.md`. The
 | ListEntryResolver | LIST_ENTRY schema hook. Wide EntryRecord[] storage, swap-and-pop removal, per-attester lens. | Yes | No — baked into LIST_ENTRY_SCHEMA_UID at registration |
 | ListReader | Stateless view over ListEntryResolver + EAS. getMode, length, entries, countOf, typed accessors. | No | Yes — address not baked into any schema UID |
 | AliasResolver | REDIRECT schema hook (ADR-0050). Write-time guards only: no self-loop, per-kind typing (sameAs/supersededBy → DATA↔DATA; symlink → Anchor source). No read-time resolution. | No | No — baked into REDIRECT_SCHEMA_UID at registration |
-| WhiteoutResolver | WHITEOUT schema hook (ADR-0055, additive post-freeze). Write-guards the negative marker (source is an ANCHOR, empty payload, revocable); keeps a per-`(parent,attester,child)` active-UID + per-parent discovery index; readers `isWhitedOut`/`getActiveWhiteout`/`getChildrenWhitedOut`. Not `Ownable` (config is `initialize()`-only). | Minimal | No — baked into WHITEOUT_SCHEMA_UID at registration |
+| WhiteoutResolver | WHITEOUT schema hook (ADR-0055, additive post-freeze; **not deployed on Sepolia**). Write-guards the negative marker (source is an ANCHOR, empty payload, revocable); keeps a per-`(parent,attester,child)` active-UID + per-parent discovery index; readers `isWhitedOut`/`getActiveWhiteout`/`getChildrenWhitedOut`. Not `Ownable` (config is `initialize()`-only). | Minimal | No — baked into WHITEOUT_SCHEMA_UID at registration |
 
 "Not redeployable" means the contract's address is baked into one or more schema UIDs at registration. Replacing it breaks every attestation under those schemas.
 
@@ -122,16 +122,90 @@ Typical new upload: **~5 transactions** for small (≤ 4 KB) files using the `da
 
 ## Read flow (what `web3://<router>/path/file.png` does)
 
-1. Router parses the URL: path segments + `?lenses=`, `?caller=`.
+1. Router parses the URL: path segments + `?lenses=`, `?caller=`. A repeated `lenses` key extends the list in order (at most 20 lenses in all); an empty value adds no one, so `?lenses=A&lenses=` serves as `?lenses=A`. A lens token counts as an address only when nothing but spaces follows its 40 hex digits; anything else matches no one (ADR-0019).
 2. **Top-level segment is classified** into one of four container flavors (ADR-0033): Ethereum address, EAS schema UID, EAS attestation UID, or anchor name. Address seeds `currentParent` with `bytes32(uint160(addr))`; anchor names seed `rootAnchorUID`. For schema and attestation UIDs, the router first checks for an **alias anchor** — a root-child anchor whose name is the UID in lowercase 0x-hex — and seeds `currentParent` with the alias if present; otherwise it seeds the raw UID. Alias anchors let schemas and attestations carry EFS-native metadata (human label PROPERTY, sub-anchors, TAGs) without conflating with the raw EAS record. When the container is an address and `?lenses=` wasn't given, the router defaults lenses to `[caller, segmentAddr, system]` — the `system` tail (ADR-0053/0039) matches the default-lens fallback every other flavor gets, so address browsing still surfaces canonical defaults.
-3. Walks the remaining path segments using `EFSIndexer.resolvePath` — every flavor reduces to a bytes32 parent, so the walk is the same code path.
-4. For each lens attester in order, queries `EdgeResolver` for the active placement PIN at that Anchor → DATA (cardinality-1, O(1) read). First attester with a match wins. Returns the DATA UID plus that attester's address. With no `?lenses=`, the attester order is `[caller, system]` (or just `[system]` if no caller) — `system` = the `SystemAccount` address (ADR-0053), the default-lens tail, replacing the former deployer-EOA fallback. **WHITEOUT negative terminal (ADR-0055):** while walking the lens stack, the first lens with an active whiteout on the path (and no own positive PIN above it) terminates with **empty** — no fall-through to lower lenses — so a deletion stays gone; the same per-segment terminal applies to intermediate path segments (and the alias-container seed), so a deep link into a whited path 404s rather than serving lower-lens content.
+3. Walks the remaining path segments using `EFSIndexer.resolvePath` — every flavor reduces to a bytes32 parent, so the walk is the same code path. Each segment is first **re-encoded to the canonical anchor-name form** (specs/02): generic web3:// clients percent-decode segments, so `my notes.txt` arrives decoded and is looked up as `my%20notes.txt`. Already-canonical input (what the SDK and explorer send) passes through unchanged.
+4. For each lens attester in order, queries `EdgeResolver` for the active placement PIN at that Anchor → DATA (cardinality-1, O(1) read). First attester with a match wins. Returns the DATA UID plus that attester's address. With no `?lenses=`, the attester order is `[caller, system]` (or just `[system]` if no caller) — `system` = the `SystemAccount` address (ADR-0053), the default-lens tail, replacing the former deployer-EOA fallback. **WHITEOUT negative terminal (ADR-0055; applies only where WHITEOUT is deployed and the router is wired to it — not yet on Sepolia):** while walking the lens stack, the first lens with an active whiteout on the path (and no own positive PIN above it) terminates with **empty** — no fall-through to lower lenses — so a deletion stays gone; the same per-segment terminal applies to intermediate path segments (and the alias-container seed), so a deep link into a whited path 404s rather than serving lower-lens content.
 5. Finds the best MIRROR for the DATA **from the same attester**, by transport priority: `web3:// > ar:// > ipfs:// > magnet: > https://`. Skips revoked mirrors and invalid URIs. Capped at 500 mirror scans per request.
 6. Finds the `contentType` PROPERTY **from the same attester** on the DATA. Falls back to `application/octet-stream`.
 7. Serves:
-   - **`web3://` mirror** → reads SSTORE2 chunks via `extcodecopy`, concatenates, returns the bytes. Multi-chunk files use EIP-7617 chunk pagination. The mirror target is an `EFSBytesStore` (ADR-0057), which also implements ERC-5219 — so the same `web3://<store>` URI resolves directly in a generic web3:// client (`web3protocol`, w3link, eth.limo) without going through this router. Only **same-chain** `web3://` mirrors are read on-chain: a `web3://<addr>:<otherChainId>` mirror (chainId ≠ the router's chain) is served as a `message/external-body` redirect for the client to follow cross-chain, since the router can only `extcodecopy` contracts on its own chain (ADR-0058).
-   - **Other transports** → returns HTTP 200 with `Content-Type: message/external-body; access-type=URL; URL="<mirror>"; content-type="<mime>"`. Clients follow the redirect.
+   - **`web3://` mirror** → reads SSTORE2 chunks via `extcodecopy`, concatenates, returns the bytes. Multi-chunk files use EIP-7617 chunk pagination. The mirror target is an `EFSBytesStore` (ADR-0057), which also implements ERC-5219 — so the same `web3://<store>` URI resolves directly in a generic web3:// client (`web3protocol`, w3link, eth.limo) without going through this router. The store's own 200 responses carry `Cache-Control: public, max-age=31536000, immutable` (its bytes can never change); the router sends no cache header, because a lens can re-point a path. Only **same-chain** `web3://` mirrors that name the store itself are read on-chain: a `web3://<addr>:<otherChainId>` mirror (chainId ≠ the router's chain) is served as a `message/external-body` redirect for the client to follow cross-chain, since the router can only `extcodecopy` contracts on its own chain (ADR-0058). So is one that names a path or query on its target (`/` or `?` plus at least one more byte after the address and optional `:chainId`, as in `web3://<site>/logo.png`), which only the target's own ERC-5219 `request()` can answer; a lone trailing `/` or `?`, or any other trailing bytes, still reads the store itself. A same-chain target with no code is skipped, path or not, so a lower mirror from the same author serves instead. Among one author's `web3://` mirrors, a live same-chain store wins over a newer redirect. The address is read as `web3://0x<40 hex>`; without the `0x` the URI must be at least 49 bytes long, so a bare `web3://<40 hex>` or `web3://<40 hex>/` is skipped as malformed.
+   - **Other transports** → returns HTTP 200 with `Content-Type: message/external-body; access-type=URL; URL="<mirror>"; content-type="<mime>"`. EFS clients (the SDK, the explorer) follow the redirect. **Generic web3:// clients do not:** `web3protocol-js` — the client behind w3link and evm-browser — does not implement `message/external-body`, so a file whose winning mirror is off-chain renders **empty** there (issue #34). EFS treats `web3://` as its **on-chain** transport: files meant to open in any web3:// client need a `web3://` (or `data:`) mirror; off-chain mirrors are for EFS-aware clients.
    - **No DATA + schema/attestation container** → returns HTTP 200 `application/json` with the raw schema or attestation fields (useful for `web3://<router>/<schemaUID>` discovery).
+
+**Fingerprint checks in the v1 Explorer.** When the router serves a file from an
+external mirror the Explorer fetches over HTTP (`https://`, `ipfs://`, `ar://`, a
+Swarm gateway), it first re-derives the router's winning lens (first attester
+with an active placement PIN) and requires the mirror among that author's active
+mirrors in the window the router scans (the author's newest 500 entries). It
+then reads **that author's** `contentHash` PROPERTY (specs/10 §2.2: base16, or
+base32 accepted on read) and checks the fetched bytes before showing them. The
+file preview starts that lookup as soon as the router names the mirror, so it
+runs alongside the download, and waits for the chain reader rather than show
+bytes it couldn't check yet. The badges appear in the side preview and in
+fullscreen:
+
+- **match** → shown through the normal preview for the file's type, badged
+  **Fingerprint matches** (it proves the bytes are the publisher's, not that
+  they're safe);
+- **mismatch** → not shown;
+- no claim, one it can't read, or a failed lookup → for `https`/`ipfs`/`ar`,
+  shown as before but badged **Not checked** with the reason (live curated files
+  still carry legacy `0x` claims).
+
+The folder Overview's mirror-served `README.md` gets the same check and refuses a
+mismatch; it shows no badge.
+
+**Deliberate asymmetry; don't make it consistent.** `https`/`ipfs`/`ar` *fail
+open* (anything but a mismatch is shown), because live Sepolia already holds 67
+curated files whose `contentHash` is a legacy bare-`0x` keccak claim, and such a
+claim is not evidence of tampering. Swarm *fails closed* (only a verified copy is
+shown), because there is no legacy Swarm content to break. Both go through one
+shared check (`checkMirrorBytes`, or its halves `lookupAuthorClaim` +
+`outcomeOf`) and one policy (`mirrorAction`) in
+`packages/nextjs/utils/efs/swarmDownload.ts`.
+
+**Swarm in the v1 Explorer.** A MIRROR with a public `bzz://<64 lowercase hex>`
+root (optional trailing slash) is labelled **Swarm**. Set
+`NEXT_PUBLIC_SWARM_GATEWAY` at build time to a Bee API origin (e.g.
+`https://api.gateway.ethswarm.org`, not a gateway's landing page) with CORS GET
+for the Explorer origin; it is normalised (case, default port) and anything that
+isn't a bare origin is refused with a visible message. There is no default. Plain
+`http://` is accepted only for `localhost`/`127.0.0.1`/`[::1]` and only with
+`NEXT_PUBLIC_SWARM_GATEWAY_ALLOW_LOCAL_HTTP=1` (a local Bee or test mock).
+
+- **With an author claim**, the Explorer fetches `/bzz/<root>/` (no redirects,
+  cookies, referrer or cache; gives up after 30 s without data; at most 16 MiB),
+  checks it as above and previews a match like any verified file. A mismatch is
+  refused. Moving to another file, chain or lens list cancels a fetch in flight.
+- **With no claim**, nothing is previewed. The person can save the bytes from an
+  explicit "Download without checking" button, as an inert
+  `application/octet-stream` attachment under the sanitized anchor name.
+- **With a claim it can't read**, nothing is fetched: the author made a claim
+  the Explorer can't honour (fail closed, like the SDK's `malformed-claim`).
+- A Swarm-served `README.md` gets a note in the Overview, not its contents.
+- The Mirrors list links a public root to an `https://` gateway as an unverified
+  copy, never to a plain-http (local) Bee, whose `/bzz/` shares the node's API origin.
+
+The request carries the browser's `Origin`, so the gateway learns the reader's
+IP address, the root and the Explorer's origin. Any mirror that may carry a Swarm
+decryption key (an encrypted reference is 128 hex digits, the second half its
+key) is hidden in the Mirrors list and kept out of error messages, by the same
+rule as the v1 SDK's `containsSwarmKey` (sdk ADR-0022): after deleting tab/LF/CR,
+also scanning the parsed URL, and decoding each run of `%XX` escapes as UTF-8, any
+token with 128 or more hex digits counts; `data:` is exempt. A mirror with a tab
+or line break is hidden too (what is stored differs from what a browser fetches),
+as is any Swarm link that isn't a public root. The value stays public on chain and in the
+debug pages; the Explorer only avoids echoing it. A Bee reference is a locator,
+not a hash claim or a retention guarantee.
+
+**Writing Swarm links.** The paste flows accept `bzz://<64 hex>/` only, and only
+where the chain has a `/transports/swarm` anchor (any attester can create one; the
+name is then permanent). No written URI may carry a key by that rule, a tab or
+line break, or hidden/quote characters. "Fetch Info" computes the size and fingerprint from the
+gateway copy. The router ranks `bzz://` with `https://` (lowest tier, the
+author's newest such mirror wins), so adding a Swarm mirror after an HTTPS one
+makes the file Swarm-served.
 
 ## Load-bearing invariants
 

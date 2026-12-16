@@ -26,7 +26,7 @@ export const ContractUI = ({ contractName, className = "" }: ContractUIProps) =>
 
   if (deployedContractLoading) {
     return (
-      <div className="mt-14">
+      <div className={`mt-14 ${className}`}>
         <span className="loading loading-spinner loading-lg"></span>
       </div>
     );
@@ -34,7 +34,7 @@ export const ContractUI = ({ contractName, className = "" }: ContractUIProps) =>
 
   if (!deployedContractData) {
     return (
-      <p className="text-3xl mt-14">
+      <p className={`text-3xl mt-14 ${className}`}>
         {`No contract found by the name of "${contractName}" on chain "${targetNetwork.name}"!`}
       </p>
     );

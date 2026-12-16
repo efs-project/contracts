@@ -49,10 +49,17 @@ The `name` field carries the **canonical encoding** of a human-facing name, neve
 - a **bare reserved byte** (it must be percent-encoded) — e.g. a literal space or `&`;
 - a malformed or truncated escape — `%`, `%2`, `%ZZ`;
 - a **lowercase-hex** escape — `%2f` is rejected; only `%2F` is canonical, so `%2f` and `%2F` can never both exist.
+- a **non-canonical over-escape** — a well-formed uppercase `%XX` whose decoded byte is *unreserved* (it did not have to be escaped). `%2F` (`/`), `%20` (space) and `%25` (literal `%`) are accepted; `%41` (`A`) and `%2E` (`.`) are rejected, because unreserved bytes must appear bare. This gives every byte exactly one valid spelling. It also means a generic encoder such as JavaScript's `encodeURIComponent` — which escapes every `≥ 0x80` byte and several unreserved ASCII bytes — produces names the resolver **reverts**; encode exactly the reserved set above and nothing else.
 
 The resolver validates only the byte-level canonical form (percent-encoding + uppercase hex); NFC is trusted from the client per step 1.
 
+**NFC is a property of the decoded name, not the escaped string.** Canonical = NFC(*human name*) **then** percent-encode, so a client that verifies normalization must percent-decode first and check NFC on the result. Checking NFC on the escaped string gives wrong answers in both directions: `%3D` + U+0338 is NFC-stable as escaped text but decodes to `=` + U+0338, which NFC composes to `≠` (a miss); and `:` + U+0300 escapes to `%3A` + U+0300, where the `A` + U+0300 pair composes only in the escaped form (a false reject).
+
 **Worked example.** Human name `Q&A: Episode 5` → NFC (no change, already normalized) → percent-encode `&`, `:`, and the two spaces → on-chain `name` = `Q%26A%3A%20Episode%205`. A simple name like `readme.txt` has no reserved bytes and encodes to itself.
+
+**Reading a name from a URL.** Generic `web3://` clients percent-decode path segments, so `EFSRouter` re-encodes each incoming segment to this canonical form before the lookup (`Q&A: Episode 5` → `Q%26A%3A%20Episode%205`). The re-encode is idempotent on canonical input: a `%` followed by uppercase hex that decodes to a reserved byte (or `%`) is kept as an escape; any other `%` is treated as literal text and becomes `%25`. Consequence: a name whose human form literally contains such a sequence is not reachable by its plain URL. A file named `50%20off` is stored as `50%2520off`; a client decodes `…/50%2520off` to `50%20off`, which the router keeps as an escape and resolves to the file named `50 off`. Reach it through the SDK, or by URL-encoding its canonical form once more (`…/50%252520off`).
+
+**Conformance vectors.** `packages/hardhat/test/fixtures/anchor-names.vectors.json` is the normative test set for this encoding: EFSIndexer, EFSRouter and the SDK encoder are all tested against it. Edit it here; efs-project/sdk keeps a byte-identical copy that its CI checks against `main`.
 
 ## 2. Property Schema
 **Purpose**: Free-floating value attached to a container via PIN placement under a *key anchor*. Symmetric with DATA (see §3) — both are standalone values placed via an edge attestation, not via `refUID`.
@@ -163,7 +170,7 @@ Well-known transport types are created at deploy time under `/transports/` — f
 - `/transports/rsync` — `rsync://` URIs
 - `/transports/bittorrent` — `bittorrent://` URIs
 
-The transport preference order for serving keeps the original five ranked per ADR-0012: `web3://` (onchain) > `ar://` > `ipfs://` > `magnet:` > `https://`. Every other scheme (`data:` inline mirrors per ADR-0063, `ftp/s3/gs/dat/rsync/bittorrent`, and any future or arbitrary scheme post-ADR-0056) shares the lowest priority tier with `https://` (router `_getBestMirrorURI` `else` → priority 4) — so it is *served* but not *rankable* above the named five without a router change (the router is a redeployable view; per-transport priority as a `/transports` PROPERTY is the freeze-safe follow-up — ADR-0056 Consequences). All non-`web3://` schemes are served as `message/external-body` redirects; only **same-chain** `web3://` is read on-chain (SSTORE2) — a `web3://<addr>:<otherChainId>` mirror (chainId ≠ the router's chain) is redirected like the off-chain schemes, since the router can only `extcodecopy` contracts on its own chain (ADR-0058). See ADR-0012 for the priority rationale.
+The transport preference order for serving keeps the original five ranked per ADR-0012: `web3://` (onchain) > `ar://` > `ipfs://` > `magnet:` > `https://`. Every other scheme (`data:` inline mirrors per ADR-0063, `ftp/s3/gs/dat/rsync/bittorrent`, and any future or arbitrary scheme post-ADR-0056) shares the lowest priority tier with `https://` (router `_getBestMirrorURI` `else` → priority 4) — so it is *served* but not *rankable* above the named five without a router change (the router is a redeployable view; per-transport priority as a `/transports` PROPERTY is the freeze-safe follow-up — ADR-0056 Consequences). All non-`web3://` schemes are served as `message/external-body` redirects; only **same-chain** `web3://` naming the store itself is read on-chain (SSTORE2) — a `web3://<addr>:<otherChainId>` mirror (chainId ≠ the router's chain), or one that names a path or query on its target (`/` or `?` plus at least one more byte), is redirected like the off-chain schemes, since the router can only `extcodecopy` contracts on its own chain (ADR-0058). Within the `web3://` tier a live same-chain store beats a newer redirect from the same author, and a same-chain target with no code is skipped. See ADR-0012 for the priority rationale.
 
 ## 4. Pin Schema (cardinality 1)
 **Purpose**: Singleton edge — at most one active PIN per `(attester, definition, targetSchema)` slot. Used for file placement, PROPERTY value binding, and any predicate where "this slot holds exactly one thing" is the right semantic. ADR-0041.
@@ -365,6 +372,8 @@ See [ADR-0044](../docs/adr/0044-list-and-list-entry-schemas.md) and [Lists and C
 See [ADR-0050](../docs/adr/0050-redirect-canonical-symlink-schema.md) for full design rationale, [ADR-0067](../docs/adr/0067-redirect-read-time-resolution.md) for the read-time resolution decision, and **[specs/09-redirect-resolution.md](./09-redirect-resolution.md)** for the authoritative follow rules + conformance vectors.
 
 ## Schema 10: WHITEOUT (additive post-freeze, ADR-0055)
+
+> **Deployment status:** implemented in source and tested; **not deployed on Sepolia** — no `WhiteoutResolver`, no registered schema, and the live router / file view are not wired to it (readback 2026-10-27 in `docs/CHAINS.md`). The behavior below is the implemented design, not a description of the live chain.
 
 > **Not in the frozen nine.** WHITEOUT is added **additively after the Sepolia freeze** (ADR-0055) — a new schema + resolver orphans nothing, exactly how SORT_INFO or any future primitive is added. It is not part of the nine-schema freeze set. Resolver: `WhiteoutResolver`.
 

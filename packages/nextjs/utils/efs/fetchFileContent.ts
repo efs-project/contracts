@@ -1,5 +1,6 @@
 import { ethers } from "ethers";
 import type { Abi, PublicClient } from "viem";
+import { SwarmDownloadOnly, isSwarmUri, mirrorDisplay } from "~~/utils/efs/swarmDownload";
 import { type TransportType, detectTransport, resolveGatewayUrl } from "~~/utils/efs/transports";
 
 export interface FetchedFile {
@@ -13,6 +14,8 @@ export interface FetchedFile {
    * this to drive its transport badge identically to the prior inline logic.
    */
   transport: TransportType;
+  /** The external mirror URI the router chose (absent for on-chain bodies), for checking the bytes against its author's claim. */
+  mirrorUri?: string;
 }
 
 export interface FetchFileArgs {
@@ -32,6 +35,13 @@ export interface FetchFileArgs {
    * just to decide it's too large. Exceeding it throws `FileTooLargeError`.
    */
   maxBytes?: number;
+  /**
+   * Called with the mirror URI the router chose, before any bytes are fetched, so a caller can start
+   * work that only needs the URI (the fingerprint lookup) in parallel. Called for every non-Swarm
+   * mirror, including inline `data:` mirrors and ones with no gateway (`magnet:`) where nothing is
+   * fetched; callers filter. Not called for on-chain bodies, Swarm links or cache hits.
+   */
+  onMirrorUri?: (uri: string) => void;
 }
 
 /** Thrown by `fetchFileContent` when a `maxBytes` cap is exceeded. */
@@ -161,6 +171,7 @@ export async function fetchFileContent(args: FetchFileArgs): Promise<FetchedFile
   let contentTypeStr = "text/plain";
   let source: "onchain" | "mirror" = "onchain";
   let transport: TransportType = "onchain";
+  let mirrorUri: string | undefined;
 
   let hasMoreChunks = true;
   let currentChunkHeader = "";
@@ -209,7 +220,12 @@ export async function fetchFileContent(args: FetchFileArgs): Promise<FetchedFile
         if (ctParam?.[1]) contentTypeStr = ctParam[1];
 
         if (externalUri) {
+          // The router preview does not verify an EFS author digest. Never fetch
+          // a Swarm body into a preview/Overview, or present empty bytes as a successful read.
+          if (isSwarmUri(externalUri)) throw new SwarmDownloadOnly(externalUri, ctParam?.[1] ?? null);
           transport = detectTransport(externalUri);
+          mirrorUri = externalUri;
+          args.onMirrorUri?.(externalUri);
           // `data:` mirrors are inline bytes stored in the MIRROR attestation
           // itself. Treat them as editable EFS-managed content, unlike external
           // IPFS/Arweave/HTTPS/etc. redirects.
@@ -220,7 +236,10 @@ export async function fetchFileContent(args: FetchFileArgs): Promise<FetchedFile
             const gatewayResp = await globalThis.fetch(gatewayUrl);
             if (!gatewayResp.ok)
               throw new Error(
-                `Gateway ${gatewayUrl} returned HTTP ${gatewayResp.status} for mirror ${externalUri}`,
+                // Never echo a key-shaped locator (an encrypted Swarm reference) into the UI.
+                mirrorDisplay(externalUri).hidden || mirrorDisplay(gatewayUrl).hidden
+                  ? `The mirror's server returned HTTP ${gatewayResp.status}`
+                  : `Gateway ${gatewayUrl} returned HTTP ${gatewayResp.status} for mirror ${externalUri}`,
               );
             if (maxBytes != null) {
               // Reject a declared oversized body before reading it…
@@ -290,11 +309,12 @@ export async function fetchFileContent(args: FetchFileArgs): Promise<FetchedFile
     }
   }
 
-  const fetched = {
+  const fetched: FetchedFile = {
     bytes: new Uint8Array(result),
     contentType: contentTypeStr,
     source,
     transport,
+    ...(mirrorUri ? { mirrorUri } : {}),
   };
   if (cacheKey && startingCacheEpoch === cacheEpoch) setCachedFile(cacheKey, fetched);
   return cloneFetchedFile(fetched);

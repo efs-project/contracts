@@ -69,6 +69,71 @@ test("fetchFileContent treats inline data mirrors as editable on-chain content",
   assert.equal(fetched.source, "onchain");
 });
 
+test("router-selected Swarm mirrors never auto-fetch or silently become an empty preview", async () => {
+  const originalFetch = globalThis.fetch;
+  let requests = 0;
+  globalThis.fetch = async () => {
+    requests++;
+    return new Response("must not render", { headers: { "content-type": "text/html" } });
+  };
+  try {
+    for (const uri of [`bzz://${"ab".repeat(32)}`, `bzz://${"ab".repeat(32)}secret`]) {
+      const publicClient = {
+        readContract: async () => [
+          200n,
+          "0x",
+          [{ key: "Content-Type", value: `message/external-body; URL="${uri}"; content-type="text/html"` }],
+        ],
+      };
+      await assert.rejects(
+        fetchFileContent({
+          routerAddress: `0x${"1".repeat(40)}`,
+          routerAbi: [],
+          publicClient: publicClient as any,
+          lensAddresses: [],
+          resourcePath: ["README.md"],
+        }),
+        (error: Error & { publicUri?: string | null }) =>
+          /Swarm/.test(error.message) &&
+          !error.message.includes(uri) &&
+          error.publicUri === (uri.includes("secret") ? null : uri) &&
+          !JSON.stringify(error).includes("secret"),
+      );
+    }
+    assert.equal(requests, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("a key-shaped gateway URL is never echoed in a failed-fetch message", async () => {
+  const originalFetch = globalThis.fetch;
+  const key = "cd".repeat(64);
+  const uri = `https://gateway.example/bzz/${key}/`;
+  globalThis.fetch = async () => new Response(null, { status: 404 });
+  try {
+    const publicClient = {
+      readContract: async () => [
+        200n,
+        "0x",
+        [{ key: "Content-Type", value: `message/external-body; URL="${uri}"; content-type="text/plain"` }],
+      ],
+    };
+    await assert.rejects(
+      fetchFileContent({
+        routerAddress: `0x${"1".repeat(40)}`,
+        routerAbi: [],
+        publicClient: publicClient as any,
+        lensAddresses: [],
+        resourcePath: ["kite.txt"],
+      }),
+      (error: Error) => /HTTP 404/.test(error.message) && !error.message.includes(key.slice(0, 16)),
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test("fetchFileContent keeps external-body IPFS mirrors non-editable", async () => {
   const body = "Pinned elsewhere";
   const ipfsUri = "ipfs://bafybeigdyrzt/example";
@@ -466,6 +531,63 @@ test("clearFetchFileContentCache prevents in-flight reads from repopulating stal
     assert.equal(new TextDecoder().decode(second.bytes), "new bytes");
     assert.equal(readCount, 2);
     assert.equal(fetchCount, 2);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("onMirrorUri hears the chosen mirror before its bytes are fetched, and only on a real mirror fetch", async () => {
+  const ipfsUri = "ipfs://bafyearly/example.txt";
+  const events: string[] = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () => {
+    events.push("fetch");
+    return {
+      ok: true,
+      headers: { get: (name: string) => (name.toLowerCase() === "content-type" ? "text/plain" : null) },
+      arrayBuffer: async () => new TextEncoder().encode("early").buffer,
+    };
+  }) as any;
+
+  try {
+    const mirrorClient = {
+      chain: { id: 31337 },
+      readContract: async () => [
+        200n,
+        "0x",
+        [
+          {
+            key: "Content-Type",
+            value: `message/external-body; access-type=URL; URL="${ipfsUri}"; content-type="text/plain"`,
+          },
+        ],
+      ],
+    };
+    const args = {
+      routerAddress: `0x${"1".repeat(40)}` as `0x${string}`,
+      routerAbi: [],
+      publicClient: mirrorClient as any,
+      lensAddresses: [`0x${"a".repeat(40)}`],
+      resourcePath: ["docs", "early.txt"],
+      onMirrorUri: (uri: string) => events.push(`uri:${uri}`),
+    };
+
+    await fetchFileContent(args);
+    assert.deepEqual(events, [`uri:${ipfsUri}`, "fetch"]);
+
+    // A cache hit fetches nothing and doesn't report a URI; the caller starts its own lookup.
+    events.length = 0;
+    const cached = await fetchFileContent(args);
+    assert.equal(cached.mirrorUri, ipfsUri);
+    assert.deepEqual(events, []);
+
+    // An on-chain body has no mirror to report.
+    const onchainClient = {
+      chain: { id: 31337 },
+      readContract: async () => [200n, "0x6869", [{ key: "Content-Type", value: "text/plain" }]],
+    };
+    await fetchFileContent({ ...args, publicClient: onchainClient as any, resourcePath: ["docs", "onchain2.txt"] });
+    assert.deepEqual(events, []);
   } finally {
     globalThis.fetch = originalFetch;
   }

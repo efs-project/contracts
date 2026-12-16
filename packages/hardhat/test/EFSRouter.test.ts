@@ -1,4 +1,6 @@
 import { expect } from "chai";
+import * as fs from "fs";
+import * as path from "path";
 import { ethers } from "hardhat";
 import { setCode } from "@nomicfoundation/hardhat-network-helpers";
 import { Signer, ZeroAddress, ZeroHash } from "ethers";
@@ -492,6 +494,77 @@ describe("EFSRouter Web3 Capabilities", function () {
     });
   });
 
+  // Nothing at write time ties a PIN's target to the kind of anchor it sits on: EdgeResolver keys
+  // the slot by (definition, attester, targetSchema) and accepts any attestation as the definition.
+  // The router's leaf tries the DATA-bucket anchor (forSchema = DATA_SCHEMA_UID) first and falls back
+  // to the generic (folder, forSchema 0) one; the v1 SDK's resolveFilePathToAnchor copies that order
+  // so file anchors written with forSchema 0 before sdk 1042784 still resolve. On chain, such a legacy
+  // file and a DATA PIN on a folder are the same shape. These pin down what the leaf does with it.
+  // Listings (the Explorer, EFSFileView) treat the same anchor as a folder.
+  describe("a DATA placement PIN on a generic (folder) anchor", function () {
+    it("is served as a file at that path while no same-name DATA-bucket anchor exists", async function () {
+      const folder = await createFolder(ideasUID, "both");
+      await uploadOnchain(
+        "bytes pinned to a folder",
+        "text/plain",
+        "0x00000000000000000000000000000000000f0001",
+        folder,
+      );
+
+      const [status, body] = await router.request(["ideas", "both"], ownerParams());
+      expect(status).to.equal(200);
+      expect(Buffer.from(ethers.getBytes(body)).toString("utf8")).to.equal("bytes pinned to a folder");
+    });
+
+    it("is shadowed for every lens once anyone creates a same-name DATA-bucket anchor", async function () {
+      const folder = await createFolder(ideasUID, "both");
+      await uploadOnchain(
+        "bytes pinned to a folder",
+        "text/plain",
+        "0x00000000000000000000000000000000000f0002",
+        folder,
+      );
+      expect((await router.request(["ideas", "both"], ownerParams()))[0]).to.equal(200);
+
+      // A stranger creates the DATA-bucket anchor; it holds nothing. The leaf now resolves to it first.
+      await (
+        await eas.connect(_user1).attest({
+          schema: anchorSchemaUID,
+          data: {
+            recipient: ZeroAddress,
+            expirationTime: NO_EXPIRATION,
+            revocable: false,
+            refUID: ideasUID,
+            data: enc.encode(["string", "bytes32"], ["both", dataSchemaUID]),
+            value: 0n,
+          },
+        })
+      ).wait();
+      const [status, body] = await router.request(["ideas", "both"], ownerParams());
+      expect(status).to.equal(404);
+      // The leaf found the new anchor (not "Path does not exist") and it has no placement for the lens.
+      expect(ethers.toUtf8String(body)).to.equal("Not Found: No data attached or lens unset");
+
+      // The lens recovers with one placement at the new anchor.
+      const fileAnchor = await indexer.resolveAnchor(ideasUID, "both", dataSchemaUID);
+      await uploadOnchain("placed again", "text/plain", "0x00000000000000000000000000000000000f0005", fileAnchor);
+      const [after, afterBody] = await router.request(["ideas", "both"], ownerParams());
+      expect(after).to.equal(200);
+      expect(ethers.toUtf8String(afterBody)).to.equal("placed again");
+    });
+
+    it("does not change how a well-formed file resolves: the DATA-bucket anchor is read first", async function () {
+      const file = await createFileAnchor(ideasUID, "same.txt");
+      await uploadOnchain("file bytes", "text/plain", "0x00000000000000000000000000000000000f0003", file);
+      const folder = await createFolder(ideasUID, "same.txt");
+      await uploadOnchain("folder bytes", "text/plain", "0x00000000000000000000000000000000000f0004", folder);
+
+      const [status, body] = await router.request(["ideas", "same.txt"], ownerParams());
+      expect(status).to.equal(200);
+      expect(Buffer.from(ethers.getBytes(body)).toString("utf8")).to.equal("file bytes");
+    });
+  });
+
   describe("On-chain file serving", function () {
     it("Should return 200, Content-Type, and ACTUAL file bytes for valid on-chain file", async function () {
       const fileContent = "Hello Decentralized World!";
@@ -943,6 +1016,103 @@ describe("EFSRouter Web3 Capabilities", function () {
       expect(statusCodeRev).to.equal(200);
       expect(Buffer.from(ethers.getBytes(bodyRev)).toString()).to.equal("User 1 Data");
     });
+
+    /** Two impersonated authors, each with their own bytes at /ideas/<name>. */
+    async function twoAuthorsAt(name: string): Promise<[string, string]> {
+      const authors = ["0x3333333333333333333333333333333333333333", "0x4444444444444444444444444444444444444444"];
+      const fileAnchorUID = await createFileAnchor(ideasUID, name);
+      for (const [i, addr] of authors.entries()) {
+        await ethers.provider.send("hardhat_impersonateAccount", [addr]);
+        const signer = await ethers.getSigner(addr);
+        await owner.sendTransaction({ to: addr, value: ethers.parseEther("1.0") });
+        const store = ethers.getAddress(`0x00000000000000000000000000000000000000a${i}`);
+        await setCode(store, "0x00" + Buffer.from(`Author ${i + 1} Data`).toString("hex"));
+        const dataUID = await createData(`Author ${i + 1} Data`, signer);
+        await addProperty(dataUID, "contentType", "text/plain", signer);
+        await addMirror(dataUID, onchainTransportUID, `web3://${store}`, signer);
+        await pinAtPath(dataUID, fileAnchorUID, signer);
+      }
+      return [authors[0], authors[1]];
+    }
+
+    it("Should extend the lens list, in order, when the lenses key repeats", async function () {
+      const [a1, a2] = await twoAuthorsAt("repeated-key.txt");
+      // Before: each repeat replaced the list, so this served author 2 and skipped author 1.
+      const [status, body] = await router.request(
+        ["ideas", "repeated-key.txt"],
+        [
+          { key: "lenses", value: a1 },
+          { key: "lenses", value: a2 },
+        ],
+      );
+      expect(status).to.equal(200);
+      expect(Buffer.from(ethers.getBytes(body)).toString()).to.equal("Author 1 Data");
+    });
+
+    it("Should match no one for a lens with characters after its 40 hex digits (ADR-0019)", async function () {
+      const [a1] = await twoAuthorsAt("trailing-lens.txt");
+      // Before: the first 40 digits were read and the rest ignored, so `<a1>ff` served a1's file.
+      const [status] = await router.request(["ideas", "trailing-lens.txt"], [{ key: "lenses", value: `${a1}ff` }]);
+      expect(status).to.equal(404);
+      // Spaces around an address are still fine.
+      const [spaced, body] = await router.request(
+        ["ideas", "trailing-lens.txt"],
+        [{ key: "lenses", value: ` ${a1}  ` }],
+      );
+      expect(spaced).to.equal(200);
+      expect(Buffer.from(ethers.getBytes(body)).toString()).to.equal("Author 1 Data");
+    });
+
+    it("Should fall through a repeated lenses key's empty lens to the next one", async function () {
+      const [, a2] = await twoAuthorsAt("nobody-first.txt");
+      const nobody = "0x5555555555555555555555555555555555555555";
+      const [status, body] = await router.request(
+        ["ideas", "nobody-first.txt"],
+        [
+          { key: "lenses", value: nobody },
+          { key: "lenses", value: a2 },
+        ],
+      );
+      expect(status).to.equal(200);
+      expect(Buffer.from(ethers.getBytes(body)).toString()).to.equal("Author 2 Data");
+
+      // An empty value adds no one.
+      const [kept, keptBody] = await router.request(
+        ["ideas", "nobody-first.txt"],
+        [
+          { key: "lenses", value: a2 },
+          { key: "lenses", value: "" },
+        ],
+      );
+      expect(kept).to.equal(200);
+      expect(Buffer.from(ethers.getBytes(keptBody)).toString()).to.equal("Author 2 Data");
+    });
+
+    it("Should stop at 20 lenses, whether they come in one key or several", async function () {
+      const [a1] = await twoAuthorsAt("lens-cap.txt");
+      const junk = Array.from({ length: 20 }, (_, i) => ethers.zeroPadValue(ethers.toBeHex(0x6000 + i), 20));
+      // a1 is the 21st lens either way, so it is dropped and nothing is served.
+      const [oneKey] = await router.request(
+        ["ideas", "lens-cap.txt"],
+        [{ key: "lenses", value: [...junk, a1].join(",") }],
+      );
+      expect(oneKey).to.equal(404);
+      const [twoKeys] = await router.request(
+        ["ideas", "lens-cap.txt"],
+        [
+          { key: "lenses", value: junk.join(",") },
+          { key: "lenses", value: a1 },
+        ],
+      );
+      expect(twoKeys).to.equal(404);
+      // The 20th lens is still read.
+      const [twentieth, body] = await router.request(
+        ["ideas", "lens-cap.txt"],
+        [{ key: "lenses", value: [...junk.slice(0, 19), a1].join(",") }],
+      );
+      expect(twentieth).to.equal(200);
+      expect(Buffer.from(ethers.getBytes(body)).toString()).to.equal("Author 1 Data");
+    });
   });
 
   describe("Edge Cases", function () {
@@ -986,6 +1156,45 @@ describe("EFSRouter Web3 Capabilities", function () {
       );
       expect(statusCode).to.equal(200);
       expect(Buffer.from(ethers.getBytes(body)).toString()).to.equal("chunk zero data");
+    });
+
+    it("Should answer 404, not revert, for an all-digit chunk index longer than a uint256", async function () {
+      const c0 = "0x0000000000000000000000000000000000000061";
+      await setCode(c0, "0x00" + Buffer.from("data").toString("hex"));
+
+      const EFSBytesStore = await ethers.getContractFactory("EFSBytesStore");
+      const chunkedFile = await EFSBytesStore.deploy([c0], "application/octet-stream");
+      await chunkedFile.waitForDeployment();
+
+      const fileAnchorUID = await createFileAnchor(ideasUID, "huge-index.bin");
+      const dataUID = await createData("huge-index-content");
+      await addProperty(dataUID, "contentType", "application/octet-stream");
+      await addMirror(dataUID, onchainTransportUID, `web3://${await chunkedFile.getAddress()}`);
+      await pinAtPath(dataUID, fileAnchorUID);
+
+      // 2^256 has 78 digits; 80 nines overflowed checked arithmetic in _parseUint and reverted the
+      // whole request() call. The parser now saturates, and the bounds check answers 404.
+      const [statusCode] = await router.request(
+        ["ideas", "huge-index.bin"],
+        ownerParams({ key: "chunk", value: "9".repeat(80) }),
+      );
+      expect(statusCode).to.equal(404);
+
+      // The index was parsed before the router knew the target's kind, so a plain (unchunked)
+      // SSTORE2 target reverted too. It ignores ?chunk= and serves the whole file.
+      const plain = "0x0000000000000000000000000000000000000062";
+      await setCode(plain, "0x00" + Buffer.from("plain").toString("hex"));
+      const plainAnchor = await createFileAnchor(ideasUID, "huge-index-plain.bin");
+      const plainData = await createData("huge-index-plain");
+      await addProperty(plainData, "contentType", "application/octet-stream");
+      await addMirror(plainData, onchainTransportUID, `web3://${plain}`);
+      await pinAtPath(plainData, plainAnchor);
+      const [plainStatus, plainBody] = await router.request(
+        ["ideas", "huge-index-plain.bin"],
+        ownerParams({ key: "chunk", value: "9".repeat(80) }),
+      );
+      expect(plainStatus).to.equal(200);
+      expect(Buffer.from(ethers.getBytes(plainBody)).toString()).to.equal("plain");
     });
 
     it("Should return 500 when only mirror has a malformed web3:// URI (no valid address)", async function () {
@@ -1432,6 +1641,212 @@ describe("EFSRouter Web3 Capabilities", function () {
       expect(ct.value).to.contain('URL="ipfs://QmFallbackGood"');
     });
 
+    it("Should redirect a same-chain web3:// mirror that names a path, not serve the target's bytecode", async function () {
+      // The target is a contract (say an ERC-5219 site), and the mirror names one of its
+      // resources. extcodecopy would return the contract's own code as the file.
+      const site = ethers.getAddress("0x00000000000000000000000000000000000000E5");
+      await setCode(site, "0x00" + Buffer.from("SITE BYTECODE").toString("hex"));
+      const { chainId } = await ethers.provider.getNetwork();
+
+      const cases: [string, string][] = [
+        ["path.png", `web3://${site}/logo.png`],
+        ["path-chain.png", `web3://${site}:${chainId}/logo.png`],
+        ["query.png", `web3://${site}?x=1`],
+      ];
+      for (const [name, uri] of cases) {
+        const anchor = await createFileAnchor(ideasUID, name);
+        const dataUID = await createData(name);
+        await addProperty(dataUID, "contentType", "image/png");
+        await addMirror(dataUID, onchainTransportUID, uri);
+        await pinAtPath(dataUID, anchor);
+
+        const [status, body, headers] = await router.request(["ideas", name], ownerParams());
+        expect(status, uri).to.equal(200);
+        expect(ethers.getBytes(body).length, uri).to.equal(0);
+        const ct = headers.find((h: any) => h.key === "Content-Type"); // eslint-disable-line @typescript-eslint/no-explicit-any
+        expect(ct.value, uri).to.contain("message/external-body");
+        expect(ct.value, uri).to.contain(`URL="${uri}"`);
+      }
+
+      // The store itself, with or without one trailing slash, is still served here.
+      for (const [name, uri] of [
+        ["bare.bin", `web3://${site}`],
+        ["slash.bin", `web3://${site}/`],
+        ["slash-chain.bin", `web3://${site}:${chainId}/`],
+      ]) {
+        const anchor = await createFileAnchor(ideasUID, name);
+        const dataUID = await createData(name);
+        await addProperty(dataUID, "contentType", "application/octet-stream");
+        await addMirror(dataUID, onchainTransportUID, uri);
+        await pinAtPath(dataUID, anchor);
+        const [status, body] = await router.request(["ideas", name], ownerParams());
+        expect(status, uri).to.equal(200);
+        expect(Buffer.from(ethers.getBytes(body)).toString(), uri).to.equal("SITE BYTECODE");
+      }
+    });
+
+    it("Should serve an older same-chain store before a newer cross-chain web3:// mirror", async function () {
+      const local = ethers.getAddress("0x00000000000000000000000000000000000000E6");
+      await setCode(local, "0x00" + Buffer.from("local bytes").toString("hex"));
+      const fileAnchorUID = await createFileAnchor(ideasUID, "both-chains.txt");
+      const dataUID = await createData("both-chains");
+      await addProperty(dataUID, "contentType", "text/plain");
+      await addMirror(dataUID, onchainTransportUID, `web3://${local}`); // older
+      await addMirror(dataUID, onchainTransportUID, `web3://${local}:1`); // newer, chain 1
+      await pinAtPath(dataUID, fileAnchorUID);
+
+      // Before: the newest web3:// won outright, so this was an empty redirect to chain 1.
+      const [status, body] = await router.request(["ideas", "both-chains.txt"], ownerParams());
+      expect(status).to.equal(200);
+      expect(Buffer.from(ethers.getBytes(body)).toString()).to.equal("local bytes");
+
+      // With only the cross-chain mirror active, it is still the answer (a redirect).
+      const onlyCross = await createFileAnchor(ideasUID, "cross-only.txt");
+      const crossData = await createData("cross-only");
+      await addProperty(crossData, "contentType", "text/plain");
+      await addMirror(crossData, ipfsTransportUID, "ipfs://QmLowerTier");
+      await addMirror(crossData, onchainTransportUID, `web3://${local}:1`);
+      await pinAtPath(crossData, onlyCross);
+      const [, , headers] = await router.request(["ideas", "cross-only.txt"], ownerParams());
+      const ct = headers.find((h: any) => h.key === "Content-Type"); // eslint-disable-line @typescript-eslint/no-explicit-any
+      expect(ct.value).to.contain(`URL="web3://${local}:1"`);
+    });
+
+    it("Should keep the newest of two redirects as the fallback", async function () {
+      const target = ethers.getAddress("0x00000000000000000000000000000000000000E8");
+      const fileAnchorUID = await createFileAnchor(ideasUID, "two-redirects.txt");
+      const dataUID = await createData("two-redirects");
+      await addProperty(dataUID, "contentType", "text/plain");
+      await addMirror(dataUID, onchainTransportUID, `web3://${target}:1`); // older
+      await addMirror(dataUID, onchainTransportUID, `web3://${target}:5`); // newer
+      await pinAtPath(dataUID, fileAnchorUID);
+      const [status, , headers] = await router.request(["ideas", "two-redirects.txt"], ownerParams());
+      expect(status).to.equal(200);
+      const ct = headers.find((h: any) => h.key === "Content-Type"); // eslint-disable-line @typescript-eslint/no-explicit-any
+      expect(ct.value).to.contain(`URL="web3://${target}:5"`);
+    });
+
+    it("Should skip a dead same-chain target that names a path, and serve a lower mirror", async function () {
+      // Before: a path mirror was taken as a redirect without checking the target had code,
+      // so a newer one on a dead address hid the author's working ipfs:// mirror.
+      const dead = ethers.getAddress("0x000000000000000000000000000000000000dEaD");
+      const { chainId } = await ethers.provider.getNetwork();
+      for (const [name, uri] of [
+        ["dead-path.png", `web3://${dead}/logo.png`],
+        ["dead-path-chain.png", `web3://${dead}:${chainId}/logo.png`],
+        ["dead-query.png", `web3://${dead}?x=1`],
+      ]) {
+        const anchor = await createFileAnchor(ideasUID, name);
+        const dataUID = await createData(name);
+        await addProperty(dataUID, "contentType", "image/png");
+        await addMirror(dataUID, ipfsTransportUID, "ipfs://QmStillHere"); // older, lower tier
+        await addMirror(dataUID, onchainTransportUID, uri); // newer, top tier, dead
+        await pinAtPath(dataUID, anchor);
+        const [status, , headers] = await router.request(["ideas", name], ownerParams());
+        expect(status, uri).to.equal(200);
+        const ct = headers.find((h: any) => h.key === "Content-Type"); // eslint-disable-line @typescript-eslint/no-explicit-any
+        expect(ct.value, uri).to.contain('URL="ipfs://QmStillHere"');
+      }
+
+      // A dead path target on ANOTHER chain is not checked here: it stays the redirect.
+      const crossAnchor = await createFileAnchor(ideasUID, "dead-path-other-chain.png");
+      const crossData = await createData("dead-path-other-chain");
+      await addProperty(crossData, "contentType", "image/png");
+      await addMirror(crossData, ipfsTransportUID, "ipfs://QmStillHere");
+      await addMirror(crossData, onchainTransportUID, `web3://${dead}:1/logo.png`);
+      await pinAtPath(crossData, crossAnchor);
+      const [, , crossHeaders] = await router.request(["ideas", "dead-path-other-chain.png"], ownerParams());
+      const crossCt = crossHeaders.find((h: any) => h.key === "Content-Type"); // eslint-disable-line @typescript-eslint/no-explicit-any
+      expect(crossCt.value).to.contain(`URL="web3://${dead}:1/logo.png"`);
+    });
+
+    it("Should read the store itself when other bytes trail its address (ADR-0058 decision 5)", async function () {
+      // Only `/` or `?` followed by at least one byte is a path or query. Before, any trailing
+      // bytes but a lone `/` turned a malformed mirror into a redirect.
+      const store = ethers.getAddress("0x00000000000000000000000000000000000000E9");
+      await setCode(store, "0x00" + Buffer.from("STORE BYTES").toString("hex"));
+      const { chainId } = await ethers.provider.getNetwork();
+      const local: [string, string][] = [
+        ["trail-hex.bin", `web3://${store}ab`],
+        ["trail-colon.bin", `web3://${store}:abc`],
+        ["trail-hash.bin", `web3://${store}#f`],
+        ["trail-q.bin", `web3://${store}?`],
+        ["trail-chain-q.bin", `web3://${store}:${chainId}?`],
+      ];
+      for (const [name, uri] of local) {
+        const anchor = await createFileAnchor(ideasUID, name);
+        const dataUID = await createData(name);
+        await addProperty(dataUID, "contentType", "application/octet-stream");
+        await addMirror(dataUID, onchainTransportUID, uri);
+        await pinAtPath(dataUID, anchor);
+        const [status, body] = await router.request(["ideas", name], ownerParams());
+        expect(status, uri).to.equal(200);
+        expect(Buffer.from(ethers.getBytes(body)).toString(), uri).to.equal("STORE BYTES");
+      }
+
+      // Two slashes are a path ("/" then "/"), so that one is a redirect.
+      const slashes = await createFileAnchor(ideasUID, "trail-slashes.bin");
+      const slashesData = await createData("trail-slashes");
+      await addProperty(slashesData, "contentType", "application/octet-stream");
+      await addMirror(slashesData, onchainTransportUID, `web3://${store}//`);
+      await pinAtPath(slashesData, slashes);
+      const [status, body, headers] = await router.request(["ideas", "trail-slashes.bin"], ownerParams());
+      expect(status).to.equal(200);
+      expect(ethers.getBytes(body).length).to.equal(0);
+      const ct = headers.find((h: any) => h.key === "Content-Type"); // eslint-disable-line @typescript-eslint/no-explicit-any
+      expect(ct.value).to.contain(`URL="web3://${store}//"`);
+    });
+
+    it("Should redirect a path without 0x, and skip a bare address without 0x as malformed", async function () {
+      const site = ethers.getAddress("0x00000000000000000000000000000000000000EA");
+      await setCode(site, "0x00" + Buffer.from("SITE NO 0X").toString("hex"));
+      const hex = site.slice(2);
+
+      const pathAnchor = await createFileAnchor(ideasUID, "no0x-path.png");
+      const pathData = await createData("no0x-path");
+      await addProperty(pathData, "contentType", "image/png");
+      await addMirror(pathData, onchainTransportUID, `web3://${hex}/a`); // 49 bytes
+      await pinAtPath(pathData, pathAnchor);
+      const [, pathBody, pathHeaders] = await router.request(["ideas", "no0x-path.png"], ownerParams());
+      expect(ethers.getBytes(pathBody).length).to.equal(0);
+      const pathCt = pathHeaders.find((h: any) => h.key === "Content-Type"); // eslint-disable-line @typescript-eslint/no-explicit-any
+      expect(pathCt.value).to.contain(`URL="web3://${hex}/a"`);
+
+      // Under 49 bytes the address can't be read: the mirror is skipped like any malformed one
+      // (with no other mirror, that is the existing 500).
+      for (const [name, uri] of [
+        ["no0x-bare.bin", `web3://${hex}`],
+        ["no0x-slash.bin", `web3://${hex}/`],
+      ]) {
+        const anchor = await createFileAnchor(ideasUID, name);
+        const dataUID = await createData(name);
+        await addProperty(dataUID, "contentType", "application/octet-stream");
+        await addMirror(dataUID, onchainTransportUID, uri);
+        await pinAtPath(dataUID, anchor);
+        const [status, body] = await router.request(["ideas", name], ownerParams());
+        expect(status, uri).to.equal(500);
+        expect(Buffer.from(ethers.getBytes(body)).toString(), uri).to.equal("Stored mirror URI is invalid");
+      }
+    });
+
+    it("Should answer 500, not revert, when a store's chunkAddress() word has dirty upper bytes", async function () {
+      // Answers every call with one 32-byte word: chunkCount() reads it as a huge count,
+      // and chunkAddress(0) as an address with bits above 160 set.
+      const word = "ff".repeat(12) + "00".repeat(19) + "61";
+      const store = ethers.getAddress("0x00000000000000000000000000000000000000E7");
+      await setCode(store, "0x7f" + word + "600052" + "60206000f3");
+
+      const fileAnchorUID = await createFileAnchor(ideasUID, "dirty-word.bin");
+      const dataUID = await createData("dirty-word");
+      await addProperty(dataUID, "contentType", "application/octet-stream");
+      await addMirror(dataUID, onchainTransportUID, `web3://${store}`);
+      await pinAtPath(dataUID, fileAnchorUID);
+
+      const [status, body] = await router.request(["ideas", "dirty-word.bin"], ownerParams());
+      expect(status).to.equal(500);
+      expect(Buffer.from(ethers.getBytes(body)).toString()).to.equal("Chunk reading failed");
+    });
+
     it("Should pick the DATA with the highest attestation timestamp when multiple are active", async function () {
       // Two DATAs placed at the same anchor by the same attester — newest timestamp wins.
       const addr1 = ethers.getAddress("0x00000000000000000000000000000000000000C0");
@@ -1853,6 +2268,184 @@ describe("EFSRouter Web3 Capabilities", function () {
         expect(ct?.value).to.equal("text/plain");
         expect(Buffer.from(ethers.getBytes(body)).toString()).to.equal("alias root data");
       });
+    });
+  });
+  // Generic web3:// clients (web3protocol-js, w3link, eth.limo) percent-DECODE each path segment
+  // before calling request(), so the router must re-encode to EFSIndexer's canonical anchor-name
+  // form (specs/02 §Canonical anchor-name encoding) or names with reserved bytes 404 (issue #34).
+  describe("Decoded path segments (canonical re-encoding, #34)", function () {
+    // Mirror of specs/02: escape exactly the reserved set (C0, DEL, space, `%`, and
+    // `" # & / : = ? @ [ \ ] ^ ` { | }`) with UPPERCASE hex; every other byte stays literal.
+    const RESERVED = new Set([
+      0x20, 0x22, 0x23, 0x25, 0x26, 0x2f, 0x3a, 0x3d, 0x3f, 0x40, 0x5b, 0x5c, 0x5d, 0x5e, 0x60, 0x7b, 0x7c, 0x7d,
+    ]);
+    const isReserved = (b: number) => b < 0x20 || b === 0x7f || RESERVED.has(b);
+    const canonical = (human: string): string => {
+      let out = "";
+      for (const b of Buffer.from(human, "utf8")) {
+        out += isReserved(b) ? "%" + b.toString(16).toUpperCase().padStart(2, "0") : String.fromCharCode(b);
+      }
+      // Re-read as latin1 → utf8 so multi-byte UTF-8 survives the byte loop above.
+      return Buffer.from(out, "latin1").toString("utf8");
+    };
+    const NOT_FOUND_PATH = "Not Found: Path does not exist";
+
+    async function placeFile(parentUID: string, storedName: string, content: string): Promise<void> {
+      const fileAnchorUID = await createFileAnchor(parentUID, storedName);
+      const dataUID = await createData(content);
+      await addProperty(dataUID, "contentType", "text/plain");
+      await addMirror(dataUID, ipfsTransportUID, `ipfs://${content}`);
+      await pinAtPath(dataUID, fileAnchorUID);
+    }
+
+    it("resolves a decoded name with spaces (what a generic web3:// client sends)", async function () {
+      await placeFile(ideasUID, canonical("my notes.txt"), "QmSpaces");
+      const [status, , headers] = await router.request(["ideas", "my notes.txt"], ownerParams());
+      expect(status).to.equal(200);
+      expect(headers.find((h: any) => h.key === "Content-Type")?.value).to.include('URL="ipfs://QmSpaces"');
+    });
+
+    it("still resolves an already-canonical segment (explorer/SDK callers) — idempotent", async function () {
+      await placeFile(ideasUID, canonical("my notes.txt"), "QmSpaces");
+      const [status] = await router.request(["ideas", "my%20notes.txt"], ownerParams());
+      expect(status).to.equal(200);
+    });
+
+    it("re-encodes reserved bytes in intermediate folder segments too", async function () {
+      const folderUID = await createFolder(ideasUID, canonical("Q&A: Episode 5"));
+      await placeFile(folderUID, canonical("show notes #1.md"), "QmFolder");
+      const [status] = await router.request(["ideas", "Q&A: Episode 5", "show notes #1.md"], ownerParams());
+      expect(status).to.equal(200);
+    });
+
+    it("treats a `%` that is not a canonical escape as a literal percent", async function () {
+      // "100%" and the literal text "a%2fb" (lowercase hex — never a canonical escape) are
+      // stored with their `%` escaped as %25.
+      await placeFile(ideasUID, canonical("100%"), "QmPercent");
+      await placeFile(ideasUID, canonical("a%2fb"), "QmLowerHex");
+      expect((await router.request(["ideas", "100%"], ownerParams()))[0]).to.equal(200);
+      expect((await router.request(["ideas", "a%2fb"], ownerParams()))[0]).to.equal(200);
+    });
+
+    it("treats an over-escape of an unreserved byte (`%41`) as literal text, not `A`", async function () {
+      await placeFile(ideasUID, "A.txt", "QmPlainA");
+      const [status, body] = await router.request(["ideas", "%41.txt"], ownerParams());
+      expect(status).to.equal(404);
+      expect(Buffer.from(ethers.getBytes(body)).toString()).to.equal(NOT_FOUND_PATH);
+    });
+
+    it("agrees with EFSIndexer's canonical form for every ASCII byte and a UTF-8 name", async function () {
+      // One folder per byte: EFSIndexer must ACCEPT the canonical name (proving the encoder here
+      // matches the kernel), and the router must find it from the DECODED name. A found folder
+      // with no file reports "No data attached"; a miss reports "Path does not exist".
+      const samples: string[] = [];
+      for (let b = 0x00; b <= 0x7f; b++) samples.push(`x${String.fromCharCode(b)}y`);
+      samples.push("café ☕");
+      for (const human of samples) {
+        await createFolder(ideasUID, canonical(human));
+        const [status, body] = await router.request(["ideas", human], ownerParams());
+        expect(status, `byte ${JSON.stringify(human)}`).to.equal(404);
+        expect(Buffer.from(ethers.getBytes(body)).toString(), `byte ${JSON.stringify(human)}`).to.not.equal(
+          NOT_FOUND_PATH,
+        );
+      }
+    });
+
+    // Normative conformance vectors for the canonical anchor-name encoding (specs/02). THIS repo holds
+    // the canonical copy — edit it here. efs-project/sdk keeps a byte-identical copy that its CI checks
+    // against contracts main, and tests its encoder (`names/segment.ts`) against the same cases.
+    describe("shared anchor-name vectors (SDK golden file)", function () {
+      type Accept = { input: string; canonical: string; decodedUrlReachable: boolean; note?: string };
+      type Reject = { canonical: string; reason: string };
+      const vectors = JSON.parse(
+        fs.readFileSync(path.join(__dirname, "fixtures", "anchor-names.vectors.json"), "utf8"),
+      ) as { version: number; accept: Accept[]; reject: Reject[]; sdkOnlyReject: Reject[] };
+
+      it("is the format this test understands", function () {
+        expect(vectors.version).to.equal(1);
+      });
+
+      it("accept: EFSIndexer accepts `canonical`; the router finds it canonical and, when reachable, decoded", async function () {
+        // Each vector gets its own parent folder, so a decoded lookup can only hit this vector's anchor.
+        for (const [i, v] of vectors.accept.entries()) {
+          const label = `accept[${i}] ${JSON.stringify(v.input)}`;
+          const parentUID = await createFolder(ideasUID, `vec${i}`);
+          await createFolder(parentUID, v.canonical);
+
+          const [, canonBody] = await router.request(["ideas", `vec${i}`, v.canonical], ownerParams());
+          expect(Buffer.from(ethers.getBytes(canonBody)).toString(), `${label} (canonical)`).to.not.equal(
+            NOT_FOUND_PATH,
+          );
+
+          const [, decBody] = await router.request(
+            ["ideas", `vec${i}`, decodeURIComponent(v.canonical)],
+            ownerParams(),
+          );
+          const decodedFound = Buffer.from(ethers.getBytes(decBody)).toString() !== NOT_FOUND_PATH;
+          expect(decodedFound, `${label} (decoded)`).to.equal(v.decodedUrlReachable);
+        }
+      });
+
+      it("reject: EFSIndexer refuses every `canonical`", async function () {
+        for (const [i, v] of vectors.reject.entries()) {
+          await expect(createFolder(ideasUID, v.canonical), `reject[${i}] ${v.reason}`).to.be.reverted;
+        }
+      });
+
+      it("sdkOnlyReject: EFSIndexer accepts non-NFC names (it cannot check NFC — the writer must)", async function () {
+        for (const v of vectors.sdkOnlyReject) {
+          await createFolder(ideasUID, v.canonical);
+        }
+      });
+    });
+
+    it("a literal escape in a human name is reached only via its doubly-encoded URL (specs/02)", async function () {
+      await placeFile(ideasUID, canonical("50 off"), "QmFiftyOff"); // stored `50%20off`
+      await placeFile(ideasUID, canonical("50%20off"), "QmLiteral"); // stored `50%2520off`
+      const ext = async (seg: string) =>
+        (await router.request(["ideas", seg], ownerParams()))[2].find((h: any) => h.key === "Content-Type")?.value;
+      // `…/50%2520off` decodes to `50%20off`, which stays an escape → the file named `50 off`.
+      expect(await ext("50%20off")).to.include('URL="ipfs://QmFiftyOff"');
+      // `…/50%252520off` decodes to `50%2520off` (already canonical) → the file named `50%20off`.
+      expect(await ext("50%2520off")).to.include('URL="ipfs://QmLiteral"');
+    });
+
+    it("does not decode a still-encoded non-ASCII segment (`caf%C3%A9` is not `café`)", async function () {
+      // Conforming web3:// clients decode before calling request(); a raw `%C3` is not a canonical
+      // escape (0xC3 is unreserved), so it is literal text → `caf%25C3%25A9`, which doesn't exist.
+      await createFolder(ideasUID, "café");
+      const [, found] = await router.request(["ideas", "café"], ownerParams());
+      expect(Buffer.from(ethers.getBytes(found)).toString()).to.not.equal(NOT_FOUND_PATH);
+      const [, body] = await router.request(["ideas", "caf%C3%A9"], ownerParams());
+      expect(Buffer.from(ethers.getBytes(body)).toString()).to.equal(NOT_FOUND_PATH);
+    });
+
+    it("keeps the next-chunk URL round-trippable for a decoded name with spaces", async function () {
+      const a0 = "0x0000000000000000000000000000000000000060";
+      const a1 = "0x0000000000000000000000000000000000000061";
+      await setCode(a0, "0x00" + Buffer.from("AA").toString("hex"));
+      await setCode(a1, "0x00" + Buffer.from("BB").toString("hex"));
+      const store = await (
+        await ethers.getContractFactory("EFSBytesStore")
+      ).deploy([a0, a1], "application/octet-stream");
+      await store.waitForDeployment();
+      const fileAnchorUID = await createFileAnchor(ideasUID, canonical("big file.bin"));
+      const dataUID = await createData("chunked");
+      await addMirror(dataUID, onchainTransportUID, `web3://${await store.getAddress()}`);
+      await pinAtPath(dataUID, fileAnchorUID);
+
+      const [s0, , h0] = await router.request(["ideas", "big file.bin"], [{ key: "lenses", value: ownerAddr }]);
+      expect(s0).to.equal(200);
+      const next = h0.find((h: any) => h.key === "web3-next-chunk")?.value as string;
+      expect(next).to.equal(`/ideas/big%20file.bin?lenses=${ownerAddr}&chunk=1`);
+      // The client decodes that URL back to ["ideas", "big file.bin"] and asks for chunk 1.
+      const segs = next.split("?")[0].split("/").slice(1).map(decodeURIComponent);
+      const [s1, b1] = await router.request(segs, [
+        { key: "lenses", value: ownerAddr },
+        { key: "chunk", value: "1" },
+      ]);
+      expect(s1).to.equal(200);
+      expect(Buffer.from(ethers.getBytes(b1)).toString()).to.equal("BB");
     });
   });
 });
