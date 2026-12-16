@@ -147,7 +147,14 @@ export async function seedDataset(args: SeedDatasetArgs, ethersRuntime?: Hardhat
 
   // Load and validate EVERY dataset before touching the chain, so a bad manifest in the
   // last dataset can't fail the run after earlier datasets were already written.
-  const datasets = manifestPaths.map(manifestPath => loadPreparedDataset(manifestPath, args.only));
+  const loaded = manifestPaths.map(manifestPath => loadPreparedDataset(manifestPath, args.only));
+  const skip = new Set(args.skipDatasets ?? []);
+  const unknown = [...skip].filter(id => !loaded.some(d => d.manifest.dataset === id));
+  if (unknown.length > 0) {
+    throw new Error(`--skip-dataset names no dataset in this source: ${unknown.join(", ")}`);
+  }
+  const datasets = loaded.filter(d => !skip.has(d.manifest.dataset));
+  for (const id of skip) console.log(`[seed-dataset] skipping dataset ${id} (--skip-dataset)`);
   let contentCommit: string | null = null;
   if (args.plan || args.execute) {
     for (const datasetDir of uniqueStrings(datasets.map(d => d.datasetDir))) {

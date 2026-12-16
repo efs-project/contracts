@@ -47,6 +47,8 @@ export interface SeedDatasetArgs {
   allowUncommitted?: boolean;
   /** Where `--execute` writes its run record. Default: the content repo's `deployments/`. */
   recordDir?: string;
+  /** Dataset ids (manifest `dataset`) to leave out, e.g. content meant for another chain. */
+  skipDatasets?: string[];
 }
 
 export interface ActiveDatasetPlacement {
@@ -129,6 +131,9 @@ export function parseSeedDatasetArgs(argv: string[]): SeedDatasetArgs {
       case "--record-dir":
         args.recordDir = requireValue(argv, ++i, arg);
         break;
+      case "--skip-dataset":
+        args.skipDatasets = [...(args.skipDatasets ?? []), requireValue(argv, ++i, arg)];
+        break;
       case "--help":
       case "-h":
         throw new Error(usage());
@@ -162,6 +167,7 @@ export function usage(): string {
     "  --prune                 Revoke the attester's placement of files the manifest no longer lists.",
     "  --allow-uncommitted     Let --execute publish from a folder that isn't a clean git checkout.",
     "  --record-dir <dir>      Where --execute writes its run record (default: the content repo's deployments/).",
+    "  --skip-dataset <id>     Leave out the dataset with this manifest id. Repeatable; an unknown id is an error.",
     "",
     "--plan and --execute need an explicit source: --manifest <path> or DATASET_ROOT=<datasets dir>.",
   ].join("\n");

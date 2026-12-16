@@ -1,5 +1,5 @@
 import { expect } from "chai";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import path from "path";
 import { AbiCoder, Interface, ZeroAddress, ZeroHash, getAddress, toUtf8Bytes } from "ethers";
@@ -695,6 +695,67 @@ describe("seedDataset run record", function () {
     } finally {
       cleanup(f);
       rmSync(recordDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("seedDataset --skip-dataset", function () {
+  const savedRoot = process.env.DATASET_ROOT;
+  afterEach(function () {
+    if (savedRoot === undefined) delete process.env.DATASET_ROOT;
+    else process.env.DATASET_ROOT = savedRoot;
+  });
+
+  function makeRoot(): string {
+    const root = mkdtempSync(path.join(tmpdir(), "efs-seed-root-"));
+    for (const id of ["alpha", "beta"]) {
+      const dir = path.join(root, id);
+      mkdirSync(dir);
+      writeFileSync(path.join(dir, "page.md"), `# ${id}`);
+      writeFileSync(
+        path.join(dir, "manifest.json"),
+        JSON.stringify({
+          dataset: id,
+          anchorPath: `/${id}`,
+          files: [{ path: "page.md", contentType: "text/markdown" }],
+        }),
+      );
+    }
+    return root;
+  }
+
+  const dryRun = (extra: Partial<SeedDatasetArgs>): SeedDatasetArgs => ({
+    manifest: "",
+    execute: false,
+    plan: false,
+    pin: false,
+    force: false,
+    ipfsApiUrl: "",
+    only: [],
+    ...extra,
+  });
+
+  it("leaves a named dataset out of the run", async function () {
+    const root = makeRoot();
+    process.env.DATASET_ROOT = root;
+    try {
+      const { lines, error } = await captureLogs(() => seedDataset(dryRun({ skipDatasets: ["beta"] }), undefined));
+      expect(error).to.equal(undefined);
+      expect(lines.some(l => /dataset=alpha/.test(l))).to.equal(true);
+      expect(lines.some(l => /dataset=beta/.test(l))).to.equal(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses a --skip-dataset id that matches no dataset, so a typo can't publish everything", async function () {
+    const root = makeRoot();
+    process.env.DATASET_ROOT = root;
+    try {
+      const { error } = await captureLogs(() => seedDataset(dryRun({ skipDatasets: ["betta"] }), undefined));
+      expect(String(error)).to.match(/--skip-dataset.*betta/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });
