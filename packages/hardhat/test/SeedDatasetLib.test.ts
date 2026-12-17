@@ -84,7 +84,8 @@ describe("seed-dataset helpers", function () {
     expect(() => assertSafeAnchorPath("/games%20archive")).to.not.throw();
 
     expect(() => assertSafeAnchorPath("games")).to.throw(/must start/);
-    expect(() => assertSafeAnchorPath("/")).to.throw(/must not be root/);
+    // The root is allowed for a root dataset (files at the root only; --prune refused there).
+    expect(() => assertSafeAnchorPath("/")).to.not.throw();
     expect(() => assertSafeAnchorPath("/games//arcade")).to.throw(/empty segments/);
     expect(() => assertSafeAnchorPath("/../games")).to.throw(/must not be/);
     expect(() => assertSafeAnchorPath("/bad space")).to.throw(/unescaped reserved/);

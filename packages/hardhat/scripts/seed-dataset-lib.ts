@@ -199,9 +199,17 @@ export function assertSafeManifestPath(filePath: string): void {
   }
 }
 
+/** The root anchorPath: a root dataset puts files directly at the root (v1's Overview, README.md). */
+export const ROOT_ANCHOR_PATH = "/";
+
+/** A file's path under a dataset's anchorPath, as logs and run records show it. */
+export function anchoredPath(anchorPath: string, relativePath: string): string {
+  return anchorPath === ROOT_ANCHOR_PATH ? `/${relativePath}` : `${anchorPath}/${relativePath}`;
+}
+
 export function assertSafeAnchorPath(anchorPath: string): void {
   if (!anchorPath.startsWith("/")) throw new Error(`Manifest anchorPath must start with '/': ${anchorPath}`);
-  if (anchorPath === "/") throw new Error("Manifest anchorPath must not be root.");
+  if (anchorPath === ROOT_ANCHOR_PATH) return;
   if (anchorPath.includes("//")) throw new Error(`Manifest anchorPath must not contain empty segments: ${anchorPath}`);
 
   for (const segment of anchorPath.split("/").filter(Boolean)) {
@@ -249,6 +257,10 @@ export function loadDatasetManifest(manifestPath: string): DatasetManifest {
 
   for (const entry of manifest.files) {
     assertSafeManifestPath(entry.path);
+    // A root dataset holds files at the root and nothing else: no folders made at the root.
+    if (manifest.anchorPath === ROOT_ANCHOR_PATH && entry.path.replace(/\\/g, "/").includes("/")) {
+      throw new Error(`A root dataset (anchorPath "/") holds files at the root only: ${entry.path}`);
+    }
   }
   return manifest;
 }

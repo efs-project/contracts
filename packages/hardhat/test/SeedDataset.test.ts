@@ -759,3 +759,72 @@ describe("seedDataset --skip-dataset", function () {
     }
   });
 });
+
+describe("seedDataset root dataset (anchorPath /)", function () {
+  /** The fixture's chain, with its manifest replaced by a root dataset holding these files. */
+  function rootFixture(files: string[]) {
+    const f = buildFixture({ signerAddress: SIGNER, lensAddress: CURATOR });
+    for (const name of files) {
+      mkdirSync(path.dirname(path.join(f.dir, name)), { recursive: true });
+      writeFileSync(path.join(f.dir, name), `# ${name}\n`);
+    }
+    writeFileSync(
+      f.manifestPath,
+      JSON.stringify({
+        dataset: "root",
+        anchorPath: "/",
+        files: files.map(name => ({ path: name, contentType: "text/markdown" })),
+      }),
+    );
+    return f;
+  }
+
+  it("plans a write for README.md and for nothing else at the root", async function () {
+    const f = rootFixture(["README.md"]);
+    try {
+      const { lines, error } = await captureLogs(() => seedDataset(planArgs(f, { attester: CURATOR }), f.runtime));
+      expect(error).to.equal(undefined);
+      const planned = lines.filter(l => /^\s*plan (write|heal|remove|tags|untag)\b/.test(l));
+      expect(planned).to.have.length(1);
+      expect(planned[0]).to.match(/plan write README\.md\b/);
+      expect(lines.some(l => /anchor=\/ files=1/.test(l))).to.equal(true);
+      expect(lines.some(l => /writes=1\b/.test(l))).to.equal(true);
+      expect(lines.some(l => l.includes("//README.md"))).to.equal(false);
+      expect(f.counters.easWrites).to.equal(0);
+    } finally {
+      cleanup(f);
+    }
+  });
+
+  it("refuses --prune at the root before reading or sending anything", async function () {
+    const f = rootFixture(["README.md"]);
+    const untouched = new Proxy(
+      {},
+      {
+        get: () => {
+          throw new Error("the chain was read");
+        },
+      },
+    );
+    try {
+      for (const args of [planArgs(f, { prune: true }), executeArgs(f, { prune: true })]) {
+        const { error } = await captureLogs(() => seedDataset(args, untouched as never));
+        expect(String(error)).to.match(/--prune is refused at the root: root has anchorPath "\/"/);
+      }
+      expect(f.counters.easWrites).to.equal(0);
+      expect(f.counters.sentData.length).to.equal(0);
+    } finally {
+      cleanup(f);
+    }
+  });
+
+  it("refuses a root dataset that would make a folder at the root", async function () {
+    const f = rootFixture(["sub/page.md"]);
+    try {
+      const { error } = await captureLogs(() => seedDataset(planArgs(f, { attester: CURATOR }), f.runtime));
+      expect(String(error)).to.match(/holds files at the root only: sub\/page\.md/);
+    } finally {
+      cleanup(f);
+    }
+  });
+});

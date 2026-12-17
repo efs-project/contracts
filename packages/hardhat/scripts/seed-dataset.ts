@@ -20,6 +20,8 @@ import {
   requiresLicense,
   legacyKeccakContentHash,
   parseSeedDatasetArgs,
+  ROOT_ANCHOR_PATH,
+  anchoredPath,
 } from "./seed-dataset-lib";
 
 type UID = string;
@@ -155,6 +157,15 @@ export async function seedDataset(args: SeedDatasetArgs, ethersRuntime?: Hardhat
   }
   const datasets = loaded.filter(d => !skip.has(d.manifest.dataset));
   for (const id of skip) console.log(`[seed-dataset] skipping dataset ${id} (--skip-dataset)`);
+  // --prune at the root would revoke every root file of the attester that the root dataset doesn't
+  // list, whoever put it there for whatever reason. Refused before anything reads or sends: run
+  // the root dataset on its own, without --prune.
+  const atRoot = datasets.filter(d => d.manifest.anchorPath === ROOT_ANCHOR_PATH).map(d => d.manifest.dataset);
+  if (args.prune && atRoot.length > 0) {
+    throw new Error(
+      `--prune is refused at the root: ${atRoot.join(", ")} has anchorPath "/". Leave it out of a --prune run with --skip-dataset, and run it alone without --prune. Nothing was read or sent.`,
+    );
+  }
   let contentCommit: string | null = null;
   if (args.plan || args.execute) {
     for (const datasetDir of uniqueStrings(datasets.map(d => d.datasetDir))) {
@@ -562,7 +573,7 @@ async function seedOneFile(args: {
     recordEvent(ctx, {
       type: "file",
       action: "skip",
-      path: `${anchorPath}/${file.relativePath}`,
+      path: anchoredPath(anchorPath, file.relativePath),
       dataUID: activePlacement?.dataUID,
     });
     if (activePlacement) await reconcileTags(ctx, file, activePlacement.dataUID, tagCache);
@@ -573,7 +584,7 @@ async function seedOneFile(args: {
     recordEvent(ctx, {
       type: "file",
       action: "heal",
-      path: `${anchorPath}/${file.relativePath}`,
+      path: anchoredPath(anchorPath, file.relativePath),
       dataUID: activePlacement.dataUID,
       contentHash: file.contentHash,
     });
@@ -684,7 +695,7 @@ async function seedOneFile(args: {
   recordEvent(ctx, {
     type: "file",
     action: decision.reason,
-    path: `${anchorPath}/${file.relativePath}`,
+    path: anchoredPath(anchorPath, file.relativePath),
     dataUID,
     mirror: mirrorUri,
     contentHash: file.contentHash,
@@ -1051,7 +1062,7 @@ async function revokePlacements(
   for (const item of unlisted) {
     recordEvent(ctx, {
       type: "remove",
-      path: `${anchorPath}/${item.name}`,
+      path: anchoredPath(anchorPath, item.name),
       dataUID: item.dataUID,
       pinUID: item.pinUID,
     });
@@ -1198,7 +1209,7 @@ async function retireMirrors(
       const attestation = (await ctx.eas.getAttestation(mirrorUID)) as { data: string };
       const [, uri] = ABI.decode(["bytes32", "string"], attestation.data) as unknown as [string, string];
       if (uri.startsWith("ipfs://")) {
-        const retired = { cid: uri.slice("ipfs://".length), path: `${anchorPath}/${file.name}` };
+        const retired = { cid: uri.slice("ipfs://".length), path: anchoredPath(anchorPath, file.name) };
         ctx.retired.push(retired);
         recordEvent(ctx, { type: "unpin", ...retired });
       }

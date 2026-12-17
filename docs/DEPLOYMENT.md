@@ -226,6 +226,8 @@ yarn hardhat:seed:dataset --execute --pin --prune \
 # 3. Re-run the plan: everything should now be `skip` with no tag changes.
 ```
 
+**Root dataset:** a dataset with `anchorPath: "/"` puts its files directly at the root (v1's Overview, `README.md`). It holds files only, no folders, and `--prune` is refused for it before anything is read or sent: pruning at the root would revoke every other root file of the attester. Leave it out of the `--prune` run with `--skip-dataset <id>`, then run it alone without `--prune` (`--manifest <its manifest.json>`).
+
 **Safety rails:**
 
 - **Content source:** `--plan` and `--execute` need an explicit content source (`DATASET_ROOT` or `--manifest`), and log its git commit. `--execute` refuses content with uncommitted changes.
