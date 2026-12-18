@@ -31,9 +31,7 @@ async function main() {
       shell: process.platform === "win32",
     });
 
-    hardhat.on("exit", code => {
-      process.exit(code || 0);
-    });
+    hardhat.on("exit", exitCodeOf);
     return;
   }
 
@@ -56,9 +54,7 @@ async function main() {
       shell: process.platform === "win32",
     });
 
-    hardhat.on("exit", code => {
-      process.exit(code || 0);
-    });
+    hardhat.on("exit", exitCodeOf);
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
   } catch (e) {
     console.error("Failed to decrypt private key. Wrong password?");
@@ -66,4 +62,13 @@ async function main() {
   }
 }
 
-main().catch(console.error);
+/** Hardhat's own exit code; a kill by signal (code null) is a failure, never a success. */
+function exitCodeOf(code: number | null, signal: NodeJS.Signals | null): never {
+  if (signal) console.error(`hardhat stopped by ${signal}`);
+  process.exit(code ?? 1);
+}
+
+main().catch(err => {
+  console.error(err);
+  process.exit(1);
+});

@@ -1,13 +1,17 @@
 import { expect } from "chai";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "fs";
+import { createServer, Server } from "http";
+import { AddressInfo } from "net";
 import { tmpdir } from "os";
 import path from "path";
-import { AbiCoder, Interface, ZeroAddress, ZeroHash, getAddress, toUtf8Bytes } from "ethers";
-import { seedDataset } from "../scripts/seed-dataset";
+import { AbiCoder, Interface, TransactionReceipt, ZeroAddress, ZeroHash, getAddress, toUtf8Bytes } from "ethers";
+import { pinFileToIpfs, seedDataset } from "../scripts/seed-dataset";
 import { SeedDatasetArgs, canonicalContentHash } from "../scripts/seed-dataset-lib";
 
 const ABI = AbiCoder.defaultAbiCoder();
 const EAS = new Interface([
+  "event Attested(address indexed recipient,address indexed attester,bytes32 uid,bytes32 indexed schemaUID)",
+  "function attest((bytes32 schema,(address recipient,uint64 expirationTime,bool revocable,bytes32 refUID,bytes data,uint256 value) data) request) payable returns (bytes32)",
   "function getAttestation(bytes32 uid) view returns (tuple(bytes32 uid,bytes32 schema,uint64 time,uint64 expirationTime,uint64 revocationTime,bytes32 refUID,address recipient,address attester,bool revocable,bytes data))",
   "function multiRevoke((bytes32 schema,(bytes32 uid,uint256 value)[] data)[] multiRequests) payable",
   "function multiAttest((bytes32 schema,(address recipient,uint64 expirationTime,bool revocable,bytes32 refUID,bytes data,uint256 value)[] data)[] multiRequests) payable returns (bytes32[])",
@@ -52,6 +56,10 @@ function buildFixture(opts: {
   activeTags?: string[];
   /** Tags the lens currently has on the stale file's DATA. */
   staleActiveTags?: string[];
+  /** Writes return `Attested` logs, as the real EAS does, so a whole new file can be written. */
+  attestedLogs?: boolean;
+  /** The run dies at the new placement's commit (the multiAttest carrying the PIN): nothing of it lands. */
+  cutAtCommit?: boolean;
 }): SeedFixture {
   const dir = mkdtempSync(path.join(tmpdir(), "efs-seed-dataset-"));
   const bytes = "<html>same</html>";
@@ -110,6 +118,42 @@ function buildFixture(opts: {
     EAS.encodeFunctionResult("getAttestation", [[u, schema, 0n, 0n, 0n, ZeroHash, ZeroAddress, attester, false, data]]);
 
   const counters = { easWrites: 0, tagsAnchorLookups: 0, lensReads: [] as string[], sentData: [] as string[] };
+  let newUIDs = 0;
+  /** Logs per sent tx, for ethers' contract-call receipts (they look the receipt up by hash). */
+  const receipts = new Map<string, { topics: readonly string[]; data: string }[]>();
+  const receiptOf = (hash: string) => {
+    const logs = receipts.get(hash);
+    if (!logs) return null;
+    const blockHash = uid("b10c");
+    return {
+      to: getAddress("0x0000000000000000000000000000000000002000"),
+      from: signerAddress,
+      contractAddress: null,
+      hash,
+      index: 0,
+      blockHash,
+      blockNumber: 1,
+      logsBloom: "0x" + "00".repeat(256),
+      gasUsed: 100000n,
+      blobGasUsed: null,
+      cumulativeGasUsed: 100000n,
+      gasPrice: 1n,
+      blobGasPrice: null,
+      type: 2,
+      status: 1,
+      root: null,
+      logs: logs.map((log, index) => ({
+        ...log,
+        address: getAddress("0x0000000000000000000000000000000000002000"),
+        blockHash,
+        blockNumber: 1,
+        transactionHash: hash,
+        transactionIndex: 0,
+        index,
+        removed: false,
+      })),
+    };
+  };
   const fakeSigner = {
     provider: {
       call: async (tx: { data: string }) => {
@@ -164,6 +208,12 @@ function buildFixture(opts: {
       },
       getNetwork: async () => ({ chainId: opts.chainId ?? 31337n, name: "test" }),
       getTransactionCount: async () => 0,
+      getTransactionReceipt: async (hash: string) => {
+        const r = receiptOf(hash);
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        return r ? new TransactionReceipt(r as any, fakeSigner.provider as any) : null;
+      },
+      getBlockNumber: async () => 1,
       estimateGas: async () => 100000n,
       getFeeData: async () => ({ gasPrice: 1n, maxFeePerGas: 1n, maxPriorityFeePerGas: 1n }),
     },
@@ -174,7 +224,33 @@ function buildFixture(opts: {
       counters.easWrites += 1;
       counters.sentData.push(tx.data);
       if (!opts.allowWrites) throw new Error("unexpected EAS write");
-      return { wait: async () => ({ status: 1, logs: [] }), hash: uid("ff") };
+      const logs: { topics: readonly string[]; data: string }[] = [];
+      if (opts.attestedLogs) {
+        const parsed = EAS.parseTransaction({ data: tx.data });
+        const requests: { schema: string; count: number }[] =
+          parsed?.name === "attest"
+            ? [{ schema: parsed.args[0].schema, count: 1 }]
+            : parsed?.name === "multiAttest"
+              ? parsed.args[0].map((r: { schema: string; data: unknown[] }) => ({
+                  schema: r.schema,
+                  count: r.data.length,
+                }))
+              : [];
+        if (opts.cutAtCommit && parsed?.name === "multiAttest" && requests[0]?.schema === pinSchema) {
+          throw new Error("CUT: the run died at the commit");
+        }
+        for (const { schema, count } of requests) {
+          for (let i = 0; i < count; i++) {
+            newUIDs += 1;
+            logs.push(
+              EAS.encodeEventLog("Attested", [ZeroAddress, signerAddress, uid((0x900 + newUIDs).toString(16)), schema]),
+            );
+          }
+        }
+      }
+      const hash = uid((0xf00 + counters.easWrites).toString(16));
+      receipts.set(hash, logs);
+      return { wait: async () => ({ status: 1, logs }), hash };
     },
   };
 
@@ -823,6 +899,230 @@ describe("seedDataset root dataset (anchorPath /)", function () {
     try {
       const { error } = await captureLogs(() => seedDataset(planArgs(f, { attester: CURATOR }), f.runtime));
       expect(String(error)).to.match(/holds files at the root only: sub\/page\.md/);
+    } finally {
+      cleanup(f);
+    }
+  });
+});
+
+/** A stand-in for Kubo's HTTP API on a real socket: `handle` answers each /api/v0/add. */
+async function startKubo(
+  handle: (res: import("http").ServerResponse) => void,
+): Promise<{ api: string; server: Server }> {
+  const server = createServer((req, res) => {
+    req.resume();
+    req.on("end", () => handle(res));
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  return { api: `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/v0`, server };
+}
+
+describe("seedDataset a changed file: old tags go before the commit (F1)", function () {
+  const otherBytes = canonicalContentHash(toUtf8Bytes("<html>older</html>"));
+  const oldTagRevokes = (f: SeedFixture) =>
+    f.counters.sentData
+      .map((data, index) => ({ index, parsed: EAS.parseTransaction({ data }) }))
+      .filter(({ parsed }) => parsed?.name === "multiRevoke")
+      .filter(({ parsed }) =>
+        parsed!.args[0].some((r: { data: { uid: string }[] }) =>
+          r.data.some(d => d.uid === f.tagUIDFor(f.dataUID, "arcade")),
+        ),
+      );
+  const commitIndex = (f: SeedFixture) =>
+    f.counters.sentData.findIndex(data => {
+      const parsed = EAS.parseTransaction({ data });
+      return parsed?.name === "multiAttest" && parsed.args[0][0].schema === f.pinSchema;
+    });
+
+  it("revokes the old copy's tags before the new placement commits, and lists its CID after", async function () {
+    const kubo = await startKubo(res => res.end(JSON.stringify({ Hash: "bafynewsnake" })));
+    const recordDir = mkdtempSync(path.join(tmpdir(), "efs-seed-record-"));
+    const f = buildFixture({
+      signerAddress: CURATOR,
+      lensAddress: CURATOR,
+      activeHash: otherBytes,
+      allowWrites: true,
+      attestedLogs: true,
+    });
+    try {
+      const { lines, error } = await captureLogs(() =>
+        seedDataset(executeArgs(f, { ipfsApiUrl: kubo.api, recordDir }), f.runtime),
+      );
+      expect(error).to.equal(undefined);
+      const revokes = oldTagRevokes(f);
+      expect(revokes).to.have.length(1);
+      expect(revokes[0].index).to.be.lessThan(commitIndex(f));
+      const at = (re: RegExp) => lines.findIndex(l => re.test(l));
+      expect(at(/tx {3}untag-old:snake\.html/)).to.be.lessThan(at(/tx {3}commit:snake\.html/));
+      const record = readdirSync(path.join(recordDir, "31337"))
+        .map(n => readFileSync(path.join(recordDir, "31337", n), "utf8"))
+        .join("")
+        .split("\n")
+        .filter(Boolean)
+        .map(l => JSON.parse(l));
+      const commitAt = record.findIndex(e => e.type === "tx" && e.label === "commit:snake.html");
+      const unpinAt = record.findIndex(e => e.type === "unpin" && e.cid === "bafyoldsnake");
+      expect(commitAt).to.be.greaterThan(-1);
+      expect(unpinAt).to.be.greaterThan(commitAt);
+    } finally {
+      kubo.server.close();
+      rmSync(recordDir, { recursive: true, force: true });
+      cleanup(f);
+    }
+  });
+
+  it("a cut at the commit leaves the old copy placed and untagged, with no unpin entry: the re-run rewrites it", async function () {
+    const kubo = await startKubo(res => res.end(JSON.stringify({ Hash: "bafynewsnake" })));
+    const recordDir = mkdtempSync(path.join(tmpdir(), "efs-seed-record-"));
+    const f = buildFixture({
+      signerAddress: CURATOR,
+      lensAddress: CURATOR,
+      activeHash: otherBytes,
+      allowWrites: true,
+      attestedLogs: true,
+      cutAtCommit: true,
+    });
+    try {
+      const { lines, error } = await captureLogs(() =>
+        seedDataset(executeArgs(f, { ipfsApiUrl: kubo.api, recordDir }), f.runtime),
+      );
+      expect(String(error)).to.match(/CUT: the run died at the commit/);
+      // The old tags were already revoked when the run died...
+      expect(oldTagRevokes(f)).to.have.length(1);
+      // ...the new placement never landed (the old DATA is still the active placement, so the
+      // re-run sees a changed file and writes it again)...
+      expect(lines.some(l => /wrote snake\.html/.test(l))).to.equal(false);
+      // ...and the old copy's CID was not listed for unpinning: it is still what the path serves.
+      const record = readdirSync(path.join(recordDir, "31337"))
+        .map(n => readFileSync(path.join(recordDir, "31337", n), "utf8"))
+        .join("");
+      expect(record).to.not.include("bafyoldsnake");
+    } finally {
+      kubo.server.close();
+      rmSync(recordDir, { recursive: true, force: true });
+      cleanup(f);
+    }
+  });
+});
+
+describe("seedDataset refuses to start while a send is pending (F3)", function () {
+  it("--execute stops before any write when the pending nonce is ahead of the mined one", async function () {
+    const f = buildFixture({ signerAddress: CURATOR, lensAddress: CURATOR, allowWrites: true });
+    const signer = (await f.runtime!.getSigners())[0] as unknown as {
+      provider: { getTransactionCount: (a: string, tag?: string) => Promise<number> };
+    };
+    signer.provider.getTransactionCount = async (_a, tag) => (tag === "pending" ? 8 : 7);
+    try {
+      const { error } = await captureLogs(() => seedDataset(executeArgs(f), f.runtime));
+      expect(String(error)).to.match(/1 transaction\(s\) still pending .* Nothing was sent/);
+      expect(f.counters.easWrites).to.equal(0);
+    } finally {
+      cleanup(f);
+    }
+  });
+
+  it("--plan doesn't care: it never sends", async function () {
+    const f = buildFixture({ signerAddress: CURATOR, lensAddress: CURATOR });
+    const signer = (await f.runtime!.getSigners())[0] as unknown as {
+      provider: { getTransactionCount: (a: string, tag?: string) => Promise<number> };
+    };
+    signer.provider.getTransactionCount = async (_a, tag) => (tag === "pending" ? 8 : 7);
+    try {
+      const { error } = await captureLogs(() => seedDataset(planArgs(f), f.runtime));
+      expect(error).to.equal(undefined);
+    } finally {
+      cleanup(f);
+    }
+  });
+});
+
+describe("pinFileToIpfs against a real HTTP server (F9)", function () {
+  const bytes = Buffer.from("hello");
+  it("returns the Hash Kubo answers", async function () {
+    const kubo = await startKubo(res => res.end(`${JSON.stringify({ Name: "a.txt", Hash: "bafyok", Size: "5" })}\n`));
+    try {
+      expect(await pinFileToIpfs(kubo.api, bytes, "a.txt")).to.equal("bafyok");
+    } finally {
+      kubo.server.close();
+    }
+  });
+  it("fails on an HTTP error", async function () {
+    const kubo = await startKubo(res => {
+      res.statusCode = 500;
+      res.end("internal error");
+    });
+    try {
+      const err = await pinFileToIpfs(kubo.api, bytes, "a.txt").then(
+        () => null,
+        e => e,
+      );
+      expect(String(err)).to.match(/IPFS add failed with HTTP 500/);
+    } finally {
+      kubo.server.close();
+    }
+  });
+  it("fails on an answer with no Hash", async function () {
+    const kubo = await startKubo(res => res.end(JSON.stringify({ Name: "a.txt" })));
+    try {
+      const err = await pinFileToIpfs(kubo.api, bytes, "a.txt").then(
+        () => null,
+        e => e,
+      );
+      expect(String(err)).to.match(/did not include a Hash/);
+    } finally {
+      kubo.server.close();
+    }
+  });
+  it("fails when Kubo never answers", async function () {
+    const kubo = await startKubo(() => undefined);
+    try {
+      const err = await pinFileToIpfs(kubo.api, bytes, "a.txt", 200).then(
+        () => null,
+        e => e,
+      );
+      expect(String(err)).to.match(/IPFS add timed out/);
+    } finally {
+      kubo.server.closeAllConnections();
+      kubo.server.close();
+    }
+  });
+});
+
+describe("seedDataset --prune with two datasets on one folder (F8)", function () {
+  it("refuses before reading or sending anything", async function () {
+    const root = mkdtempSync(path.join(tmpdir(), "efs-seed-root-"));
+    for (const id of ["a", "b"]) {
+      mkdirSync(path.join(root, id));
+      writeFileSync(path.join(root, id, "x.txt"), id);
+      writeFileSync(
+        path.join(root, id, "manifest.json"),
+        JSON.stringify({ dataset: id, anchorPath: "/shared", files: [{ path: "x.txt", contentType: "text/plain" }] }),
+      );
+    }
+    const f = buildFixture({ signerAddress: CURATOR, lensAddress: CURATOR });
+    const previous = process.env.DATASET_ROOT;
+    process.env.DATASET_ROOT = root;
+    try {
+      const { error } = await captureLogs(() => seedDataset({ ...planArgs(f), manifest: "", prune: true }, f.runtime));
+      expect(String(error)).to.match(/a and b share anchorPath "\/shared"/);
+      expect(f.counters.lensReads).to.have.length(0);
+    } finally {
+      if (previous === undefined) delete process.env.DATASET_ROOT;
+      else process.env.DATASET_ROOT = previous;
+      rmSync(root, { recursive: true, force: true });
+      cleanup(f);
+    }
+  });
+});
+
+describe("seedDataset --plan lists the copy a kept file still serves (F4)", function () {
+  it("prints the CID of a skipped file's existing mirror, which the run won't pin", async function () {
+    const f = buildFixture({ signerAddress: CURATOR, lensAddress: CURATOR });
+    try {
+      const { lines, error } = await captureLogs(() => seedDataset(planArgs(f), f.runtime));
+      expect(error).to.equal(undefined);
+      expect(lines).to.include("  plan keeps snake.html ipfs://bafyoldsnake");
+      expect(f.counters.easWrites).to.equal(0);
     } finally {
       cleanup(f);
     }

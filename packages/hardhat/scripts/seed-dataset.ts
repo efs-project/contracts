@@ -166,6 +166,19 @@ export async function seedDataset(args: SeedDatasetArgs, ethersRuntime?: Hardhat
       `--prune is refused at the root: ${atRoot.join(", ")} has anchorPath "/". Leave it out of a --prune run with --skip-dataset, and run it alone without --prune. Nothing was read or sent.`,
     );
   }
+  // --prune revokes what a folder holds beyond its manifest, so two datasets on one folder would
+  // each revoke the other's files.
+  if (args.prune) {
+    const byPath = new Map<string, string[]>();
+    for (const d of datasets)
+      byPath.set(d.manifest.anchorPath, [...(byPath.get(d.manifest.anchorPath) ?? []), d.manifest.dataset]);
+    const shared = [...byPath].filter(([, ids]) => ids.length > 1);
+    if (shared.length > 0) {
+      throw new Error(
+        `--prune is refused: ${shared.map(([p, ids]) => `${ids.join(" and ")} share anchorPath "${p}"`).join("; ")}. Each would prune the other's files. Nothing was read or sent.`,
+      );
+    }
+  }
   let contentCommit: string | null = null;
   if (args.plan || args.execute) {
     for (const datasetDir of uniqueStrings(datasets.map(d => d.datasetDir))) {
@@ -450,6 +463,19 @@ async function connectContext(
     );
   }
   const signerAddress = opts.mode === "plan" && opts.attester ? opts.attester : keyAddress;
+  // A send still pending (a run that died, or whose wait timed out, after broadcasting) isn't on
+  // chain yet, so this run would read the file as missing and write it a second time.
+  if (opts.mode === "execute" && signer.provider) {
+    const [pending, latest] = await Promise.all([
+      signer.provider.getTransactionCount(keyAddress, "pending"),
+      signer.provider.getTransactionCount(keyAddress, "latest"),
+    ]);
+    if (pending > latest) {
+      throw new Error(
+        `${keyAddress} has ${pending - latest} transaction(s) still pending (nonce ${latest} is mined, ${pending} is next). Nothing was sent. Wait until they are mined, then run the same command again.`,
+      );
+    }
+  }
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const indexer = (await ethersRuntime.getContract("Indexer", signer)) as any;
   const easAddr = await indexer.getEAS();
@@ -521,12 +547,14 @@ async function planOneFile(args: {
   if (decision.action === "skip") {
     ctx.stats.skipped += 1;
     console.log(`  plan skip  ${file.relativePath} (contentHash ${shortHash(file.contentHash)} already active)`);
+    if (activePlacement) await planKeptCopy(ctx, file, activePlacement.dataUID);
     if (activePlacement) await planTagDrift(ctx, file, activePlacement.dataUID);
     return;
   }
   if (decision.action === "heal") {
     ctx.stats.plannedHeals += 1;
     console.log(`  plan heal  ${file.relativePath} (${formatDecisionReason(decision.reason, activePlacement, file)})`);
+    if (activePlacement) await planKeptCopy(ctx, file, activePlacement.dataUID);
     if (activePlacement) await planTagDrift(ctx, file, activePlacement.dataUID);
     return;
   }
@@ -542,6 +570,14 @@ async function planOneFile(args: {
   }
   if (activePlacement)
     await retireMirrors(ctx, [{ name: file.relativePath, dataUID: activePlacement.dataUID }], anchorPath);
+}
+
+/**
+ * A skipped or healed file keeps the copy it already has: the run doesn't pin it. Lists that
+ * copy's CIDs so they can be checked against the node before a live run (`plan keeps`).
+ */
+async function planKeptCopy(ctx: SeedContext, file: PreparedFile, dataUID: UID): Promise<void> {
+  for (const cid of await ipfsMirrorsOf(ctx, dataUID)) console.log(`  plan keeps ${file.relativePath} ipfs://${cid}`);
 }
 
 async function seedOneFile(args: {
@@ -689,7 +725,27 @@ async function seedOneFile(args: {
   ];
   const commitRequests: MultiRequest[] = [{ schema: ctx.schemas.pin, data: pinData }];
   if (tagData.length > 0) commitRequests.push({ schema: ctx.schemas.tag, data: tagData });
+  // A changed file: the old copy's tags go BEFORE the new placement commits. The commit is what
+  // makes a re-run skip this file, so anything left for after it is lost if the run dies between
+  // the two (the old copy would stay listed under /tags for good). In this order a crash leaves
+  // the old copy placed, untagged at worst, and the re-run rewrites the file. Its IPFS mirrors are
+  // read now and recorded the moment the commit lands (no send between the two).
+  const retiring = activePlacement ? await ipfsMirrorsOf(ctx, activePlacement.dataUID) : [];
+  if (activePlacement) {
+    const oldTags = await activeTagsOn(ctx, activePlacement.dataUID);
+    if (oldTags.length > 0) {
+      await sendEasCall(
+        ctx,
+        "multiRevoke",
+        [[{ schema: ctx.schemas.tag, data: oldTags.map(t => ({ uid: t.tagUID, value: 0n })) }]],
+        `untag-old:${file.relativePath}`,
+      );
+      ctx.stats.tagsRemoved += oldTags.length;
+    }
+  }
   await attestMany(ctx, commitRequests, `commit:${file.relativePath}`);
+  // The new placement superseded the old DATA; its IPFS copy is no longer served here.
+  recordRetired(ctx, retiring, anchoredPath(anchorPath, file.relativePath));
   recordWriteStats(ctx, decision.reason);
   console.log(`  wrote ${file.relativePath} data=${dataUID.slice(0, 10)}... mirror=${mirrorUri}`);
   recordEvent(ctx, {
@@ -702,21 +758,6 @@ async function seedOneFile(args: {
     size: file.size.toString(),
     replaces: activePlacement?.dataUID,
   });
-  // The new placement superseded the old DATA; its IPFS copy is no longer served here.
-  if (activePlacement) {
-    await retireMirrors(ctx, [{ name: file.relativePath, dataUID: activePlacement.dataUID }], anchorPath);
-    // The old DATA is no longer placed, but its tags would keep it listed under /tags.
-    const oldTags = await activeTagsOn(ctx, activePlacement.dataUID);
-    if (oldTags.length > 0) {
-      await sendEasCall(
-        ctx,
-        "multiRevoke",
-        [[{ schema: ctx.schemas.tag, data: oldTags.map(t => ({ uid: t.tagUID, value: 0n })) }]],
-        `untag-old:${file.relativePath}`,
-      );
-      ctx.stats.tagsRemoved += oldTags.length;
-    }
-  }
 }
 
 /**
@@ -1192,28 +1233,40 @@ async function retireMirrors(
   anchorPath: string,
 ): Promise<void> {
   for (const file of files) {
-    const count = Number(
-      await ctx.indexer.getReferencingBySchemaAndAttesterCount(file.dataUID, ctx.schemas.mirror, ctx.signerAddress),
-    );
-    if (count === 0) continue;
-    const mirrorUIDs = (await ctx.indexer.getReferencingBySchemaAndAttester(
-      file.dataUID,
-      ctx.schemas.mirror,
-      ctx.signerAddress,
-      0,
-      count,
-      false,
-      false,
-    )) as UID[];
-    for (const mirrorUID of mirrorUIDs) {
-      const attestation = (await ctx.eas.getAttestation(mirrorUID)) as { data: string };
-      const [, uri] = ABI.decode(["bytes32", "string"], attestation.data) as unknown as [string, string];
-      if (uri.startsWith("ipfs://")) {
-        const retired = { cid: uri.slice("ipfs://".length), path: anchoredPath(anchorPath, file.name) };
-        ctx.retired.push(retired);
-        recordEvent(ctx, { type: "unpin", ...retired });
-      }
-    }
+    recordRetired(ctx, await ipfsMirrorsOf(ctx, file.dataUID), anchoredPath(anchorPath, file.name));
+  }
+}
+
+/** The CIDs of this lens's own `ipfs://` MIRRORs on a DATA (reads only). */
+async function ipfsMirrorsOf(ctx: SeedContext, dataUID: UID): Promise<string[]> {
+  const count = Number(
+    await ctx.indexer.getReferencingBySchemaAndAttesterCount(dataUID, ctx.schemas.mirror, ctx.signerAddress),
+  );
+  if (count === 0) return [];
+  const mirrorUIDs = (await ctx.indexer.getReferencingBySchemaAndAttester(
+    dataUID,
+    ctx.schemas.mirror,
+    ctx.signerAddress,
+    0,
+    count,
+    false,
+    false,
+  )) as UID[];
+  const cids: string[] = [];
+  for (const mirrorUID of mirrorUIDs) {
+    const attestation = (await ctx.eas.getAttestation(mirrorUID)) as { data: string };
+    const [, uri] = ABI.decode(["bytes32", "string"], attestation.data) as unknown as [string, string];
+    if (uri.startsWith("ipfs://")) cids.push(uri.slice("ipfs://".length));
+  }
+  return cids;
+}
+
+/** Lists CIDs this run stops serving, in the summary and the run record. Synchronous. */
+function recordRetired(ctx: SeedContext, cids: string[], path: string): void {
+  for (const cid of cids) {
+    const retired = { cid, path };
+    ctx.retired.push(retired);
+    recordEvent(ctx, { type: "unpin", ...retired });
   }
 }
 
@@ -1272,8 +1325,13 @@ async function attestOne(ctx: SeedContext, schema: UID, data: AttestationData, l
 }
 
 async function attestMany(ctx: SeedContext, requests: MultiRequest[], label: string): Promise<UID[]> {
-  const tx = await ctx.eas.multiAttest(requests.filter(req => req.data.length > 0));
-  return uidsFromTx(ctx, tx, label);
+  const sent = requests.filter(req => req.data.length > 0);
+  const tx = await ctx.eas.multiAttest(sent);
+  const uids = await uidsFromTx(ctx, tx, label);
+  // Callers index into the result by request order; a short answer would misplace every UID after the gap.
+  const expected = sent.reduce((n, req) => n + req.data.length, 0);
+  if (uids.length !== expected) throw new Error(`${label}: expected ${expected} Attested events, got ${uids.length}`);
+  return uids;
 }
 
 async function uidsFromTx(
@@ -1300,7 +1358,12 @@ async function uidsFromTx(
   return uids;
 }
 
-async function pinFileToIpfs(apiBase: string, bytes: Buffer, filename: string): Promise<string> {
+export async function pinFileToIpfs(
+  apiBase: string,
+  bytes: Buffer,
+  filename: string,
+  timeoutMs = IPFS_ADD_TIMEOUT_MS,
+): Promise<string> {
   const url = buildIpfsAddUrl(apiBase);
   const boundary = `efs-seed-${Date.now().toString(16)}-${Math.random().toString(16).slice(2)}`;
   const safeFilename = filename.replace(/"/g, "");
@@ -1337,8 +1400,8 @@ async function pinFileToIpfs(apiBase: string, bytes: Buffer, filename: string): 
       },
     );
     req.on("error", reject);
-    req.setTimeout(IPFS_ADD_TIMEOUT_MS, () =>
-      req.destroy(new Error(`IPFS add timed out after ${IPFS_ADD_TIMEOUT_MS / 1000}s for ${filename}`)),
+    req.setTimeout(timeoutMs, () =>
+      req.destroy(new Error(`IPFS add timed out after ${timeoutMs / 1000}s for ${filename}`)),
     );
     req.write(head);
     req.write(bytes);

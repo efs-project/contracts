@@ -212,18 +212,33 @@ It's safe to re-run:
 
 Run it from a contracts checkout of `main`, with `content` checked out beside it:
 
+The shelves and the root dataset are separate runs. A `--prune` run refuses any dataset at the root (see **Root dataset** below), so the shelves run skips it with `--skip-dataset`. `humanode-library` is not part of the Sepolia catalog, so it is skipped too. The root then runs alone, without `--prune`.
+
 ```bash
-# 1. Plan (read-only; no key needed). Keep the output: it lists every change and the CIDs to unpin.
+# 1. Plan the shelves (read-only; no key needed). Keep the output: it lists every change, the CIDs to unpin,
+#    and (`plan keeps`) the IPFS copies of skipped and healed files, which the run doesn't pin: check the node has them.
 DATASET_ROOT=../content/datasets SEPOLIA_RPC_URL=<dedicated RPC> \
 yarn hardhat:seed:dataset --plan --prune \
-  --attester 0x11CbE1b619bb9fe79e2F4C22c9A62412b3E79912 --network sepolia | tee plan.log
+  --attester 0x11CbE1b619bb9fe79e2F4C22c9A62412b3E79912 \
+  --skip-dataset humanode-library --skip-dataset v1-overview --network sepolia | tee plan.log
 
-# 2. Execute with the curator key (prompts for the encrypted key in packages/hardhat/.env).
+# 2. Plan the root dataset alone, without --prune.
+SEPOLIA_RPC_URL=<dedicated RPC> \
+yarn hardhat:seed:dataset --plan --manifest ../content/datasets/v1-overview/manifest.json \
+  --attester 0x11CbE1b619bb9fe79e2F4C22c9A62412b3E79912 --network sepolia | tee plan-root.log
+
+# 3. Execute both with the curator key (prompts for the encrypted key in packages/hardhat/.env).
+#    Never add --force on a live run: it rewrites every file, unchanged or not.
 DATASET_ROOT=../content/datasets SEPOLIA_RPC_URL=<dedicated RPC> IPFS_API_URL=<kubo>/api/v0 \
 yarn hardhat:seed:dataset --execute --pin --prune \
-  --attester 0x11CbE1b619bb9fe79e2F4C22c9A62412b3E79912 --network sepolia | tee exec.log
+  --attester 0x11CbE1b619bb9fe79e2F4C22c9A62412b3E79912 \
+  --skip-dataset humanode-library --skip-dataset v1-overview --network sepolia | tee exec.log
 
-# 3. Re-run the plan: everything should now be `skip` with no tag changes.
+SEPOLIA_RPC_URL=<dedicated RPC> IPFS_API_URL=<kubo>/api/v0 \
+yarn hardhat:seed:dataset --execute --pin --manifest ../content/datasets/v1-overview/manifest.json \
+  --attester 0x11CbE1b619bb9fe79e2F4C22c9A62412b3E79912 --network sepolia | tee exec-root.log
+
+# 4. Re-run both plans: everything should now be `skip` with no tag changes.
 ```
 
 **Root dataset:** a dataset with `anchorPath: "/"` puts its files directly at the root (v1's Overview, `README.md`). It holds files only, no folders, and `--prune` is refused for it before anything is read or sent: pruning at the root would revoke every other root file of the attester. Leave it out of the `--prune` run with `--skip-dataset <id>`, then run it alone without `--prune` (`--manifest <its manifest.json>`).
@@ -232,6 +247,8 @@ yarn hardhat:seed:dataset --execute --pin --prune \
 
 - **Content source:** `--plan` and `--execute` need an explicit content source (`DATASET_ROOT` or `--manifest`), and log its git commit. `--execute` refuses content with uncommitted changes.
 - **Signer:** on any chain other than the local fork or devnet, `--execute` requires `--attester` and refuses the public Hardhat development key.
+- **Pending sends:** `--execute` refuses to start while the signer has a transaction still pending (pending nonce ahead of the mined one). Such a send isn't on chain yet, so the run would write that file a second time. Wait until it is mined, then run again.
+- **`--prune`** looks only at the files directly in each dataset's folder, not in subfolders. Two datasets with the same `anchorPath` would each prune the other's files, so a `--prune` run refuses that.
 - **Licences:** media files (games, images, audio, video) must carry a `license` in the manifest; documents need not.
 
 **Run record:** each `--execute` appends a record to the content repo's `deployments/<chainId>/seed-<time>.ndjson` as it runs. That covers the source and seeder commits, signer, every transaction, every file action, and the IPFS CIDs it stopped serving. Commit the record to the content repo. If a run dies, run the same command again: finished files are skipped.
