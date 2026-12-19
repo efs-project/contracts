@@ -86,6 +86,7 @@ export const SCAFFOLDING: AnchorSpec[] = [
   { name: "rsync", parentIndex: 2 }, // 12 → transports
   { name: "bittorrent", parentIndex: 2 }, // 13 → transports
   { name: "data", parentIndex: 2 }, // 14 → transports (data: inline, ADR-0063)
+  { name: "system", parentIndex: 1 }, // 15 → tags (the "system" tag definition for Overviews)
 ];
 
 /// Index of the `/transports` anchor in SCAFFOLDING (its realized UID feeds setTransportsAnchor).

@@ -1,6 +1,7 @@
 import { expect } from "chai";
 import fs from "fs";
 import path from "path";
+import { BOOTSTRAP_SCAFFOLDING } from "../deploy-lib/orchestrate";
 import { SCAFFOLDING } from "../deploy-lib/safePlan";
 
 describe("transport scaffolding", function () {
@@ -23,6 +24,12 @@ describe("transport scaffolding", function () {
       "bittorrent",
     ]);
     expect(new Set(children).size).to.equal(children.length);
+  });
+
+  it("authors /tags/system in the bootstrap, last, and both scaffolding lists agree", function () {
+    expect(BOOTSTRAP_SCAFFOLDING).to.deep.equal(SCAFFOLDING);
+    const tags = SCAFFOLDING.findIndex(a => a.name === "tags" && a.parentIndex === 0);
+    expect(SCAFFOLDING[SCAFFOLDING.length - 1]).to.deep.equal({ name: "system", parentIndex: tags });
   });
 
   it("keeps the legacy hardhat-deploy mirror seed in sync with inline data", function () {

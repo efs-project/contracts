@@ -13,7 +13,7 @@
 
 import { AbiCoder, Contract, Signer, concat, getBytes, hexlify, keccak256, solidityPacked, zeroPadValue } from "ethers";
 import { ethers } from "hardhat";
-import { CREATEX_ADDRESS, EAS_ADDRESS } from "./addresses";
+import { chainAddresses } from "./chain";
 import type { ResolverName } from "./schemas";
 
 /// CREATE3-deployed contract names: the six schema resolvers PLUS `SystemAccount` (ADR-0053). The
@@ -65,9 +65,11 @@ export function guardedSalt(deployer: string, rawSalt: string): string {
   return keccak256(solidityPacked(["bytes32", "bytes32"], [zeroPadValue(deployer, 32), rawSalt]));
 }
 
-/// A CreateX handle bound to the canonical factory address.
+/// A CreateX handle bound to this chain's factory: the canonical address on Sepolia and its forks,
+/// the recorded prerequisite on Humanode (deploy-lib/chain.ts).
 export async function getCreateX(signer: Signer): Promise<Contract> {
-  return (await ethers.getContractAt("ICreateX", CREATEX_ADDRESS, signer)) as unknown as Contract;
+  const { createx } = await chainAddresses();
+  return (await ethers.getContractAt("ICreateX", createx, signer)) as unknown as Contract;
 }
 
 /// Build the TransparentUpgradeableProxy creation bytecode: proxy initcode ++
@@ -95,10 +97,10 @@ export async function predictProxyAddress(
   return { rawSalt, predicted };
 }
 
-/// Build the impl creation bytecode (creation bytecode ++ abi.encode(EAS_ADDRESS)) for a CREATE2
+/// Build the impl creation bytecode (creation bytecode ++ abi.encode(EAS)) for a CREATE2
 /// content-addressed impl. Every EFS impl takes the single `address eas` constructor arg, so the
-/// initCode — and therefore the CREATE2 address — is a pure function of the compiled bytecode + the
-/// (constant) EAS address.
+/// initCode — and therefore the CREATE2 address — is a pure function of the compiled bytecode + this
+/// chain's EAS address.
 ///
 /// DETERMINISM CAVEAT: solc appends a CBOR metadata hash (of sources + compiler settings) to creation
 /// bytecode, so the initCode — and thus the predicted impl address — is sensitive to the exact toolchain
@@ -109,7 +111,8 @@ export async function predictProxyAddress(
 /// To make impl addresses reproducible across toolchains, set solc `metadata.bytecodeHash: "none"`.
 export async function buildImplInitCode(name: Create3Name): Promise<string> {
   const Factory = await ethers.getContractFactory(name);
-  const tx = await Factory.getDeployTransaction(EAS_ADDRESS);
+  const { eas } = await chainAddresses();
+  const tx = await Factory.getDeployTransaction(eas);
   return tx.data as string;
 }
 

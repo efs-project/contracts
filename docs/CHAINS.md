@@ -117,6 +117,12 @@ Full field strings, `revocable` flags, and the human freeze sign-off: `docs/SEPO
 
 ---
 
+## Humanode — chainIds 14853 (Testnet 5) and 5234 (mainnet)
+
+Not deployed. Runbook, ownership options and rehearsal costs: [HUMANODE.md](./HUMANODE.md).
+
+---
+
 ## Mainnet — chainId 1
 
 Not deployed. The same Safe-native ceremony (`docs/DEPLOYMENT.md` §4) reproduces these addresses/UIDs

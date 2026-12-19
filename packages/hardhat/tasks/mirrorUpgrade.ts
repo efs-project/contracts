@@ -1,5 +1,4 @@
 import { task } from "hardhat/config";
-import { EAS_ADDRESS } from "../deploy-lib/addresses";
 
 // One-off task for the ADR-0056 MirrorResolver upgrade (remove the URI scheme gate).
 //
@@ -23,7 +22,10 @@ task("mirror:upgrade", "Deploy the gate-free MirrorResolver impl + print the Saf
 
     // (1) Deploy the new MirrorResolver impl (EAS is the single constructor arg).
     const Factory = await ethers.getContractFactory("MirrorResolver", deployer);
-    const impl = await Factory.deploy(EAS_ADDRESS);
+    // Loaded here, not at the top: deploy-lib/chain.ts imports "hardhat", which a task file must not
+    // do while the config is loading.
+    const { chainAddresses } = await import("../deploy-lib/chain");
+    const impl = await Factory.deploy((await chainAddresses()).eas);
     await impl.waitForDeployment();
     const newImpl = await impl.getAddress();
     console.log(`[mirror:upgrade] new MirrorResolver impl deployed: ${newImpl}`);

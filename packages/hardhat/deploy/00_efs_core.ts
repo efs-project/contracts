@@ -1,7 +1,9 @@
 import { HardhatRuntimeEnvironment } from "hardhat/types";
 import { DeployFunction } from "hardhat-deploy/types";
-import { CREATEX_ADDRESS, EXPECTED_EFS_SAFE } from "../deploy-lib/addresses";
-import { orchestrate, OrchestrationResult, RunMode } from "../deploy-lib/orchestrate";
+import { EXPECTED_EFS_SAFE, isSupportedDeployChain, needsPrerequisites } from "../deploy-lib/addresses";
+import { chainAddresses } from "../deploy-lib/chain";
+import { eoaCeremonyAcknowledged, orchestrate, OrchestrationResult, RunMode } from "../deploy-lib/orchestrate";
+import { prerequisiteAbi } from "../deploy-lib/prerequisites";
 import { orchestrateViaSafe } from "../deploy-lib/orchestrateSafe";
 import { SAFE_PROXY_FACTORY_141, deployTestSafe } from "../deploy-lib/safe";
 import { oneOfEnvOr } from "../env";
@@ -22,6 +24,10 @@ const EFS_DEPLOY_MODES = ["full", "until-freeze-gate", "after-freeze-gate"] as c
 // Runs only where the CreateX factory is present (Sepolia, mainnet, or the pinned Sepolia fork). On a
 // vanilla hardhat node with no fork it skips gracefully (ADR-0028 graceful degradation) so plain
 // `yarn deploy` against a bare node doesn't fail.
+//
+// Humanode (chain ids 5234 / 14853) has no EAS, SchemaRegistry or CreateX of its own. There the three
+// come from the `deploy:chain-prereqs` record (deploy-lib/chain.ts); without a valid record this
+// script throws instead of skipping, and it never falls back to the Sepolia addresses.
 const deployEfsCore: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
   const runMode = oneOfEnvOr("EFS_DEPLOY_MODE", "full", EFS_DEPLOY_MODES) as RunMode;
   const viaSafe = process.env.EFS_DEPLOY_VIA_SAFE === "1" || process.env.EFS_DEPLOY_VIA_SAFE === "true";
@@ -35,10 +41,12 @@ const deployEfsCore: DeployFunction = async function (hre: HardhatRuntimeEnviron
   const { deployer } = await hre.getNamedAccounts();
   const signer = await hre.ethers.getSigner(deployer);
 
-  const createxCode = await hre.ethers.provider.getCode(CREATEX_ADDRESS);
+  // Throws on a Humanode chain id whose prerequisites record is missing or does not check out.
+  const chain = await chainAddresses();
+  const createxCode = await hre.ethers.provider.getCode(chain.createx);
   if (createxCode === "0x") {
     console.log(
-      `[efs-core] CreateX not present at ${CREATEX_ADDRESS} on this network — skipping orchestrated ` +
+      `[efs-core] CreateX not present at ${chain.createx} on this network — skipping orchestrated ` +
         `deploy (run against a Sepolia fork: MAINNET_FORKING_ENABLED=true, or real Sepolia).`,
     );
     return;
@@ -53,13 +61,40 @@ const deployEfsCore: DeployFunction = async function (hre: HardhatRuntimeEnviron
   // 26001993 is the EFS devnet (ADR-0062) — also a *pinned Sepolia fork*, so the Sepolia EAS /
   // SchemaRegistry constants in deploy-lib/addresses.ts are correct there too (the fork carries
   // the same EAS at the same address). It's allowed for the same reason 31337 is; both are forks.
-  const chainId = Number((await hre.ethers.provider.getNetwork()).chainId);
-  if (chainId !== 11155111 && chainId !== 31337 && chainId !== 26001993) {
+  //
+  // Humanode (5234 mainnet, 14853 Testnet 5) is accepted too, on different terms: its EAS,
+  // SchemaRegistry and CreateX are the ones `deploy:chain-prereqs` deployed and recorded, which
+  // chainAddresses() above has already checked on chain. Every other chain id is still refused.
+  const chainId = chain.chainId;
+  if (!isSupportedDeployChain(chainId)) {
     throw new Error(
-      `[efs-core] EFS deploy is configured for Sepolia (11155111), its local fork (31337), and the ` +
-        `devnet fork (26001993) only; chainId ${chainId} is unsupported. Wire verified ` +
-        `EAS/SchemaRegistry constants in deploy-lib/addresses.ts (select by chainId) before deploying ` +
-        `to another chain.`,
+      `[efs-core] EFS deploy is configured for Sepolia (11155111), its local fork (31337), the ` +
+        `devnet fork (26001993), and Humanode (5234 / 14853, after deploy:chain-prereqs) only; chainId ` +
+        `${chainId} is unsupported. Wire verified EAS/SchemaRegistry constants in ` +
+        `deploy-lib/addresses.ts (select by chainId) before deploying to another chain.`,
+    );
+  }
+  console.log(
+    `[efs-core] chainId ${chainId} (${chain.source} addresses): EAS ${chain.eas}, SchemaRegistry ` +
+      `${chain.schemaRegistry}, CreateX ${chain.createx}`,
+  );
+  if (viaSafe && needsPrerequisites(chainId)) {
+    // The Safe-native path is built on the Sepolia constants and the Safe 1.4.1 singletons, neither
+    // of which exists on Humanode. Fail before it can plan anything against them.
+    throw new Error(
+      `[efs-core] EFS_DEPLOY_VIA_SAFE is not supported on chainId ${chainId}: the chain has no Safe ` +
+        `1.4.1 contracts and the Safe-native plan uses the Sepolia EAS/SchemaRegistry addresses. Use the ` +
+        `EOA path (EFS_EOA_CEREMONY=1).`,
+    );
+  }
+  if (needsPrerequisites(chainId) && runMode !== "until-freeze-gate" && !eoaCeremonyAcknowledged()) {
+    // The register step would refuse anyway (deploy-lib/orchestrate.ts), but only after the proxies
+    // are deployed and paid for. Say no before the first transaction instead.
+    throw new Error(
+      `[efs-core] chainId ${chainId} has no Safe contracts, so this deploy would register the schemas and ` +
+        `bootstrap from the deployer EOA, and leave the deployer as owner unless EFS_SAFE_ADDRESS is set. ` +
+        `Set EFS_EOA_CEREMONY=1 to accept that (see the register gate in deploy-lib/orchestrate.ts), or ` +
+        `run EFS_DEPLOY_MODE=until-freeze-gate to stop before any schema is registered.`,
     );
   }
 
@@ -199,11 +234,25 @@ const deployEfsCore: DeployFunction = async function (hre: HardhatRuntimeEnviron
     await hre.deployments.save("SystemAccount", { address: result.systemAccount, abi: artifact.abi });
   }
 
+  // On a chain whose EAS + SchemaRegistry are its own (Humanode), save them as named deployments
+  // too, so the generated contracts file carries this chain's addresses for them. The Explorer's
+  // hand-written external-contracts map only knows the Sepolia addresses.
+  if (chain.source === "prerequisites") {
+    await hre.deployments.save("EAS", { address: chain.eas, abi: prerequisiteAbi("EAS") });
+    await hre.deployments.save("SchemaRegistry", {
+      address: chain.schemaRegistry,
+      abi: prerequisiteAbi("SchemaRegistry"),
+    });
+  }
+
   console.log("[efs-core] summary:");
   console.log("  proxies:", result.proxies);
   console.log("  systemAccount:", result.systemAccount);
   console.log("  registered:", result.registered, "ownershipTransferred:", result.ownershipTransferred);
-  if (result.registered) console.log("  safe:", result.safe);
+  if (result.registered) {
+    if (result.safe !== hre.ethers.ZeroAddress) console.log("  safe:", result.safe);
+    else console.log("  owner: the deployer EOA", deployer, "(no Safe on this chain; nothing transferred)");
+  }
 };
 
 export default deployEfsCore;
