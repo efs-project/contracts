@@ -1,10 +1,12 @@
 # Ethereum File System Contracts
 
+> **This is EFS v1.** It is kept for reference and holds the source and deployment records of the v1 contracts on Sepolia. New work happens in EFS v2: [contracts-v2](https://github.com/efs-project/contracts-v2), [sdk-v2](https://github.com/efs-project/sdk-v2) and [client-v2](https://github.com/efs-project/client-v2). Start at [github.com/efs-project](https://github.com/efs-project).
+
 **EFS (Ethereum File System)** is an on-chain file system built on EAS attestations. Files, folders, and their placement are expressed as EAS attestations; content is retrieved via `web3://` URIs backed by SSTORE2 chunks or off-chain transports (IPFS, Arweave, HTTPS, magnet). The design goal is permanent, credibly neutral archival — anyone can publish, anyone can curate, nobody can silently revise what was published.
 
 This repo is the contracts monorepo. The user-facing production web client is a separate repo: https://github.com/efs-project/client.
 
-**Status:** pre-launch. Devnet target April 19, 2026. Breaking changes are acceptable while no real data exists; once mainnet deploys, contracts are permanent (no upgrade path).
+**Status:** the v1 contracts are deployed on Sepolia (chainId 11155111), where the schemas were frozen on 2026-06-19; some changes on `main` have not been deployed there (see [docs/CHAINS.md](./docs/CHAINS.md)). v1 is not deployed on mainnet.
 
 **Architecture at a glance** → [`specs/overview.md`](./specs/overview.md)
 **Contributor / agent workflow** → [AGENTS.md](./AGENTS.md)
