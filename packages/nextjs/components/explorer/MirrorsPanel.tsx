@@ -7,7 +7,8 @@ import { useAccount, usePublicClient, useWalletClient } from "wagmi";
 import { ArrowUpTrayIcon, LinkIcon, PlusIcon, TrashIcon } from "@heroicons/react/24/outline";
 import { useDeployedContractInfo, useScaffoldReadContract, useScaffoldWriteContract } from "~~/hooks/scaffold-eth";
 import { useTargetNetwork } from "~~/hooks/scaffold-eth/useTargetNetwork";
-import { CHUNK_SIZE, MAX_CHUNKS, MAX_ONCHAIN_SIZE, deployedAddress } from "~~/lib/efs/sstore2";
+import { GasRefusal, gasPolicyFor, mirrorUriGasProblem, onchainSizeProblem, policyGasFor } from "~~/lib/efs/gasPolicy";
+import { deployedAddress } from "~~/lib/efs/sstore2";
 import { EDGE_RESOLVER_ABI } from "~~/utils/efs/edgeResolver";
 import { clearFetchFileContentCache } from "~~/utils/efs/fetchFileContent";
 import { mirrorDisplay, mirrorWriteProblem, swarmGatewayUrl } from "~~/utils/efs/swarmDownload";
@@ -93,6 +94,7 @@ export const MirrorsPanel = ({
   const { data: indexerInfo } = useDeployedContractInfo({ contractName: "Indexer" });
   const { data: fileViewInfo } = useDeployedContractInfo({ contractName: "EFSFileView" });
   const { data: edgeResolverInfo } = useDeployedContractInfo({ contractName: "EdgeResolver" });
+  const { data: easInfo } = useDeployedContractInfo({ contractName: "EAS" });
   const { writeContractAsync: attest } = useScaffoldWriteContract({ contractName: "EAS" });
 
   const { data: dataSchemaUID } = useScaffoldReadContract({
@@ -281,6 +283,12 @@ export const MirrorsPanel = ({
       notification.error("Mirror schema or DATA UID not available.");
       return false;
     }
+    // One MIRROR cannot be split: a URI too long for this chain is refused before any read or write.
+    const uriProblem = mirrorUriGasProblem(mirrorUri, gasPolicyFor(targetNetwork.id));
+    if (uriProblem) {
+      notification.error(uriProblem);
+      return false;
+    }
     const transportAnchorUID = knownTransportAnchorUID ?? (await resolveTransportAnchorUID(transportName));
     if (!transportAnchorUID) {
       notification.error(
@@ -294,21 +302,40 @@ export const MirrorsPanel = ({
       ["bytes32", "string"],
       [transportAnchorUID, mirrorUri],
     );
+    const request = {
+      schema: mirrorSchemaUID as `0x${string}`,
+      data: {
+        recipient: ethers.ZeroAddress as `0x${string}`,
+        expirationTime: 0n,
+        revocable: true,
+        refUID: dataUID as `0x${string}`,
+        data: encodedMirror as `0x${string}`,
+        value: 0n,
+      },
+    };
+    // On a chain with a gas policy the MIRROR goes out with an explicit gas limit, like
+    // every other upload transaction (lib/efs/gasPolicy.ts).
+    const policy = gasPolicyFor(targetNetwork.id);
+    if (policy.maxTxGas !== undefined && (!easInfo || !publicClient)) {
+      notification.error("EAS is not available on this network.");
+      return false;
+    }
+    const gas = await policyGasFor({
+      policy,
+      what: "The mirror",
+      estimate: () =>
+        publicClient!.estimateContractGas({
+          address: easInfo!.address,
+          abi: easInfo!.abi,
+          functionName: "attest",
+          args: [request],
+          account: walletClient?.account ?? connectedAddress,
+        }),
+    });
     const txHash = await attest({
       functionName: "attest",
-      args: [
-        {
-          schema: mirrorSchemaUID as `0x${string}`,
-          data: {
-            recipient: ethers.ZeroAddress,
-            expirationTime: 0n,
-            revocable: true,
-            refUID: dataUID as `0x${string}`,
-            data: encodedMirror as `0x${string}`,
-            value: 0n,
-          },
-        },
-      ],
+      args: [request],
+      ...(gas !== undefined ? { gas } : {}),
     });
     if (txHash && publicClient) {
       await publicClient.waitForTransactionReceipt({ hash: txHash });
@@ -349,7 +376,7 @@ export const MirrorsPanel = ({
       fetchMirrors();
     } catch (e) {
       console.error("Failed to add mirror:", e);
-      notification.error("Failed to add mirror.");
+      notification.error(e instanceof GasRefusal ? e.message : "Failed to add mirror.");
     } finally {
       setIsSubmitting(false);
     }
@@ -367,13 +394,21 @@ export const MirrorsPanel = ({
         return;
       }
 
-      if (dataBytes.length > MAX_ONCHAIN_SIZE || Math.ceil(dataBytes.length / CHUNK_SIZE) > MAX_CHUNKS) {
-        notification.error(
-          `File too large for on-chain upload (${Math.round(dataBytes.length / 1024 / 1024)}MB). ` +
-            `Maximum is ~${MAX_ONCHAIN_SIZE / 1_000_000}MB (${MAX_CHUNKS} chunks). Use IPFS or Arweave for large files.`,
-        );
+      // Chunk size, chunk count and any gas ceiling are per chain (lib/efs/gasPolicy.ts).
+      const policy = gasPolicyFor(targetNetwork.id);
+      // The MIRROR's estimate needs EAS (createMirrorAttestation). Check it before any chunk
+      // is deployed, so its absence can't strand chunks already sent.
+      if (policy.maxTxGas !== undefined && !easInfo) {
+        notification.error("EAS is not available on this network.");
         return;
       }
+      const { chunkSize } = policy;
+      const sizeProblem = onchainSizeProblem(dataBytes.length, policy);
+      if (sizeProblem) {
+        notification.error(sizeProblem);
+        return;
+      }
+      const account = walletClient.account!;
 
       // Look up the transport first: a chain without it can't take the MIRROR, so find
       // that out before paying for any storage deploy.
@@ -384,26 +419,43 @@ export const MirrorsPanel = ({
       }
 
       // SSTORE2 chunking
-      const totalChunks = Math.ceil(dataBytes.length / CHUNK_SIZE) || 1;
+      const totalChunks = Math.ceil(dataBytes.length / chunkSize) || 1;
       notification.info(
         `Uploading ${Math.round(dataBytes.length / 1024) || 1}KB in ${totalChunks} chunk${totalChunks > 1 ? "s" : ""} via SSTORE2...`,
       );
-      const chunkAddresses: string[] = [];
-
-      for (let i = 0; i < dataBytes.length; i += CHUNK_SIZE) {
-        const chunk = dataBytes.slice(i, i + CHUNK_SIZE);
+      const chunkBytecodes: `0x${string}`[] = [];
+      for (let i = 0; i < dataBytes.length; i += chunkSize) {
+        const chunk = dataBytes.slice(i, i + chunkSize);
         const chunkHex = toHex(chunk);
         const sizeTotal = chunk.length + 1;
         const sizeHex = sizeTotal.toString(16).padStart(4, "0");
-        const bytecode = `0x61${sizeHex}80600a3d393df300${chunkHex.slice(2)}`;
+        chunkBytecodes.push(`0x61${sizeHex}80600a3d393df300${chunkHex.slice(2)}`);
+      }
+      // Under a gas policy every chunk is estimated before the first is sent, so one that
+      // cannot be sent stops the upload with nothing deployed (lib/efs/uploadOnchainFile.ts
+      // does the same).
+      const chunkGas: (bigint | undefined)[] = [];
+      for (const [i, bytecode] of chunkBytecodes.entries()) {
+        chunkGas.push(
+          await policyGasFor({
+            policy,
+            what: `Chunk ${i + 1} of ${totalChunks}`,
+            estimate: () => publicClient.estimateGas({ account, data: bytecode }),
+          }),
+        );
+      }
+      const chunkAddresses: string[] = [];
 
+      for (const [i, bytecode] of chunkBytecodes.entries()) {
+        const gas = chunkGas[i];
         const hash = await walletClient.sendTransaction({
-          data: bytecode as `0x${string}`,
-          account: walletClient.account!,
+          data: bytecode,
+          account,
           // Pin to the selected chain: a mid-upload wallet switch must fail loudly here
           // rather than deploy chunks on another chain while the DATA UID, receipt waits,
           // and final MIRROR attestation stay scoped to targetNetwork.id.
           chain: targetNetwork,
+          ...(gas !== undefined ? { gas } : {}),
         });
         const chunkReceipt = await publicClient.waitForTransactionReceipt({ hash });
         chunkAddresses.push(deployedAddress(chunkReceipt, `Chunk ${chunkAddresses.length + 1} of ${totalChunks}`));
@@ -416,10 +468,16 @@ export const MirrorsPanel = ({
         bytecode: MOCK_CHUNKED_FILE_BYTECODE as `0x${string}`,
         args: [chunkAddresses as readonly `0x${string}`[]],
       });
+      const managerGas = await policyGasFor({
+        policy,
+        what: "The chunk manager",
+        estimate: () => publicClient.estimateGas({ account, data: deployData }),
+      });
       const managerHash = await walletClient.sendTransaction({
         data: deployData,
-        account: walletClient.account!,
+        account,
         chain: targetNetwork,
+        ...(managerGas !== undefined ? { gas: managerGas } : {}),
       });
       const managerReceipt = await publicClient.waitForTransactionReceipt({ hash: managerHash });
       const managerAddress = deployedAddress(managerReceipt, "Chunk manager");
@@ -436,9 +494,14 @@ export const MirrorsPanel = ({
       fetchMirrors();
     } catch (e) {
       console.error("Failed to upload on-chain mirror:", e);
-      // Show why (a reverted deploy names itself); the full error is in the console.
-      const why = e instanceof Error ? e.message.split("\n")[0].slice(0, 300) : "";
-      notification.error(why ? `Failed to upload: ${why}` : "Failed to upload. See console.");
+      // A gas refusal is already written for the person; any other error shows its first
+      // line (a reverted deploy names itself), and the full error is in the console.
+      if (e instanceof GasRefusal) {
+        notification.error(e.message);
+      } else {
+        const why = e instanceof Error ? e.message.split("\n")[0].slice(0, 300) : "";
+        notification.error(why ? `Failed to upload: ${why}` : "Failed to upload. See console.");
+      }
     } finally {
       setIsSubmitting(false);
     }

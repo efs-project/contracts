@@ -42,7 +42,37 @@
  * visible). The caller's existing retry/supersede semantics converge: re-running
  * reuses the file ANCHOR and supersedes the placement PIN in O(1) (ADR-0041). This
  * is strictly fewer partial-failure surfaces than today's ~11 independent txs.
+ *
+ * ## Layers too big for one transaction (`maxTxGas`)
+ *
+ * On a chain with a gas ceiling (`gasPolicy.ts`; Sepolia since Glamsterdam) a layer
+ * can need more gas than a wallet will put in one transaction. With `maxTxGas` set
+ * the engine splits and estimates every part of a layer before it sends the first:
+ *   - a batch estimated above `maxTxGas` is halved, so a layer becomes two or more
+ *     transactions sent in plan order;
+ *   - every batch it sends carries an explicit gas limit, the estimate + 20% and at
+ *     most 2^24 (`policyGasLimit`), so a wallet does not pad it past what it will send;
+ *   - an estimate the node could not give (timeout, rate limit) is asked again twice;
+ *     if it still fails, or the node says the batch reverts without naming a reason
+ *     (what a node's estimate cap looks like inside a resolver), a batch of several
+ *     attestations is halved too;
+ *   - it stops, sending nothing more, when the node names a revert reason, when the
+ *     account cannot pay, when a single attestation cannot be estimated, or when a
+ *     single attestation is estimated above `MAX_POLICY_ESTIMATE` (15,978,300, which
+ *     keeps 5% headroom under 2^24). A single one between `maxTxGas` and that is sent:
+ *     it cannot be split, and its limit still has room for drift. Because the whole
+ *     layer is estimated first, a stop found while estimating sends none of the layer.
+ * Parts of a layer never depend on each other, so the split changes no UID
+ * threading; it does add a partial-write boundary inside the layer.
  */
+import {
+  HEADROOM_REFUSAL,
+  classifyEstimateError,
+  describeEstimateFailure,
+  estimateWithRetry,
+  fitsOneTransaction,
+  policyGasLimit,
+} from "./gasPolicy";
 import { decodeEventLog, encodeAbiParameters, parseAbiItem, parseEventLogs } from "viem";
 import type { Account, Chain, Log, PublicClient, TransactionReceipt, WalletClient } from "viem";
 
@@ -93,9 +123,21 @@ export interface SubmitLayeredCtx {
   /** Required by viem's writeContract unless bound on the client. */
   readonly account: Account;
   readonly chain?: Chain;
-  /** Checked BEFORE each layer's irreversible multiAttest (never mid-flight). */
+  /** Checked BEFORE each irreversible multiAttest (never mid-flight). */
   readonly isCancelled?: () => boolean;
+  /**
+   * Gas ceiling for one `multiAttest` (see `gasPolicy.ts`). When set, every batch is
+   * estimated before it is sent and sent with an explicit gas limit; a batch whose
+   * estimate is above the ceiling is sent as two halves, each checked the same way,
+   * down to single attestations. A layer may then be several transactions. Unset =
+   * one transaction per layer, no estimate call and no gas limit from the engine.
+   */
+  readonly maxTxGas?: bigint;
+  /** Waits before asking the node again for an estimate it could not give. Defaults to
+   * `ESTIMATE_RETRY_DELAYS_MS` (two retries); tests pass zeros. */
+  readonly estimateRetryDelaysMs?: readonly number[];
   readonly onProgress?: (msg: string) => void;
+  /** Called once per mined transaction (so more than once for a layer sent in parts). */
   readonly onLayer?: (e: {
     readonly layer: number;
     readonly txHash: `0x${string}`;
@@ -263,6 +305,13 @@ function extractMintedUIDs(receipt: TransactionReceipt, easAddress: `0x${string}
  * Execute a layered attestation plan as one `multiAttest` per layer, returning the
  * full `ref → minted UID` map. Throws {@link LayeredWriteError} on a layer revert,
  * carrying which earlier UIDs already landed.
+ *
+ * With `ctx.maxTxGas` a layer above the ceiling goes out as several transactions.
+ * Every part is estimated before the first is sent, so a refusal found while
+ * estimating (`GasRefusal`) sends none of the layer. Once sending starts the layer is
+ * no longer atomic: a part that reverts on chain can leave earlier parts mined, and
+ * `LayeredWriteError.landed` lists them. Callers that care which records land last
+ * put them last in the plan — parts are sent in plan order.
  */
 export async function submitLayered(
   plan: readonly PlannedAttestation[],
@@ -284,74 +333,162 @@ export async function submitLayered(
     const layerAtts = plan.filter(a => a.layer === layer);
     if (layerAtts.length === 0) continue;
 
-    // Cancellation between layers is a graceful Stop, not a write failure: throw the
-    // shared cancel sentinel so the UI shows "Cancelled" rather than a red error.
+    // A layer is one transaction unless `maxTxGas` says it is too big. Nothing in a
+    // layer references a same-layer sibling, so its parts can go out one after
+    // another in plan order.
+    //
+    // Under a gas ceiling every part of the layer is split and estimated BEFORE any of
+    // it is sent. A record that cannot go out (a named revert, an account that cannot
+    // pay, a single record too big or that the node will not estimate) then stops the
+    // layer with none of it sent. Estimating part by part as it is sent would send the
+    // parts before that record first; behind viem's fallback transport a revert can
+    // even arrive looking "unavailable" (the last endpoint's error wins) and be split
+    // around. A later part is estimated before the earlier parts mine; they don't touch
+    // its records, and its limit's 20% covers the drift.
+    const parts: { readonly part: readonly PlannedAttestation[]; readonly gas?: bigint }[] = [];
+    // Cancellation between transactions is a graceful Stop, not a write failure: throw
+    // the shared cancel sentinel so the UI shows "Cancelled" rather than a red error.
     if (ctx.isCancelled?.()) throw new Error(SUBMIT_CANCELLED);
+    if (ctx.maxTxGas === undefined) {
+      parts.push({ part: layerAtts });
+    } else {
+      const pending: (readonly PlannedAttestation[])[] = [layerAtts];
+      while (pending.length > 0) {
+        const part = pending.shift()!;
+        const { requests } = buildLayerRequests(part, resolved);
+        // Nothing of the layer has been sent yet, so a refusal names the whole layer.
+        const label = `layer ${layer}`;
+        let estimate: bigint | undefined;
+        let failure: unknown;
+        try {
+          estimate = await estimateWithRetry(
+            () =>
+              ctx.publicClient.estimateContractGas({
+                address: ctx.easAddress,
+                abi: EAS_MULTIATTEST_ABI,
+                functionName: "multiAttest",
+                args: [requests],
+                value: 0n,
+                account: ctx.account,
+              }),
+            ctx.estimateRetryDelaysMs,
+          );
+        } catch (cause) {
+          failure = cause;
+        }
+        const halve = () => {
+          const mid = Math.ceil(part.length / 2);
+          // Both halves go back to the FRONT, first half first, so parts stay in plan order.
+          pending.unshift(part.slice(0, mid), part.slice(mid));
+        };
+        if (estimate === undefined) {
+          // A node that will not estimate a batch this big, or hits its estimate cap
+          // inside a resolver (a revert with no reason), may take a smaller one.
+          const kind = classifyEstimateError(failure);
+          if (part.length > 1 && (kind === "unavailable" || kind === "reverted")) {
+            halve();
+            continue;
+          }
+          // Nothing of this layer was broadcast, so a retry is safe.
+          throw new LayeredWriteError(
+            layer,
+            new Map(resolved),
+            `submitLayered: ${label} was not sent (${describeEstimateFailure(failure)}).`,
+          );
+        }
+        if ((estimate > ctx.maxTxGas || !fitsOneTransaction(estimate)) && part.length > 1) {
+          halve();
+          continue;
+        }
+        if (!fitsOneTransaction(estimate)) {
+          // One attestation cannot be split, and with under 5% headroom drift between the
+          // estimate and inclusion could run it out of gas on chain, mined and paid for.
+          throw new LayeredWriteError(
+            layer,
+            new Map(resolved),
+            `submitLayered: ${label} was not sent (attestation '${part[0].ref}' alone needs about ${estimate} gas, ${HEADROOM_REFUSAL}. One attestation cannot be split).`,
+          );
+        }
+        parts.push({ part, gas: policyGasLimit(estimate) });
+        // Each estimate takes a round trip: honour a Stop pressed meanwhile.
+        if (ctx.isCancelled?.()) throw new Error(SUBMIT_CANCELLED);
+      }
+    }
 
-    const { requests, flatRefs } = buildLayerRequests(layerAtts, resolved);
-    ctx.onProgress?.(`Submitting layer ${layer} (${flatRefs.length} attestation${flatRefs.length === 1 ? "" : "s"})…`);
+    for (const [index, { part, gas }] of parts.entries()) {
+      // Checked again before every wallet prompt, including the first.
+      if (ctx.isCancelled?.()) throw new Error(SUBMIT_CANCELLED);
+      const { requests, flatRefs } = buildLayerRequests(part, resolved);
+      const label = parts.length === 1 ? `layer ${layer}` : `layer ${layer} (part ${index + 1})`;
+      ctx.onProgress?.(
+        part.length === layerAtts.length
+          ? `Submitting layer ${layer} (${flatRefs.length} attestation${flatRefs.length === 1 ? "" : "s"})…`
+          : `Submitting ${label}: ${flatRefs.length} of ${layerAtts.length} attestations…`,
+      );
 
-    let txHash: `0x${string}`;
-    try {
-      txHash = await ctx.walletClient.writeContract({
-        address: ctx.easAddress,
-        abi: EAS_MULTIATTEST_ABI,
-        functionName: "multiAttest",
-        args: [requests],
-        value: 0n,
-        account: ctx.account,
-        chain: ctx.chain,
+      let txHash: `0x${string}`;
+      try {
+        txHash = await ctx.walletClient.writeContract({
+          address: ctx.easAddress,
+          abi: EAS_MULTIATTEST_ABI,
+          functionName: "multiAttest",
+          args: [requests],
+          value: 0n,
+          account: ctx.account,
+          chain: ctx.chain,
+          ...(gas !== undefined ? { gas } : {}),
+        });
+      } catch (cause) {
+        // No tx broadcast → safe to retry; nothing landed in this transaction.
+        throw new LayeredWriteError(
+          layer,
+          new Map(resolved),
+          `submitLayered: ${label} was not sent (${cause instanceof Error ? cause.message : String(cause)}).`,
+        );
+      }
+
+      let receipt: TransactionReceipt;
+      try {
+        receipt = await ctx.publicClient.waitForTransactionReceipt({ hash: txHash });
+      } catch (cause) {
+        throw new LayeredWriteError(
+          layer,
+          new Map(resolved),
+          `submitLayered: ${label} receipt was not confirmed (tx ${txHash}): ${
+            cause instanceof Error ? cause.message : String(cause)
+          }.`,
+          txHash,
+        );
+      }
+      if (receipt.status === "reverted") {
+        throw new LayeredWriteError(
+          layer,
+          new Map(resolved),
+          `submitLayered: ${label} reverted (tx ${txHash}).`,
+          txHash,
+        );
+      }
+
+      let uids: `0x${string}`[];
+      try {
+        uids = extractMintedUIDs(receipt, ctx.easAddress, flatRefs.length);
+      } catch (cause) {
+        throw new LayeredWriteError(
+          layer,
+          new Map(resolved),
+          `submitLayered: ${label} mined but UID extraction failed (tx ${txHash}): ${
+            cause instanceof Error ? cause.message : String(cause)
+          }.`,
+          txHash,
+        );
+      }
+      const minted = flatRefs.map((ref, i) => {
+        const uid = uids[i] ?? ZERO_UID;
+        resolved.set(ref, uid);
+        return { ref, uid };
       });
-    } catch (cause) {
-      // No tx broadcast → safe to retry; nothing landed in this layer.
-      throw new LayeredWriteError(
-        layer,
-        new Map(resolved),
-        `submitLayered: layer ${layer} was not sent (${cause instanceof Error ? cause.message : String(cause)}).`,
-      );
+      ctx.onLayer?.({ layer, txHash, minted });
     }
-
-    let receipt: TransactionReceipt;
-    try {
-      receipt = await ctx.publicClient.waitForTransactionReceipt({ hash: txHash });
-    } catch (cause) {
-      throw new LayeredWriteError(
-        layer,
-        new Map(resolved),
-        `submitLayered: layer ${layer} receipt was not confirmed (tx ${txHash}): ${
-          cause instanceof Error ? cause.message : String(cause)
-        }.`,
-        txHash,
-      );
-    }
-    if (receipt.status === "reverted") {
-      throw new LayeredWriteError(
-        layer,
-        new Map(resolved),
-        `submitLayered: layer ${layer} reverted (tx ${txHash}).`,
-        txHash,
-      );
-    }
-
-    let uids: `0x${string}`[];
-    try {
-      uids = extractMintedUIDs(receipt, ctx.easAddress, flatRefs.length);
-    } catch (cause) {
-      throw new LayeredWriteError(
-        layer,
-        new Map(resolved),
-        `submitLayered: layer ${layer} mined but UID extraction failed (tx ${txHash}): ${
-          cause instanceof Error ? cause.message : String(cause)
-        }.`,
-        txHash,
-      );
-    }
-    const minted = flatRefs.map((ref, i) => {
-      const uid = uids[i] ?? ZERO_UID;
-      resolved.set(ref, uid);
-      return { ref, uid };
-    });
-    ctx.onLayer?.({ layer, txHash, minted });
   }
 
   return resolved;
