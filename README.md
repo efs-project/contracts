@@ -4,7 +4,7 @@
 
 **EFS (Ethereum File System)** is an on-chain file system built on EAS attestations. Files, folders, and their placement are expressed as EAS attestations; content is retrieved via `web3://` URIs backed by SSTORE2 chunks or off-chain transports (IPFS, Arweave, HTTPS, magnet). The design goal is permanent, credibly neutral archival — anyone can publish, anyone can curate, nobody can silently revise what was published.
 
-This repo is the contracts monorepo. The user-facing production web client is a separate repo: https://github.com/efs-project/client.
+This repo is the contracts monorepo. The legacy v1 Vite/Lit client is a separate repo: https://github.com/efs-project/client.
 
 **Status:** the v1 contracts are deployed on Sepolia (chainId 11155111), where the schemas were frozen on 2026-06-19; some changes on `main` have not been deployed there (see [docs/CHAINS.md](./docs/CHAINS.md)). v1 is not deployed on mainnet.
 
