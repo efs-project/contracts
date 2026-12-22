@@ -69,9 +69,23 @@ export function validateCustomNetwork(n: unknown): { network: CustomNetwork } | 
       // ignored: the explorer link is optional
     }
   }
-  const lenses = [parsed.record.deployer];
+  // The only lens a network may carry is its record's deployer, and only when the Networks page
+  // proved that key created the recorded contracts (NetworksPage) or this app deployed them.
+  const deployer = parsed.record.deployer.toLowerCase();
+  const lenses =
+    Array.isArray(v.lenses) && v.lenses.length === 1 && String(v.lenses[0]).toLowerCase() === deployer
+      ? [parsed.record.deployer]
+      : [];
   return {
-    network: { chainId, name, rpcUrl: v.rpcUrl.trim(), currencySymbol, blockExplorerUrl, record: parsed.record, lenses },
+    network: {
+      chainId,
+      name,
+      rpcUrl: v.rpcUrl.trim(),
+      currencySymbol,
+      blockExplorerUrl,
+      record: parsed.record,
+      lenses,
+    },
   };
 }
 
@@ -128,9 +142,21 @@ export function customNetworkFor(chainId: number | undefined): CustomNetwork | u
 }
 
 /** A shareable JSON for a network: what someone else pastes into their Networks page. */
+/** An RPC URL that may hold an access key: a query string, or a long token in its path. */
+export function rpcUrlLooksPrivate(url: string): boolean {
+  try {
+    const u = new URL(url);
+    return u.search !== "" || u.pathname.split("/").some(seg => /^[A-Za-z0-9_-]{16,}$/.test(seg));
+  } catch {
+    return true;
+  }
+}
+
+/** The setup to share. A key-like RPC URL is left out; whoever adds the network enters their own. */
 export function exportCustomNetwork(n: CustomNetwork): string {
+  const rpcUrl = rpcUrlLooksPrivate(n.rpcUrl) ? undefined : n.rpcUrl;
   return JSON.stringify(
-    { name: n.name, rpcUrl: n.rpcUrl, currencySymbol: n.currencySymbol, blockExplorerUrl: n.blockExplorerUrl, record: n.record },
+    { name: n.name, rpcUrl, currencySymbol: n.currencySymbol, blockExplorerUrl: n.blockExplorerUrl, record: n.record },
     null,
     2,
   );

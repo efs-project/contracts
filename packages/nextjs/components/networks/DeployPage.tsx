@@ -12,8 +12,13 @@ import Link from "next/link";
 import { createPublicClient, formatUnits, getAddress, http, isAddress } from "viem";
 import { useAccount } from "wagmi";
 import { refundSession, runSession, sessionChain, sessionContext, sessionRecord } from "~~/lib/v1deploy/browser";
+import {
+  V1_DEMO_CONTENT_GAS_BUDGET,
+  V1_DEPLOY_GAS_BUDGET,
+  V1_DEPLOY_MAX_TX_GAS,
+  fundingQuote,
+} from "~~/lib/v1deploy/budget";
 import { type V1DeployBundle, loadV1DeployBundle } from "~~/lib/v1deploy/bundle";
-import { V1_DEMO_CONTENT_GAS_BUDGET, V1_DEPLOY_GAS_BUDGET, V1_DEPLOY_MAX_TX_GAS, fundingQuote } from "~~/lib/v1deploy/budget";
 import { CANCELLED, DeployStopped, type RunProgress } from "~~/lib/v1deploy/engine";
 import type { V1DeploymentRecord } from "~~/lib/v1deploy/record";
 import { type DeploySession, destroySession, listSessions, newSession, saveSession } from "~~/lib/v1deploy/session";
@@ -26,7 +31,8 @@ type Phase =
   | { kind: "stopped"; session: DeploySession; message: string; unrecoverable: boolean }
   | { kind: "done"; session: DeploySession; record: V1DeploymentRecord; refunded?: bigint; refundError?: string };
 
-const short = (e: unknown) => (e instanceof Error ? ((e as { shortMessage?: string }).shortMessage ?? e.message) : String(e)).split("\n")[0];
+const short = (e: unknown) =>
+  (e instanceof Error ? ((e as { shortMessage?: string }).shortMessage ?? e.message) : String(e)).split("\n")[0];
 
 export function DeployPage() {
   const [mounted, setMounted] = useState(false);
@@ -36,9 +42,13 @@ export function DeployPage() {
 
   useEffect(() => {
     setMounted(true);
-    setUnfinished(listSessions());
     void loadV1DeployBundle().then(setBundle);
   }, []);
+  // Reread the stored keys every time the page comes back to setup: one may have been refunded and
+  // deleted (here or in another tab) since the list was last read.
+  useEffect(() => {
+    if (phase.kind === "setup") setUnfinished(listSessions());
+  }, [phase.kind]);
 
   if (!mounted) return <div className="p-8" aria-busy="true" />;
 
@@ -50,8 +60,8 @@ export function DeployPage() {
         </Link>
         <h1 className="text-2xl font-semibold">Deploy EFS v1</h1>
         <p className="opacity-70 text-sm">
-          Deploys the v1 contracts and demo content to any EVM chain. A one-time key does the work, gives up every
-          admin right, sends back what&apos;s left and is deleted.
+          Deploys the v1 contracts and demo content to any EVM chain. A one-time key does the work, gives up every admin
+          right, sends back what&apos;s left and is deleted.
         </p>
       </div>
 
@@ -63,7 +73,14 @@ export function DeployPage() {
               <span>
                 {s.name} (chain {s.chainId}) · key <code>{s.address.slice(0, 10)}…</code>
               </span>
-              <button className="btn btn-xs" onClick={() => setPhase({ kind: "fund", session: s })}>
+              <button
+                className="btn btn-xs"
+                onClick={() => {
+                  const live = listSessions().find(x => x.address === s.address);
+                  if (live) setPhase({ kind: "fund", session: live });
+                  else setUnfinished(listSessions());
+                }}
+              >
                 Open
               </button>
             </div>
@@ -121,7 +138,15 @@ function SetupForm({ onReady }: { onReady: (s: DeploySession) => void }) {
         if (!code || code === "0x") return setError(`There is no contract at ${easAddress} on chain ${chainId}.`);
         const schemaRegistry = (await client.readContract({
           address: easAddress,
-          abi: [{ type: "function", name: "getSchemaRegistry", stateMutability: "view", inputs: [], outputs: [{ type: "address" }] }],
+          abi: [
+            {
+              type: "function",
+              name: "getSchemaRegistry",
+              stateMutability: "view",
+              inputs: [],
+              outputs: [{ type: "address" }],
+            },
+          ],
           functionName: "getSchemaRegistry",
         })) as `0x${string}`;
         existingEas = { eas: getAddress(easAddress), schemaRegistry: getAddress(schemaRegistry) };
@@ -150,7 +175,13 @@ function SetupForm({ onReady }: { onReady: (s: DeploySession) => void }) {
       <div className="grid gap-3 sm:grid-cols-2">
         <label className="form-control sm:col-span-2">
           <span className="label-text mb-1">RPC URL</span>
-          <input className="input input-bordered input-sm" value={rpcUrl} onChange={e => setRpcUrl(e.target.value)} placeholder="https://" spellCheck={false} />
+          <input
+            className="input input-bordered input-sm"
+            value={rpcUrl}
+            onChange={e => setRpcUrl(e.target.value)}
+            placeholder="https://"
+            spellCheck={false}
+          />
         </label>
         <label className="form-control">
           <span className="label-text mb-1">Name</span>
@@ -162,26 +193,59 @@ function SetupForm({ onReady }: { onReady: (s: DeploySession) => void }) {
         </label>
         <label className="form-control sm:col-span-2">
           <span className="label-text mb-1">Block explorer (optional)</span>
-          <input className="input input-bordered input-sm" value={explorer} onChange={e => setExplorer(e.target.value)} placeholder="https://" spellCheck={false} />
+          <input
+            className="input input-bordered input-sm"
+            value={explorer}
+            onChange={e => setExplorer(e.target.value)}
+            placeholder="https://"
+            spellCheck={false}
+          />
         </label>
         <label className="form-control sm:col-span-2">
           <span className="label-text mb-1">Send leftover funds back to</span>
-          <input className="input input-bordered input-sm font-mono" value={refundTo} onChange={e => setRefundTo(e.target.value)} placeholder="0x…" spellCheck={false} />
+          <input
+            className="input input-bordered input-sm font-mono"
+            value={refundTo}
+            onChange={e => setRefundTo(e.target.value)}
+            placeholder="0x…"
+            spellCheck={false}
+          />
         </label>
       </div>
       <label className="label cursor-pointer justify-start gap-2">
-        <input type="checkbox" className="checkbox checkbox-sm" checked={demo} onChange={e => setDemo(e.target.checked)} />
+        <input
+          type="checkbox"
+          className="checkbox checkbox-sm"
+          checked={demo}
+          onChange={e => setDemo(e.target.checked)}
+        />
         <span className="label-text">Add demo content</span>
       </label>
       <label className="label cursor-pointer justify-start gap-2">
-        <input type="checkbox" className="checkbox checkbox-sm" checked={reuseEas} onChange={e => setReuseEas(e.target.checked)} />
+        <input
+          type="checkbox"
+          className="checkbox checkbox-sm"
+          checked={reuseEas}
+          onChange={e => setReuseEas(e.target.checked)}
+        />
         <span className="label-text">Use an EAS already on this chain</span>
       </label>
       {reuseEas && (
         <div className="space-y-2 pl-6">
-          <input className="input input-bordered input-sm w-full font-mono" value={easAddress} onChange={e => setEasAddress(e.target.value)} placeholder="EAS address 0x…" spellCheck={false} />
+          <input
+            className="input input-bordered input-sm w-full font-mono"
+            value={easAddress}
+            onChange={e => setEasAddress(e.target.value)}
+            placeholder="EAS address 0x…"
+            spellCheck={false}
+          />
           <label className="label cursor-pointer justify-start gap-2">
-            <input type="checkbox" className="checkbox checkbox-sm" checked={easConfirmed} onChange={e => setEasConfirmed(e.target.checked)} />
+            <input
+              type="checkbox"
+              className="checkbox checkbox-sm"
+              checked={easConfirmed}
+              onChange={e => setEasConfirmed(e.target.checked)}
+            />
             <span className="label-text text-sm">
               I trust this EAS. This app can only check EAS code it deploys itself, so this deploy won&apos;t get the
               immutable badge.
@@ -197,7 +261,15 @@ function SetupForm({ onReady }: { onReady: (s: DeploySession) => void }) {
   );
 }
 
-function Run({ bundle, phase, setPhase }: { bundle: V1DeployBundle; phase: Exclude<Phase, { kind: "setup" }>; setPhase: (p: Phase) => void }) {
+function Run({
+  bundle,
+  phase,
+  setPhase,
+}: {
+  bundle: V1DeployBundle;
+  phase: Exclude<Phase, { kind: "setup" }>;
+  setPhase: (p: Phase) => void;
+}) {
   const session = phase.session;
   const symbol = session.currencySymbol;
   const [balance, setBalance] = useState<bigint>();
@@ -240,13 +312,30 @@ function Run({ bundle, phase, setPhase }: { bundle: V1DeployBundle; phase: Exclu
     gasPrice !== undefined
       ? ((V1_DEPLOY_GAS_BUDGET + (session.demoContent ? V1_DEMO_CONTENT_GAS_BUDGET : 0n)) * gasPrice * 11n) / 10n
       : undefined;
-  const fmt = (v?: bigint) => (v === undefined ? "…" : `${Number(formatUnits(v, 18)).toLocaleString(undefined, { maximumFractionDigits: 6 })} ${symbol}`);
+  const fmt = (v?: bigint) =>
+    v === undefined
+      ? "…"
+      : `${Number(formatUnits(v, 18)).toLocaleString(undefined, { maximumFractionDigits: 6 })} ${symbol}`;
 
   const refund = useCallback(
     async (record?: V1DeploymentRecord) => {
       if (!session.refundTo) return;
       try {
-        const { sent } = await refundSession(session, bundle, session.refundTo);
+        const { sent, left } = await refundSession(session, bundle, session.refundTo);
+        if (left !== 0n) {
+          // Keep the key: deleting it now would lose what is still on it.
+          const message = `${fmt(left)} is still on the deploy key (too little to cover the fee, or the fee rose). Try again later, or copy the key below.`;
+          if (record)
+            setPhase({
+              kind: "done",
+              session,
+              record: sessionRecord(session, bundle),
+              refunded: sent,
+              refundError: message,
+            });
+          else setPhase({ kind: "stopped", session, message, unrecoverable: true });
+          return;
+        }
         destroySession(session.address);
         if (record) setPhase({ kind: "done", session, record: sessionRecord(session, bundle), refunded: sent });
         else setPhase({ kind: "setup" });
@@ -255,7 +344,8 @@ function Run({ bundle, phase, setPhase }: { bundle: V1DeployBundle; phase: Exclu
         else setPhase({ kind: "stopped", session, message: `The refund failed: ${short(e)}`, unrecoverable: true });
       }
     },
-    [session, bundle, setPhase],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [session, bundle, setPhase, symbol],
   );
 
   const deploy = useCallback(async () => {
@@ -281,7 +371,12 @@ function Run({ bundle, phase, setPhase }: { bundle: V1DeployBundle; phase: Exclu
       await refund(record);
     } catch (e) {
       if (e instanceof Error && e.message === CANCELLED) {
-        setPhase({ kind: "stopped", session, message: "Stopped. Resume to carry on where it left off.", unrecoverable: false });
+        setPhase({
+          kind: "stopped",
+          session,
+          message: "Stopped. Resume to carry on where it left off.",
+          unrecoverable: false,
+        });
       } else if (e instanceof DeployStopped) {
         setPhase({ kind: "stopped", session, message: e.message, unrecoverable: e.unrecoverable });
       } else {
@@ -299,7 +394,9 @@ function Run({ bundle, phase, setPhase }: { bundle: V1DeployBundle; phase: Exclu
           {session.existingEas
             ? ". Its contracts have no owners; the EAS it uses was already there, so this app can't vouch for it."
             : ", and nobody can change it."}
-          {phase.refunded !== undefined && ` ${fmt(phase.refunded)} went back to ${session.refundTo}, and the deploy key is deleted.`}
+          {phase.refunded !== undefined &&
+            !phase.refundError &&
+            ` ${fmt(phase.refunded)} went back to ${session.refundTo}, and the deploy key is deleted.`}
         </div>
         {phase.refundError && (
           <div className="alert alert-warning text-sm">
@@ -316,11 +413,17 @@ function Run({ bundle, phase, setPhase }: { bundle: V1DeployBundle; phase: Exclu
           <button className="btn btn-sm" onClick={() => void navigator.clipboard.writeText(json)}>
             Copy deployment
           </button>
-          <a className="btn btn-sm" download={`efs-v1-${session.chainId}.json`} href={`data:application/json,${encodeURIComponent(json)}`}>
+          <a
+            className="btn btn-sm"
+            download={`efs-v1-${session.chainId}.json`}
+            href={`data:application/json,${encodeURIComponent(json)}`}
+          >
             Download
           </a>
         </div>
-        <p className="text-xs opacity-60">Share the deployment JSON so others can add this network on their Networks page.</p>
+        <p className="text-xs opacity-60">
+          Share the deployment JSON so others can add this network on their Networks page.
+        </p>
       </section>
     );
   }
@@ -334,8 +437,8 @@ function Run({ bundle, phase, setPhase }: { bundle: V1DeployBundle; phase: Exclu
       {phase.kind === "fund" && (
         <div className="space-y-2">
           <p className="text-sm">
-            Send at least <strong>{fmt(quote)}</strong> to the deploy key on {session.name} (chain {session.chainId}). Anything
-            not spent comes back to <code className="break-all">{session.refundTo}</code>.
+            Send at least <strong>{fmt(quote)}</strong> to the deploy key on {session.name} (chain {session.chainId}).
+            Anything not spent comes back to <code className="break-all">{session.refundTo}</code>.
           </p>
           <div className="flex flex-wrap items-center gap-2">
             <code className="break-all text-sm bg-base-200 px-2 py-1 rounded">{session.address}</code>

@@ -1,10 +1,10 @@
 /**
  * Chain reads shared by the deploy engine and the verifier (ADR-0072).
  */
-import { type PublicClient, encodeAbiParameters, getAddress, getContractAddress } from "viem";
 import { easAbi, indexerAbi } from "./abis";
 import type { Address, Hex } from "./plan";
 import { BOOTSTRAP_SCAFFOLDING } from "./schemas";
+import { type PublicClient, encodeAbiParameters, getAddress, getContractAddress } from "viem";
 
 /** ERC-1967 slots. */
 export const IMPLEMENTATION_SLOT = "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc" as const;
@@ -45,7 +45,11 @@ export async function checkScaffolding(
     const path = spec.parentIndex < 0 ? "/" : `${spec.name} (under anchor ${spec.parentIndex})`;
     const uid =
       spec.parentIndex < 0
-        ? ((await client.readContract({ address: args.indexer, abi: indexerAbi, functionName: "rootAnchorUID" })) as Hex)
+        ? ((await client.readContract({
+            address: args.indexer,
+            abi: indexerAbi,
+            functionName: "rootAnchorUID",
+          })) as Hex)
         : parent === ZERO_HASH
           ? ZERO_HASH
           : ((await client.readContract({
@@ -60,7 +64,12 @@ export async function checkScaffolding(
       continue;
     }
     if (spec.name === "transports") transportsUID = uid;
-    const a = await client.readContract({ address: args.eas, abi: easAbi, functionName: "getAttestation", args: [uid] });
+    const a = await client.readContract({
+      address: args.eas,
+      abi: easAbi,
+      functionName: "getAttestation",
+      args: [uid],
+    });
     const want = encodeAbiParameters([{ type: "string" }, { type: "bytes32" }], [spec.name, ZERO_HASH]);
     const ok =
       getAddress(a.attester) === getAddress(args.systemAccount) &&

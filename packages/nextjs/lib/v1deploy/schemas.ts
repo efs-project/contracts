@@ -69,7 +69,12 @@ export const SCHEMAS: readonly SchemaDef[] = [
     revocable: false,
     resolver: "ListResolver",
   },
-  { name: "LIST_ENTRY", fieldString: "bytes32 listUID, bytes32 target", revocable: true, resolver: "ListEntryResolver" },
+  {
+    name: "LIST_ENTRY",
+    fieldString: "bytes32 listUID, bytes32 target",
+    revocable: true,
+    resolver: "ListEntryResolver",
+  },
   { name: "REDIRECT", fieldString: "bytes32 target, uint16 kind", revocable: true, resolver: "AliasResolver" },
   { name: "WHITEOUT", fieldString: "", revocable: true, resolver: "WhiteoutResolver" },
 ];

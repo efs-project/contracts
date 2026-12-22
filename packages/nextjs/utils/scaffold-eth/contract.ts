@@ -68,9 +68,14 @@ const contractsData = deepMergeContracts(deployedContractsData, externalContract
   const external = (externalContractsData as Record<number, Record<string, { abi: Abi }>>)[31337];
   for (const n of loadCustomNetworks()) {
     const declarations: Record<string, { address: Address; abi: Abi; external?: true }> = {};
-    for (const name of RECORD_CONTRACTS) declarations[name] = { address: n.record.contracts[name], abi: local[name].abi };
+    for (const name of RECORD_CONTRACTS)
+      declarations[name] = { address: n.record.contracts[name], abi: local[name].abi };
     declarations.EAS = { address: n.record.eas, abi: external.EAS.abi, external: true };
-    declarations.SchemaRegistry = { address: n.record.schemaRegistry, abi: external.SchemaRegistry.abi, external: true };
+    declarations.SchemaRegistry = {
+      address: n.record.schemaRegistry,
+      abi: external.SchemaRegistry.abi,
+      external: true,
+    };
     (contractsData as Record<number, unknown>)[n.chainId] = declarations;
   }
 }

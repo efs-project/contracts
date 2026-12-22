@@ -25,11 +25,11 @@ import {
   classifyTopLevelSegment,
   defaultLensesForContainer,
 } from "~~/utils/efs/containers";
+import { customNetworkFor } from "~~/utils/efs/customNetworks";
 import { classifyPathChange } from "~~/utils/efs/explorerPath";
 import { clearFetchFileContentCache } from "~~/utils/efs/fetchFileContent";
 import { formatHashRoute, pushHashRoute, replaceHashRoute } from "~~/utils/efs/hashRoute";
 import { inferNetworkFlavor, networkLabel } from "~~/utils/scaffold-eth";
-import { customNetworkFor } from "~~/utils/efs/customNetworks";
 import { contracts } from "~~/utils/scaffold-eth/contract";
 
 export default function ExplorerClient() {

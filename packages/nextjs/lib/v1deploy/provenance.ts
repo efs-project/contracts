@@ -18,13 +18,13 @@
  * was already on the chain: its creation isn't in this key's history, so whatever its init code
  * wrote can't be ruled out, however well its runtime code matches.
  */
-import { type PublicClient, encodeFunctionData, getAddress, getContractAddress, toFunctionSelector } from "viem";
 import { indexerAbi, mirrorResolverAbi, ownableAbi, schemaRegistryAbi, systemAccountAbi } from "./abis";
 import type { V1DeployBundle } from "./bundle";
 import { ownerRoles } from "./engine";
 import { type Address, type DeployPlan, type Hex, ZERO_ADDRESS, ZERO_HASH, buildDeployPlan } from "./plan";
 import type { V1DeploymentRecord } from "./record";
 import { BOOTSTRAP_SCAFFOLDING, SCHEMAS } from "./schemas";
+import { type PublicClient, encodeFunctionData, getAddress, getContractAddress, toFunctionSelector } from "viem";
 
 const EAS_WRITE_SELECTORS = new Set([
   toFunctionSelector(
@@ -88,7 +88,11 @@ function allowedCalls(plan: DeployPlan, transportsUID: Hex): Set<string> {
     add(
       `register ${s.name}`,
       plan.schemaRegistry,
-      encodeFunctionData({ abi: schemaRegistryAbi, functionName: "register", args: [s.fieldString, p[s.resolver], s.revocable] }),
+      encodeFunctionData({
+        abi: schemaRegistryAbi,
+        functionName: "register",
+        args: [s.fieldString, p[s.resolver], s.revocable],
+      }),
     );
   }
   add(
@@ -100,7 +104,11 @@ function allowedCalls(plan: DeployPlan, transportsUID: Hex): Set<string> {
       args: [
         p.EFSIndexer,
         u.ANCHOR,
-        BOOTSTRAP_SCAFFOLDING.map(a => ({ name: a.name, parentIndex: BigInt(a.parentIndex), anchorSchemaToRegister: ZERO_HASH })),
+        BOOTSTRAP_SCAFFOLDING.map(a => ({
+          name: a.name,
+          parentIndex: BigInt(a.parentIndex),
+          anchorSchemaToRegister: ZERO_HASH,
+        })),
       ],
     }),
   );
@@ -156,7 +164,9 @@ export async function checkProvenance(
     if (!tx.to) {
       const want = plan.creations[creation];
       if (!want || want.nonce !== i || tx.input.toLowerCase() !== want.data.toLowerCase()) {
-        problems.push(`Transaction ${i} creates a contract with code other than the bundled ${want?.contract ?? "plan"}.`);
+        problems.push(
+          `Transaction ${i} creates a contract with code other than the bundled ${want?.contract ?? "plan"}.`,
+        );
         break;
       }
       const receipt = await client.getTransactionReceipt({ hash: txs[i] });

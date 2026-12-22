@@ -3,8 +3,8 @@
  * Contract names match `deployedContracts.ts` ("Indexer" is the EFSIndexer proxy), so a record
  * can be dropped into the merged contracts map with main's ABIs.
  */
-import { getAddress, isAddress } from "viem";
 import type { Address, DeployPlan } from "./plan";
+import { getAddress, isAddress } from "viem";
 
 export const RECORD_CONTRACTS = [
   "Indexer",
@@ -97,7 +97,11 @@ export function parseRecord(json: unknown): { record: V1DeploymentRecord } | { e
   out.ownership = r.ownership === "renounce" ? "renounce" : "keep";
   out.demoContent = r.demoContent === true;
   if (r.txs !== undefined) {
-    if (!Array.isArray(r.txs) || r.txs.length > 1000 || !r.txs.every(t => typeof t === "string" && /^0x[0-9a-fA-F]{64}$/.test(t))) {
+    if (
+      !Array.isArray(r.txs) ||
+      r.txs.length > 1000 ||
+      !r.txs.every(t => typeof t === "string" && /^0x[0-9a-fA-F]{64}$/.test(t))
+    ) {
       return { error: "txs must be a list of transaction hashes." };
     }
     out.txs = r.txs as `0x${string}`[];

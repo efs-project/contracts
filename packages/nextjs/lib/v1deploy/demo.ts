@@ -6,11 +6,11 @@
  * Every write goes through EAS `attest` / `multiAttest`, the only calls provenance.ts allows
  * besides the deploy's own, and every hash is reported to `onSent` for the record.
  */
-import { type Abi, type WalletClient, parseAbi, zeroAddress } from "viem";
 import { createFolder } from "../efs/createFolder";
 import { uploadOnchainFile } from "../efs/uploadOnchainFile";
 import type { EngineContext, Step } from "./engine";
 import type { DeployPlan, Hex } from "./plan";
+import { type Abi, type WalletClient, parseAbi, zeroAddress } from "viem";
 
 const indexerReads = parseAbi([
   "function rootAnchorUID() view returns (bytes32)",
@@ -56,7 +56,12 @@ Emily Dickinson
 `;
 
 export const DEMO_FILES: readonly DemoFile[] = [
-  { folder: "poems", name: "hope-is-the-thing-with-feathers.txt", contentType: "text/plain; charset=utf-8", text: HOPE },
+  {
+    folder: "poems",
+    name: "hope-is-the-thing-with-feathers.txt",
+    contentType: "text/plain; charset=utf-8",
+    text: HOPE,
+  },
   { folder: "images", name: "efs-logo.svg", contentType: "image/svg+xml", fetchPath: "/logo.svg" },
 ];
 

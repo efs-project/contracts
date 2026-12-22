@@ -8,7 +8,6 @@
  * is a function of (key, nonce). The engine checks the nonce before every creation and stops if
  * anything else used one.
  */
-import { encodeAbiParameters, encodeFunctionData, getContractAddress } from "viem";
 import {
   aliasResolverAbi,
   constructorParams,
@@ -21,7 +20,15 @@ import {
   whiteoutResolverAbi,
 } from "./abis";
 import type { V1DeployBundle } from "./bundle";
-import { PROXIED, type ProxiedName, RESOLVERS, type ResolverName, type SchemaName, computeAllSchemaUIDs } from "./schemas";
+import {
+  PROXIED,
+  type ProxiedName,
+  RESOLVERS,
+  type ResolverName,
+  type SchemaName,
+  computeAllSchemaUIDs,
+} from "./schemas";
+import { encodeAbiParameters, encodeFunctionData, getContractAddress } from "viem";
 
 export type Address = `0x${string}`;
 export type Hex = `0x${string}`;
@@ -55,7 +62,12 @@ export interface DeployPlan {
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000" as const;
 const ZERO_HASH = "0x0000000000000000000000000000000000000000000000000000000000000000" as const;
 
-function creationCode(bundle: V1DeployBundle, contract: string, params: readonly unknown[], args: readonly unknown[]): Hex {
+function creationCode(
+  bundle: V1DeployBundle,
+  contract: string,
+  params: readonly unknown[],
+  args: readonly unknown[],
+): Hex {
   const entry = bundle.contracts[contract];
   if (!entry) throw new Error(`The deploy bundle has no ${contract}.`);
   const encoded = params.length === 0 ? "" : encodeAbiParameters(params as any, args as any).slice(2);
@@ -84,7 +96,11 @@ export function initCalldata(
         args: [uids.PIN, uids.TAG, proxies.EFSIndexer, schemaRegistry],
       });
     case "MirrorResolver":
-      return encodeFunctionData({ abi: mirrorResolverAbi, functionName: "initialize", args: [proxies.EFSIndexer, deployer] });
+      return encodeFunctionData({
+        abi: mirrorResolverAbi,
+        functionName: "initialize",
+        args: [proxies.EFSIndexer, deployer],
+      });
     case "ListResolver":
       return encodeFunctionData({ abi: listResolverAbi, functionName: "initialize", args: [] });
     case "ListEntryResolver":

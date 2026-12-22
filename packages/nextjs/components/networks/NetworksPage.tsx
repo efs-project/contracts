@@ -9,6 +9,7 @@ import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { createPublicClient, http } from "viem";
 import { loadV1DeployBundle } from "~~/lib/v1deploy/bundle";
+import { planForRecord } from "~~/lib/v1deploy/provenance";
 import { parseRecord } from "~~/lib/v1deploy/record";
 import { type VerifyResult, verifyDeployment } from "~~/lib/v1deploy/verify";
 import {
@@ -40,6 +41,14 @@ function StatusBadge({ check }: { check?: Check }) {
   return <span className="badge badge-info">EFS v1 · history not proven</span>;
 }
 
+function hostOf(url: string): string {
+  try {
+    return new URL(url).host;
+  } catch {
+    return url;
+  }
+}
+
 /** One sentence on how far a deployment can be trusted not to change. */
 function summary(r: VerifyResult): string {
   if (r.immutable) return "Nobody can change it.";
@@ -58,7 +67,9 @@ function CheckDetails({ check }: { check?: Check }) {
       <summary className="cursor-pointer opacity-70">Details</summary>
       <ul className="list-disc ml-5 mt-1 space-y-1">
         {!r.easVerified && r.codeOk && (
-          <li>EAS and its schema registry aren&apos;t the code this app deploys, so they can&apos;t be checked here.</li>
+          <li>
+            EAS and its schema registry aren&apos;t the code this app deploys, so they can&apos;t be checked here.
+          </li>
         )}
         {r.provenanceProblems.map(p => (
           <li key={p}>{p}</li>
@@ -87,7 +98,10 @@ export function NetworksPage() {
       const result = await checkNetwork(n);
       setChecks(c => ({ ...c, [n.chainId]: { state: "done", result } }));
     } catch (e) {
-      setChecks(c => ({ ...c, [n.chainId]: { state: "error", message: e instanceof Error ? e.message.split("\n")[0] : String(e) } }));
+      setChecks(c => ({
+        ...c,
+        [n.chainId]: { state: "error", message: e instanceof Error ? e.message.split("\n")[0] : String(e) },
+      }));
     }
   }, []);
 
@@ -120,9 +134,11 @@ export function NetworksPage() {
                     <div className="text-xs opacity-60">
                       Chain {n.chainId} · {n.rpcUrl}
                     </div>
-                    <div className="text-xs opacity-60">
-                      Default lens <code className="break-all">{n.record.deployer}</code>
-                    </div>
+                    {n.lenses.length > 0 && (
+                      <div className="text-xs opacity-60">
+                        Default lens <code className="break-all">{n.lenses[0]}</code>
+                      </div>
+                    )}
                   </div>
                   <StatusBadge check={checks[n.chainId]} />
                 </div>
@@ -228,9 +244,20 @@ function AddNetworkForm() {
       }
       const result = await checkNetwork(v.network);
       if (!result.codeOk) {
-        return setError(`These addresses don't run EFS v1 on chain ${rpcChain}: ${result.problems.slice(0, 3).join(" ")}`);
+        return setError(
+          `These addresses don't run EFS v1 on chain ${rpcChain}: ${result.problems.slice(0, 3).join(" ")}`,
+        );
       }
-      setPending({ network: v.network, result });
+      // The deployer becomes a default lens only if the recorded addresses are its own CREATE
+      // addresses: that proves it made them, rather than a setup naming someone to promote.
+      let madeByDeployer = false;
+      try {
+        planForRecord(await loadV1DeployBundle(), v.network.record);
+        madeByDeployer = true;
+      } catch {
+        // a deploy from some other tool: no default lens
+      }
+      setPending({ network: { ...v.network, lenses: madeByDeployer ? [v.network.record.deployer] : [] }, result });
     } catch (e) {
       setError(`Couldn't read the chain: ${e instanceof Error ? e.message.split("\n")[0] : String(e)}`);
     } finally {
@@ -288,10 +315,13 @@ function AddNetworkForm() {
             <p>
               Chain {pending.network.chainId} runs EFS v1 at these addresses. {summary(pending.result)}
             </p>
-            <p className="opacity-70 mt-1">
-              Its deploy key <code className="break-all">{pending.network.record.deployer}</code> becomes a default
-              lens on this network.
-            </p>
+            <p className="opacity-70 mt-1">Checked through {hostOf(pending.network.rpcUrl)}.</p>
+            {pending.network.lenses.length > 0 && (
+              <p className="opacity-70 mt-1">
+                Its deploy key <code className="break-all">{pending.network.record.deployer}</code> becomes a default
+                lens on this network.
+              </p>
+            )}
           </div>
           <button
             className="btn btn-sm btn-primary"

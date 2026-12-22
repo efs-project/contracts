@@ -16,6 +16,11 @@
  * SystemAccount sealed, then ownership renounced on the indexer, MirrorResolver, SystemAccount and
  * all eight ProxyAdmins. After that nobody can upgrade or reconfigure anything.
  */
+import { easAbi, indexerAbi, mirrorResolverAbi, ownableAbi, schemaRegistryAbi, systemAccountAbi } from "./abis";
+import { type V1DeployBundle, codeMatches } from "./bundle";
+import { ADMIN_SLOT, IMPLEMENTATION_SLOT, checkScaffolding, proxyAdminOf, slotAddress } from "./onchain";
+import { type Address, type DeployPlan, type Hex, ZERO_ADDRESS, ZERO_HASH } from "./plan";
+import { BOOTSTRAP_SCAFFOLDING, PROXIED, type ProxiedName, SCHEMAS } from "./schemas";
 import {
   type Account,
   type Chain,
@@ -25,21 +30,8 @@ import {
   encodeFunctionData,
   getAddress,
 } from "viem";
-import {
-  easAbi,
-  indexerAbi,
-  mirrorResolverAbi,
-  ownableAbi,
-  schemaRegistryAbi,
-  systemAccountAbi,
-} from "./abis";
-import { type V1DeployBundle, codeMatches } from "./bundle";
-import { ADMIN_SLOT, IMPLEMENTATION_SLOT, checkScaffolding, proxyAdminOf, slotAddress } from "./onchain";
-import { type Address, type DeployPlan, type Hex, ZERO_ADDRESS, ZERO_HASH } from "./plan";
-import { BOOTSTRAP_SCAFFOLDING, PROXIED, type ProxiedName, SCHEMAS } from "./schemas";
 
 export { ADMIN_SLOT, IMPLEMENTATION_SLOT, proxyAdminOf };
-
 
 export type Ownership = "keep" | "renounce";
 
@@ -75,7 +67,6 @@ export class DeployStopped extends Error {
 }
 
 export const CANCELLED = "__V1_DEPLOY_CANCELLED__";
-
 
 async function waitForIdleNonce(ctx: EngineContext, stepId: string): Promise<number> {
   const address = ctx.walletClient.account.address;
@@ -138,7 +129,13 @@ function short(e: unknown): string {
   return m.split("\n")[0].slice(0, 300);
 }
 
-async function read<T>(ctx: EngineContext, address: Address, abi: readonly unknown[], functionName: string, args: unknown[] = []): Promise<T> {
+async function read<T>(
+  ctx: EngineContext,
+  address: Address,
+  abi: readonly unknown[],
+  functionName: string,
+  args: unknown[] = [],
+): Promise<T> {
   return (await ctx.publicClient.readContract({ address, abi: abi as any, functionName, args } as any)) as T;
 }
 
@@ -180,7 +177,16 @@ function wireStep(plan: DeployPlan): Step {
         data: encodeFunctionData({
           abi: indexerAbi,
           functionName: "wireContracts",
-          args: [p.EdgeResolver, u.PIN, u.TAG, ZERO_ADDRESS, ZERO_HASH, p.MirrorResolver, u.MIRROR, plan.schemaRegistry],
+          args: [
+            p.EdgeResolver,
+            u.PIN,
+            u.TAG,
+            ZERO_ADDRESS,
+            ZERO_HASH,
+            p.MirrorResolver,
+            u.MIRROR,
+            plan.schemaRegistry,
+          ],
         }),
       });
     },
@@ -251,7 +257,11 @@ function bootstrapSteps(plan: DeployPlan): Step[] {
             args: [
               p.EFSIndexer,
               u.ANCHOR,
-              BOOTSTRAP_SCAFFOLDING.map(a => ({ name: a.name, parentIndex: BigInt(a.parentIndex), anchorSchemaToRegister: ZERO_HASH })),
+              BOOTSTRAP_SCAFFOLDING.map(a => ({
+                name: a.name,
+                parentIndex: BigInt(a.parentIndex),
+                anchorSchemaToRegister: ZERO_HASH,
+              })),
             ],
           }),
         });
@@ -341,10 +351,18 @@ function renounceSteps(plan: DeployPlan): Step[] {
           ctx.publicClient.getStorageAt({ address: proxy, slot: ADMIN_SLOT }),
         ]);
         if (slotAddress(impl) !== getAddress(plan.impls[n])) {
-          throw new DeployStopped("check-admins", `The ${n} proxy points at ${slotAddress(impl)}, not its planned implementation.`, true);
+          throw new DeployStopped(
+            "check-admins",
+            `The ${n} proxy points at ${slotAddress(impl)}, not its planned implementation.`,
+            true,
+          );
         }
         if (slotAddress(admin) !== proxyAdminOf(proxy)) {
-          throw new DeployStopped("check-admins", `The ${n} proxy's admin is ${slotAddress(admin)}, not the ProxyAdmin it created.`, true);
+          throw new DeployStopped(
+            "check-admins",
+            `The ${n} proxy's admin is ${slotAddress(admin)}, not the ProxyAdmin it created.`,
+            true,
+          );
         }
       }
     },
@@ -379,7 +397,8 @@ function easCheckStep(plan: DeployPlan): Step {
     },
     async run(ctx) {
       const code = await ctx.publicClient.getCode({ address: plan.eas });
-      if (!code || code === "0x") throw new DeployStopped("check-eas", `There is no contract at the EAS address ${plan.eas}.`);
+      if (!code || code === "0x")
+        throw new DeployStopped("check-eas", `There is no contract at the EAS address ${plan.eas}.`);
       const registry = await read<Address>(ctx, plan.eas, easAbi, "getSchemaRegistry");
       if (getAddress(registry) !== getAddress(plan.schemaRegistry)) {
         throw new DeployStopped("check-eas", `EAS ${plan.eas} uses registry ${registry}, not ${plan.schemaRegistry}.`);
@@ -421,7 +440,11 @@ export interface RunProgress {
 }
 
 /** Run every step in order. Throws {@link DeployStopped} (or the cancel sentinel) on the first problem. */
-export async function runSteps(ctx: EngineContext, steps: Step[], onProgress?: (p: RunProgress) => void): Promise<void> {
+export async function runSteps(
+  ctx: EngineContext,
+  steps: Step[],
+  onProgress?: (p: RunProgress) => void,
+): Promise<void> {
   for (let i = 0; i < steps.length; i++) {
     const step = steps[i];
     if (ctx.isCancelled?.()) throw new Error(CANCELLED);
@@ -441,11 +464,16 @@ export async function runSteps(ctx: EngineContext, steps: Step[], onProgress?: (
  * so the fee is exactly gas × price and nothing is left. Chains that add a separate data fee (some
  * L2s) refuse that exact amount; the second try keeps back a 2% margin.
  */
-export async function refundAll(ctx: EngineContext, to: Address): Promise<{ sent: bigint; hash?: Hex }> {
+/**
+ * Send the key's whole balance, less the fee, to `to`. `left` is the balance read back afterwards:
+ * only when it is zero is the key safe to delete (a fee spike or a too-small balance leaves some).
+ */
+export async function refundAll(ctx: EngineContext, to: Address): Promise<{ sent: bigint; hash?: Hex; left: bigint }> {
   const account = ctx.walletClient.account;
   await waitForIdleNonce(ctx, "refund");
   const balance = await ctx.publicClient.getBalance({ address: account.address });
-  if (balance === 0n) return { sent: 0n };
+  const left = () => ctx.publicClient.getBalance({ address: account.address });
+  if (balance === 0n) return { sent: 0n, left: 0n };
   // A plain transfer to an address with no code costs exactly 21000, and an exact limit leaves no
   // unused-gas dust (some nodes estimate 21001). A contract recipient gets its estimate.
   const targetCode = await ctx.publicClient.getCode({ address: to });
@@ -455,7 +483,7 @@ export async function refundAll(ctx: EngineContext, to: Address): Promise<{ sent
   const price = gasPrice * 2n;
   for (const keepBack of [0n, balance / 50n]) {
     const value = balance - gas * price - keepBack;
-    if (value <= 0n) return { sent: 0n };
+    if (value <= 0n) return { sent: 0n, left: await left() };
     try {
       const hash = await ctx.walletClient.sendTransaction({
         account,
@@ -463,17 +491,17 @@ export async function refundAll(ctx: EngineContext, to: Address): Promise<{ sent
         to,
         value,
         gas,
-        ...(await supports1559(ctx) ? { maxFeePerGas: price, maxPriorityFeePerGas: price } : { gasPrice: price }),
+        ...((await supports1559(ctx)) ? { maxFeePerGas: price, maxPriorityFeePerGas: price } : { gasPrice: price }),
       });
       ctx.onSent?.(hash);
       const receipt = await ctx.publicClient.waitForTransactionReceipt({ hash, timeout: 300_000 });
       if (receipt.status !== "success") throw new Error(`refund ${hash} reverted`);
-      return { sent: value, hash };
+      return { sent: value, hash, left: await left() };
     } catch (e) {
       if (keepBack !== 0n) throw e;
     }
   }
-  return { sent: 0n };
+  return { sent: 0n, left: await left() };
 }
 
 async function supports1559(ctx: EngineContext): Promise<boolean> {

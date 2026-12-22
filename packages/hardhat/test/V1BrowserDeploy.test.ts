@@ -34,6 +34,7 @@ import {
 } from "../../nextjs/lib/v1deploy/engine";
 import { type DeployPlan, buildDeployPlan } from "../../nextjs/lib/v1deploy/plan";
 import { DEMO_FILES, demoContentSteps } from "../../nextjs/lib/v1deploy/demo";
+import { planForRecord } from "../../nextjs/lib/v1deploy/provenance";
 import { recordFromPlan } from "../../nextjs/lib/v1deploy/record";
 import * as web from "../../nextjs/lib/v1deploy/schemas";
 import { verifyDeployment } from "../../nextjs/lib/v1deploy/verify";
@@ -62,7 +63,12 @@ async function fund(address: string, eth = "20") {
   await (await funder.sendTransaction({ to: address, value: parseEther(eth) })).wait();
 }
 
-async function context(bundle: V1DeployBundle, plan: DeployPlan, c: ReturnType<typeof clients>, txs: `0x${string}`[] = []) {
+async function context(
+  bundle: V1DeployBundle,
+  plan: DeployPlan,
+  c: ReturnType<typeof clients>,
+  txs: `0x${string}`[] = [],
+) {
   const gas = { used: 0n };
   const ctx: EngineContext = {
     plan,
@@ -116,7 +122,10 @@ describe("V1 browser deploy (ADR-0072)", function () {
 
     it("every ABI fragment exists in the contract it calls", async () => {
       const targets: [keyof typeof abis, string[]][] = [
-        ["schemaRegistryAbi", ["@ethereum-attestation-service/eas-contracts/contracts/SchemaRegistry.sol:SchemaRegistry"]],
+        [
+          "schemaRegistryAbi",
+          ["@ethereum-attestation-service/eas-contracts/contracts/SchemaRegistry.sol:SchemaRegistry"],
+        ],
         ["easAbi", ["@ethereum-attestation-service/eas-contracts/contracts/EAS.sol:EAS"]],
         ["indexerAbi", ["EFSIndexer"]],
         ["edgeResolverAbi", ["EdgeResolver"]],
@@ -169,7 +178,8 @@ describe("V1 browser deploy (ADR-0072)", function () {
 
       const [funder] = await ethers.getSigners();
       const before = await ethers.provider.getBalance(funder.address);
-      const { sent } = await refundAll(ctx, funder.address as `0x${string}`);
+      const { sent, left } = await refundAll(ctx, funder.address as `0x${string}`);
+      expect(left).to.equal(0n);
       expect(sent > 0n).to.equal(true);
       expect(await ethers.provider.getBalance(c.account.address)).to.equal(0n);
       expect((await ethers.provider.getBalance(funder.address)) - before).to.equal(sent);
@@ -422,12 +432,25 @@ describe("V1 browser deploy (ADR-0072)", function () {
       const code = await ethers.provider.getCode(proxy);
       const [, stranger] = await ethers.getSigners();
       const { start, length } = bundle.contracts.TransparentUpgradeableProxy.immutables[0];
-      const word = stranger.address.slice(2).toLowerCase().padStart(length * 2, "0");
+      const word = stranger.address
+        .slice(2)
+        .toLowerCase()
+        .padStart(length * 2, "0");
       const patched = "0x" + code.slice(2, 2 + 2 * start) + word + code.slice(2 + 2 * (start + length));
       await network.provider.send("hardhat_setCode", [proxy, patched]);
       const result = await verifyDeployment(d.c.publicClient as any, bundle, d.record);
       expect(result.codeOk).to.equal(false);
       expect(result.problems.join(" ")).to.match(/SystemAccount's proxy code names another admin/);
+    });
+
+    it("only a record whose deployer created its addresses earns the deployer lens", async () => {
+      const d = await fullDeploy(bundle);
+      expect(() => planForRecord(bundle, d.record)).not.to.throw();
+      const [, stranger] = await ethers.getSigners();
+      const claimed = { ...d.record, deployer: stranger.address as `0x${string}` };
+      expect(() => planForRecord(bundle, claimed)).to.throw(/not where a deploy from/);
+      const result = await verifyDeployment(d.c.publicClient as any, bundle, claimed);
+      expect(result.proven).to.equal(false);
     });
 
     it("verify refuses a record that names the wrong code", async () => {
@@ -439,7 +462,11 @@ describe("V1 browser deploy (ADR-0072)", function () {
       // Swap two views: both are real v1 code, but in the wrong slot.
       const swapped = {
         ...record,
-        contracts: { ...record.contracts, EFSRouter: record.contracts.EFSFileView, EFSFileView: record.contracts.EFSRouter },
+        contracts: {
+          ...record.contracts,
+          EFSRouter: record.contracts.EFSFileView,
+          EFSFileView: record.contracts.EFSRouter,
+        },
       };
       const result = await verifyDeployment(c.publicClient as any, bundle, swapped);
       expect(result.codeOk).to.equal(false);

@@ -8,7 +8,6 @@
  * Code is compared with immutables zeroed (see bundle.ts), so every immutable and storage value
  * that matters is read back through its getter and compared to what the record implies.
  */
-import { type PublicClient, getAddress, parseAbi } from "viem";
 import {
   aliasResolverAbi,
   easAbi,
@@ -24,10 +23,11 @@ import {
 } from "./abis";
 import { type V1DeployBundle, codeMatches } from "./bundle";
 import { ADMIN_SLOT, IMPLEMENTATION_SLOT, checkScaffolding, proxyAdminOf, slotAddress } from "./onchain";
-import { checkProvenance } from "./provenance";
 import type { Address, Hex } from "./plan";
+import { checkProvenance } from "./provenance";
 import type { RecordContract, V1DeploymentRecord } from "./record";
 import { type ResolverName, SCHEMAS, computeAllSchemaUIDs } from "./schemas";
+import { type PublicClient, getAddress, parseAbi } from "viem";
 
 const ZERO = "0x0000000000000000000000000000000000000000";
 const ZERO_HASH = "0x0000000000000000000000000000000000000000000000000000000000000000";
@@ -85,7 +85,12 @@ export async function verifyDeployment(
   const owners: VerifyResult["owners"] = [];
   const c = record.contracts;
   const same = (a: string, b: string) => getAddress(a) === getAddress(b);
-  const call = async <T>(address: Address, fn: string, args: unknown[] = [], abi: readonly unknown[] = viewGetters): Promise<T | undefined> => {
+  const call = async <T>(
+    address: Address,
+    fn: string,
+    args: unknown[] = [],
+    abi: readonly unknown[] = viewGetters,
+  ): Promise<T | undefined> => {
     try {
       return (await client.readContract({ address, abi: abi as any, functionName: fn, args } as any)) as T;
     } catch {
@@ -95,13 +100,15 @@ export async function verifyDeployment(
   };
 
   const chainId = await client.getChainId();
-  if (chainId !== record.chainId) problems.push(`The RPC is chain ${chainId}, but the record is for chain ${record.chainId}.`);
+  if (chainId !== record.chainId)
+    problems.push(`The RPC is chain ${chainId}, but the record is for chain ${record.chainId}.`);
 
   // EAS: bundled code we deployed, or an existing EAS bound to the recorded registry (unverified).
   const easCode = await client.getCode({ address: record.eas });
   const registryCode = await client.getCode({ address: record.schemaRegistry });
   if (!easCode || easCode === "0x") problems.push(`No contract at EAS ${record.eas}.`);
-  if (!registryCode || registryCode === "0x") problems.push(`No contract at the schema registry ${record.schemaRegistry}.`);
+  if (!registryCode || registryCode === "0x")
+    problems.push(`No contract at the schema registry ${record.schemaRegistry}.`);
   const easVerified = codeMatches(bundle, "EAS", easCode) && codeMatches(bundle, "SchemaRegistry", registryCode);
   const boundRegistry = await call<Address>(record.eas, "getSchemaRegistry", [], easAbi);
   if (boundRegistry && !same(boundRegistry, record.schemaRegistry)) {
@@ -160,7 +167,11 @@ export async function verifyDeployment(
     );
     if (!rec) continue;
     if (rec.uid !== uids[s.name]) problems.push(`The ${s.name} schema is not registered.`);
-    else if (!same(rec.resolver, resolverAddr[s.resolver]) || rec.revocable !== s.revocable || rec.schema !== s.fieldString) {
+    else if (
+      !same(rec.resolver, resolverAddr[s.resolver]) ||
+      rec.revocable !== s.revocable ||
+      rec.schema !== s.fieldString
+    ) {
       problems.push(`The registry's ${s.name} schema record doesn't match v1's.`);
     }
   }
@@ -215,7 +226,16 @@ export async function verifyDeployment(
 
   // Views: code + every constructor value.
   const viewChecks: [RecordContract, string, [string, unknown][]][] = [
-    ["EFSFileView", "EFSFileView", [["indexer", idx], ["eas", record.eas], ["edgeResolver", c.EdgeResolver], ["whiteoutResolver", c.WhiteoutResolver]]],
+    [
+      "EFSFileView",
+      "EFSFileView",
+      [
+        ["indexer", idx],
+        ["eas", record.eas],
+        ["edgeResolver", c.EdgeResolver],
+        ["whiteoutResolver", c.WhiteoutResolver],
+      ],
+    ],
     [
       "EFSRouter",
       "EFSRouter",
@@ -229,7 +249,16 @@ export async function verifyDeployment(
         ["whiteoutResolver", c.WhiteoutResolver],
       ],
     ],
-    ["ListReader", "ListReader", [["eas", record.eas], ["resolver", c.ListEntryResolver], ["LIST_SCHEMA_UID", uids.LIST], ["LIST_ENTRY_SCHEMA_UID", uids.LIST_ENTRY]]],
+    [
+      "ListReader",
+      "ListReader",
+      [
+        ["eas", record.eas],
+        ["resolver", c.ListEntryResolver],
+        ["LIST_SCHEMA_UID", uids.LIST],
+        ["LIST_ENTRY_SCHEMA_UID", uids.LIST_ENTRY],
+      ],
+    ],
   ];
   for (const [key, contract, getters] of viewChecks) {
     if (!codeMatches(bundle, contract, await client.getCode({ address: c[key] }))) {

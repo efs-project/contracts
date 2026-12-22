@@ -26,7 +26,10 @@ export async function loadV1DeployBundle(): Promise<V1DeployBundle> {
 }
 
 /** The same fingerprint the generator computes, over code read from a chain. */
-export function maskedFingerprint(runtime: `0x${string}`, immutables: { start: number; length: number }[]): `0x${string}` {
+export function maskedFingerprint(
+  runtime: `0x${string}`,
+  immutables: { start: number; length: number }[],
+): `0x${string}` {
   const hex = runtime.slice(2);
   const bytes = new Uint8Array(hex.length / 2);
   for (let i = 0; i < bytes.length; i++) bytes[i] = parseInt(hex.slice(2 * i, 2 * i + 2), 16);
