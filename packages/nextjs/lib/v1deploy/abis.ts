@@ -31,6 +31,9 @@ export const indexerAbi = parseAbi([
   "function TAG_SCHEMA_UID() view returns (bytes32)",
   "function MIRROR_SCHEMA_UID() view returns (bytes32)",
   "function getEAS() view returns (address)",
+  "function sortOverlay() view returns (address)",
+  "function SORT_INFO_SCHEMA_UID() view returns (bytes32)",
+  "function sortsAnchorUID() view returns (bytes32)",
 ]);
 
 export const edgeResolverAbi = parseAbi([

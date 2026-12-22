@@ -33,9 +33,14 @@ export interface V1DeploymentRecord {
   /** "renounce": every owner is the zero address. */
   ownership: "renounce" | "keep";
   demoContent: boolean;
+  /** Every transaction the deploy key sent, in nonce order: the provenance proof (provenance.ts). */
+  txs?: `0x${string}`[];
 }
 
-export function recordFromPlan(plan: DeployPlan, opts: { ownership: "renounce" | "keep"; demoContent: boolean }): V1DeploymentRecord {
+export function recordFromPlan(
+  plan: DeployPlan,
+  opts: { ownership: "renounce" | "keep"; demoContent: boolean; txs?: `0x${string}`[] },
+): V1DeploymentRecord {
   const p = plan.proxies;
   return {
     format: "efs-v1-deployment/1",
@@ -58,6 +63,7 @@ export function recordFromPlan(plan: DeployPlan, opts: { ownership: "renounce" |
     },
     ownership: opts.ownership,
     demoContent: opts.demoContent,
+    ...(opts.txs ? { txs: opts.txs } : {}),
   };
 }
 
@@ -90,5 +96,11 @@ export function parseRecord(json: unknown): { record: V1DeploymentRecord } | { e
   out.contracts = contracts;
   out.ownership = r.ownership === "renounce" ? "renounce" : "keep";
   out.demoContent = r.demoContent === true;
+  if (r.txs !== undefined) {
+    if (!Array.isArray(r.txs) || r.txs.length > 1000 || !r.txs.every(t => typeof t === "string" && /^0x[0-9a-fA-F]{64}$/.test(t))) {
+      return { error: "txs must be a list of transaction hashes." };
+    }
+    out.txs = r.txs as `0x${string}`[];
+  }
   return { record: out as V1DeploymentRecord };
 }

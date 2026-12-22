@@ -50,6 +50,8 @@ export interface EngineContext {
   walletClient: WalletClient<Transport, Chain, Account>;
   log: (msg: string) => void;
   isCancelled?: () => boolean;
+  /** Called with every transaction hash as soon as it is sent, before it mines (the provenance list). */
+  onSent?: (hash: Hex) => void;
   /** Called with every mined receipt, for spend tracking. */
   onReceipt?: (r: { hash: Hex; gasUsed: bigint; effectiveGasPrice: bigint }) => void;
 }
@@ -123,6 +125,7 @@ export async function send(
     gas: limit,
     nonce,
   });
+  ctx.onSent?.(hash);
   const receipt = await ctx.publicClient.waitForTransactionReceipt({ hash, timeout: 300_000 });
   if (receipt.status !== "success") {
     throw new DeployStopped(stepId, `Transaction ${hash} reverted on chain.`);
@@ -462,6 +465,7 @@ export async function refundAll(ctx: EngineContext, to: Address): Promise<{ sent
         gas,
         ...(await supports1559(ctx) ? { maxFeePerGas: price, maxPriorityFeePerGas: price } : { gasPrice: price }),
       });
+      ctx.onSent?.(hash);
       const receipt = await ctx.publicClient.waitForTransactionReceipt({ hash, timeout: 300_000 });
       if (receipt.status !== "success") throw new Error(`refund ${hash} reverted`);
       return { sent: value, hash };

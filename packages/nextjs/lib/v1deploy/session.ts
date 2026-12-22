@@ -1,0 +1,67 @@
+/**
+ * The throwaway deploy key's lifetime (ADR-0072).
+ *
+ * The key is made in this browser and kept in localStorage until its deploy is finished and the
+ * balance refunded, so a closed tab or a crash can resume or refund instead of stranding the funds.
+ * Then it is deleted. Nothing else uses it, and after a renounced deploy it owns nothing.
+ *
+ * localStorage is readable by any script on this origin. The key only ever holds the deploy's gas
+ * money, so that is the accepted trade for crash recovery (ADR-0072 §Key handling).
+ */
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
+
+const PREFIX = "efs.v1.deployKey.";
+
+export interface DeploySession {
+  privateKey: `0x${string}`;
+  address: `0x${string}`;
+  chainId: number;
+  rpcUrl: string;
+  name: string;
+  currencySymbol: string;
+  blockExplorerUrl?: string;
+  /** An EAS already on the chain to reuse, with its registry. Omitted: the deploy brings its own. */
+  existingEas?: { eas: `0x${string}`; schemaRegistry: `0x${string}` };
+  demoContent: boolean;
+  refundTo?: `0x${string}`;
+  createdAt: number;
+  /** Set once every step finished; only the refund is left. */
+  deployed?: boolean;
+}
+
+export function newSession(fields: Omit<DeploySession, "privateKey" | "address" | "createdAt">): DeploySession {
+  const privateKey = generatePrivateKey();
+  const session: DeploySession = {
+    ...fields,
+    privateKey,
+    address: privateKeyToAccount(privateKey).address,
+    createdAt: Date.now(),
+  };
+  saveSession(session);
+  return session;
+}
+
+export function saveSession(s: DeploySession): void {
+  window.localStorage.setItem(PREFIX + s.address.toLowerCase(), JSON.stringify(s));
+}
+
+export function listSessions(): DeploySession[] {
+  if (typeof window === "undefined") return [];
+  const out: DeploySession[] = [];
+  for (let i = 0; i < window.localStorage.length; i++) {
+    const k = window.localStorage.key(i);
+    if (!k?.startsWith(PREFIX)) continue;
+    try {
+      const s = JSON.parse(window.localStorage.getItem(k) ?? "") as DeploySession;
+      if (/^0x[0-9a-fA-F]{64}$/.test(s.privateKey) && privateKeyToAccount(s.privateKey).address === s.address) out.push(s);
+    } catch {
+      // skip a damaged entry rather than lose the others
+    }
+  }
+  return out.sort((a, b) => b.createdAt - a.createdAt);
+}
+
+/** Delete the key. Call only after its balance is refunded (or the user chose to abandon it). */
+export function destroySession(address: `0x${string}`): void {
+  window.localStorage.removeItem(PREFIX + address.toLowerCase());
+}

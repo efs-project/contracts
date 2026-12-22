@@ -165,11 +165,11 @@ export default function ExplorerClient() {
   // simply blank) — NOT to re-introduce an unfiltered path. (TopicTree's own lens
   // read is not yet exclude-filtered — see docs/FUTURE_WORK.md.)
   // See the matching note at `defaultLensesForContainer` in utils/efs/containers.ts.
-  // A network added in Settings → Networks (ADR-0072) names its own default lenses (the deploy key
-  // that wrote its demo content); they go ahead of the EFS content account and SystemAccount.
+  // A network added in Settings → Networks (ADR-0072) adds one default lens: the deploy key that
+  // wrote its demo content, after the EFS content account and before SystemAccount.
   const customLenses = useMemo(() => customNetworkFor(targetNetwork.id)?.lenses, [targetNetwork.id]);
   const systemLenses = useMemo(() => {
-    const out: string[] = [...(customLenses ?? []), EFS_CONTENT_LENS];
+    const out: string[] = [EFS_CONTENT_LENS, ...(customLenses ?? [])];
     if (systemAccountAddress) out.push(systemAccountAddress);
     return out;
   }, [systemAccountAddress, customLenses]);

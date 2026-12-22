@@ -5,6 +5,7 @@
 // They also pin the copies the browser keeps (schemas, bootstrap tree, ABI fragments, the code
 // bundle) to the contracts, so the two can't drift.
 
+import "./helpers/nextjsPaths";
 import { expect } from "chai";
 import * as fs from "fs";
 import { artifacts, ethers, network } from "hardhat";
@@ -32,13 +33,14 @@ import {
   runSteps,
 } from "../../nextjs/lib/v1deploy/engine";
 import { type DeployPlan, buildDeployPlan } from "../../nextjs/lib/v1deploy/plan";
+import { DEMO_FILES, demoContentSteps } from "../../nextjs/lib/v1deploy/demo";
 import { recordFromPlan } from "../../nextjs/lib/v1deploy/record";
 import * as web from "../../nextjs/lib/v1deploy/schemas";
 import { verifyDeployment } from "../../nextjs/lib/v1deploy/verify";
 
 // The whole renounced deploy, measured on this chain. The deploy page quotes funding from
 // V1_DEPLOY_GAS_BUDGET; this test fails if a real run needs more than it.
-import { V1_DEPLOY_GAS_BUDGET } from "../../nextjs/lib/v1deploy/budget";
+import { V1_DEMO_CONTENT_GAS_BUDGET, V1_DEPLOY_GAS_BUDGET } from "../../nextjs/lib/v1deploy/budget";
 
 const chain = defineChain({
   id: 31337,
@@ -60,7 +62,7 @@ async function fund(address: string, eth = "20") {
   await (await funder.sendTransaction({ to: address, value: parseEther(eth) })).wait();
 }
 
-async function context(bundle: V1DeployBundle, plan: DeployPlan, c: ReturnType<typeof clients>) {
+async function context(bundle: V1DeployBundle, plan: DeployPlan, c: ReturnType<typeof clients>, txs: `0x${string}`[] = []) {
   const gas = { used: 0n };
   const ctx: EngineContext = {
     plan,
@@ -68,11 +70,24 @@ async function context(bundle: V1DeployBundle, plan: DeployPlan, c: ReturnType<t
     publicClient: c.publicClient as any,
     walletClient: c.walletClient as any,
     log: () => {},
+    onSent: h => {
+      txs.push(h);
+    },
     onReceipt: r => {
       gas.used += r.gasUsed;
     },
   };
-  return { ctx, gas };
+  return { ctx, gas, txs };
+}
+
+/** A renounced deploy from a fresh funded key, with its tx list. */
+async function fullDeploy(bundle: V1DeployBundle) {
+  const c = clients();
+  await fund(c.account.address);
+  const plan = buildDeployPlan({ bundle, chainId: 31337, deployer: c.account.address, startNonce: 0 });
+  const run = await context(bundle, plan, c);
+  await runSteps(run.ctx, buildSteps(plan, { ownership: "renounce" }));
+  return { c, plan, ...run, record: recordFromPlan(plan, { ownership: "renounce", demoContent: false, txs: run.txs }) };
 }
 
 describe("V1 browser deploy (ADR-0072)", function () {
@@ -140,16 +155,15 @@ describe("V1 browser deploy (ADR-0072)", function () {
       const c = clients();
       await fund(c.account.address);
       const plan = buildDeployPlan({ bundle, chainId: 31337, deployer: c.account.address, startNonce: 0 });
-      const { ctx, gas } = await context(bundle, plan, c);
+      const { ctx, gas, txs } = await context(bundle, plan, c);
       await runSteps(ctx, buildSteps(plan, { ownership: "renounce" }));
 
-      const result = await verifyDeployment(
-        c.publicClient as any,
-        bundle,
-        recordFromPlan(plan, { ownership: "renounce", demoContent: false }),
-      );
+      const record = recordFromPlan(plan, { ownership: "renounce", demoContent: false, txs });
+      const result = await verifyDeployment(c.publicClient as any, bundle, record);
       expect(result.problems).to.deep.equal([]);
+      expect(result.provenanceProblems).to.deep.equal([]);
       expect(result.easVerified).to.equal(true);
+      expect(result.proven).to.equal(true);
       expect(result.immutable).to.equal(true);
       expect(gas.used < V1_DEPLOY_GAS_BUDGET, `used ${gas.used} gas, budget ${V1_DEPLOY_GAS_BUDGET}`).to.equal(true);
 
@@ -159,6 +173,46 @@ describe("V1 browser deploy (ADR-0072)", function () {
       expect(sent > 0n).to.equal(true);
       expect(await ethers.provider.getBalance(c.account.address)).to.equal(0n);
       expect((await ethers.provider.getBalance(funder.address)) - before).to.equal(sent);
+      // The refund is part of the key's history; the record must list it to stay proven.
+      const after = await verifyDeployment(c.publicClient as any, bundle, { ...record, txs });
+      expect(after.immutable).to.equal(true);
+      const missingRefund = await verifyDeployment(c.publicClient as any, bundle, { ...record, txs: txs.slice(0, -1) });
+      expect(missingRefund.proven).to.equal(false);
+    });
+
+    it("writes the demo content as the deploy key, still proven and immutable", async () => {
+      const c = clients();
+      await fund(c.account.address);
+      const plan = buildDeployPlan({ bundle, chainId: 31337, deployer: c.account.address, startNonce: 0 });
+      const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8"/></svg>';
+      const files = [DEMO_FILES[0], { folder: "images", name: "square.svg", contentType: "image/svg+xml", text: svg }];
+      const { ctx, gas, txs } = await context(bundle, plan, c);
+      const steps = buildSteps(plan, { ownership: "renounce", contentSteps: demoContentSteps(plan, files) });
+      await runSteps(ctx, steps);
+
+      const result = await verifyDeployment(
+        c.publicClient as any,
+        bundle,
+        recordFromPlan(plan, { ownership: "renounce", demoContent: true, txs }),
+      );
+      expect(result.provenanceProblems).to.deep.equal([]);
+      expect(result.immutable).to.equal(true);
+      expect(gas.used < V1_DEPLOY_GAS_BUDGET + V1_DEMO_CONTENT_GAS_BUDGET, `used ${gas.used}`).to.equal(true);
+
+      // The router serves the poem through the deploy key's lens.
+      const router = await ethers.getContractAt("EFSRouter", plan.views.EFSRouter);
+      const [status] = await router.request(
+        ["poems", "hope-is-the-thing-with-feathers.txt"],
+        [{ key: "lenses", value: c.account.address }],
+      );
+      expect(status).to.equal(200n);
+
+      // A second run writes nothing: every demo step is done by what the chain says.
+      let ran = 0;
+      await runSteps(ctx, steps, p => {
+        if (p.state === "running" && p.stepId.startsWith("demo:")) ran++;
+      });
+      expect(ran).to.equal(0);
     });
 
     it("keep mode leaves all 11 owner roles with the key and is not immutable", async () => {
@@ -183,7 +237,8 @@ describe("V1 browser deploy (ADR-0072)", function () {
       await fund(c.account.address);
       const plan = buildDeployPlan({ bundle, chainId: 31337, deployer: c.account.address, startNonce: 0 });
       const steps = buildSteps(plan, { ownership: "renounce" });
-      const first = await context(bundle, plan, c);
+      const txs: `0x${string}`[] = [];
+      const first = await context(bundle, plan, c, txs);
       let ran = 0;
       first.ctx.isCancelled = () => ran >= 25;
       await runSteps(first.ctx, steps, p => {
@@ -197,7 +252,7 @@ describe("V1 browser deploy (ADR-0072)", function () {
       const again = clients(key);
       const plan2 = buildDeployPlan({ bundle, chainId: 31337, deployer: again.account.address, startNonce: 0 });
       expect(plan2.proxies).to.deep.equal(plan.proxies);
-      const second = await context(bundle, plan2, again);
+      const second = await context(bundle, plan2, again, txs);
       let skipped = 0;
       await runSteps(second.ctx, buildSteps(plan2, { ownership: "renounce" }), p => {
         if (p.state === "skipped") skipped++;
@@ -206,8 +261,9 @@ describe("V1 browser deploy (ADR-0072)", function () {
       const result = await verifyDeployment(
         again.publicClient as any,
         bundle,
-        recordFromPlan(plan2, { ownership: "renounce", demoContent: false }),
+        recordFromPlan(plan2, { ownership: "renounce", demoContent: false, txs }),
       );
+      expect(result.provenanceProblems).to.deep.equal([]);
       expect(result.immutable).to.equal(true);
     });
 
@@ -231,12 +287,14 @@ describe("V1 browser deploy (ADR-0072)", function () {
         existingEas: { eas: planA.eas, schemaRegistry: planA.schemaRegistry },
       });
       expect(planB.deploysEas).to.equal(false);
-      await runSteps((await context(bundle, planB, b)).ctx, buildSteps(planB, { ownership: "renounce" }));
+      const runB = await context(bundle, planB, b);
+      await runSteps(runB.ctx, buildSteps(planB, { ownership: "renounce" }));
       const result = await verifyDeployment(
         b.publicClient as any,
         bundle,
-        recordFromPlan(planB, { ownership: "renounce", demoContent: false }),
+        recordFromPlan(planB, { ownership: "renounce", demoContent: false, txs: runB.txs }),
       );
+      expect(result.provenanceProblems).to.deep.equal([]);
       expect(result.problems).to.deep.equal([]);
       expect(result.immutable).to.equal(true);
     });
@@ -303,6 +361,67 @@ describe("V1 browser deploy (ADR-0072)", function () {
       );
       expect(result.codeOk).to.equal(false);
       expect(result.problems.join(" ")).to.match(/not written by the system account|missing/);
+    });
+
+    it("a record without its tx list is EFS v1 but never badged immutable", async () => {
+      const d = await fullDeploy(bundle);
+      const { txs: _txs, ...bare } = d.record;
+      const result = await verifyDeployment(d.c.publicClient as any, bundle, bare);
+      expect(result.codeOk).to.equal(true);
+      expect(result.proven).to.equal(false);
+      expect(result.immutable).to.equal(false);
+    });
+
+    it("an unlisted transaction from the key breaks the proof", async () => {
+      const d = await fullDeploy(bundle);
+      await d.c.walletClient.sendTransaction({ to: d.c.account.address, value: 0n, data: "0x1234" });
+      const result = await verifyDeployment(d.c.publicClient as any, bundle, d.record);
+      expect(result.proven).to.equal(false);
+      expect(result.provenanceProblems.join(" ")).to.match(/sent \d+ transactions, but the record lists/);
+    });
+
+    it("a listed call the deploy doesn't make breaks the proof", async () => {
+      const d = await fullDeploy(bundle);
+      // A harmless view call sent as a transaction: it mines, but it isn't one of the deploy's calls.
+      const indexer = await ethers.getContractAt("EFSIndexer", d.plan.proxies.EFSIndexer);
+      const data = indexer.interface.encodeFunctionData("ANCHOR_SCHEMA_UID") as `0x${string}`;
+      const hash = await d.c.walletClient.sendTransaction({ to: d.plan.proxies.EFSIndexer, value: 0n, data });
+      const result = await verifyDeployment(d.c.publicClient as any, bundle, { ...d.record, txs: [...d.txs, hash] });
+      expect(result.proven).to.equal(false);
+      expect(result.provenanceProblems.join(" ")).to.match(/a call the deploy doesn't make/);
+    });
+
+    it("an owner-set sorts anchor fails the code check", async () => {
+      const c = clients();
+      await fund(c.account.address);
+      const plan = buildDeployPlan({ bundle, chainId: 31337, deployer: c.account.address, startNonce: 0 });
+      const run = await context(bundle, plan, c);
+      await runSteps(run.ctx, buildSteps(plan, { ownership: "keep" }));
+      const indexer = await ethers.getContractAt("EFSIndexer", plan.proxies.EFSIndexer);
+      const data = indexer.interface.encodeFunctionData("setSortsAnchor", [ethers.id("sorts")]);
+      const hash = await c.walletClient.sendTransaction({ to: plan.proxies.EFSIndexer, data: data as `0x${string}` });
+      await c.publicClient.waitForTransactionReceipt({ hash });
+      const result = await verifyDeployment(
+        c.publicClient as any,
+        bundle,
+        recordFromPlan(plan, { ownership: "keep", demoContent: false, txs: [...run.txs, hash] }),
+      );
+      expect(result.codeOk).to.equal(false);
+      expect(result.problems.join(" ")).to.match(/sortsAnchorUID/);
+    });
+
+    it("a proxy whose code names another admin fails the code check", async () => {
+      const d = await fullDeploy(bundle);
+      const proxy = d.plan.proxies.SystemAccount;
+      const code = await ethers.provider.getCode(proxy);
+      const [, stranger] = await ethers.getSigners();
+      const { start, length } = bundle.contracts.TransparentUpgradeableProxy.immutables[0];
+      const word = stranger.address.slice(2).toLowerCase().padStart(length * 2, "0");
+      const patched = "0x" + code.slice(2, 2 + 2 * start) + word + code.slice(2 + 2 * (start + length));
+      await network.provider.send("hardhat_setCode", [proxy, patched]);
+      const result = await verifyDeployment(d.c.publicClient as any, bundle, d.record);
+      expect(result.codeOk).to.equal(false);
+      expect(result.problems.join(" ")).to.match(/SystemAccount's proxy code names another admin/);
     });
 
     it("verify refuses a record that names the wrong code", async () => {

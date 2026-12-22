@@ -22,7 +22,8 @@ export interface CustomNetwork {
   currencySymbol: string;
   blockExplorerUrl?: string;
   record: V1DeploymentRecord;
-  /** Extra default lenses for this network, after the visitor's own and before `system`. */
+  /** Extra default lenses: only ever the record's deployer, which wrote the demo content. A pasted
+   * setup can't add others. Shown on the network's card. */
   lenses: `0x${string}`[];
 }
 
@@ -68,9 +69,7 @@ export function validateCustomNetwork(n: unknown): { network: CustomNetwork } | 
       // ignored: the explorer link is optional
     }
   }
-  const lenses = Array.isArray(v.lenses)
-    ? (v.lenses.filter(l => typeof l === "string" && /^0x[0-9a-fA-F]{40}$/.test(l)) as `0x${string}`[])
-    : [];
+  const lenses = [parsed.record.deployer];
   return {
     network: { chainId, name, rpcUrl: v.rpcUrl.trim(), currencySymbol, blockExplorerUrl, record: parsed.record, lenses },
   };
@@ -131,7 +130,7 @@ export function customNetworkFor(chainId: number | undefined): CustomNetwork | u
 /** A shareable JSON for a network: what someone else pastes into their Networks page. */
 export function exportCustomNetwork(n: CustomNetwork): string {
   return JSON.stringify(
-    { name: n.name, rpcUrl: n.rpcUrl, currencySymbol: n.currencySymbol, blockExplorerUrl: n.blockExplorerUrl, lenses: n.lenses, record: n.record },
+    { name: n.name, rpcUrl: n.rpcUrl, currencySymbol: n.currencySymbol, blockExplorerUrl: n.blockExplorerUrl, record: n.record },
     null,
     2,
   );

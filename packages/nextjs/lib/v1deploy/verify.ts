@@ -24,11 +24,13 @@ import {
 } from "./abis";
 import { type V1DeployBundle, codeMatches } from "./bundle";
 import { ADMIN_SLOT, IMPLEMENTATION_SLOT, checkScaffolding, proxyAdminOf, slotAddress } from "./onchain";
+import { checkProvenance } from "./provenance";
 import type { Address, Hex } from "./plan";
 import type { RecordContract, V1DeploymentRecord } from "./record";
 import { type ResolverName, SCHEMAS, computeAllSchemaUIDs } from "./schemas";
 
 const ZERO = "0x0000000000000000000000000000000000000000";
+const ZERO_HASH = "0x0000000000000000000000000000000000000000000000000000000000000000";
 
 const PROXY_TO_IMPL: Record<string, string> = {
   Indexer: "EFSIndexer",
@@ -61,9 +63,14 @@ export interface VerifyResult {
   /** EAS and its schema registry run the code this bundle deploys. An EAS that was already on the
    * chain usually doesn't (other compiler settings), and can't be proven from its code alone. */
   easVerified: boolean;
-  /** codeOk and easVerified, the system account sealed with no modules, and all 11 owners zero. */
+  /** The record lists every transaction its deploy key sent and each is one the deploy makes, so
+   * nothing outside the bundled code was ever written (provenance.ts). */
+  proven: boolean;
+  /** codeOk, easVerified and proven, the system account sealed with no modules, and all 11 owners zero. */
   immutable: boolean;
   problems: string[];
+  /** Why the history couldn't be proven, when it couldn't. */
+  provenanceProblems: string[];
   /** Owner roles still held, by label. Empty when immutable. */
   owners: { label: string; owner: Address }[];
 }
@@ -74,6 +81,7 @@ export async function verifyDeployment(
   record: V1DeploymentRecord,
 ): Promise<VerifyResult> {
   const problems: string[] = [];
+  const provenanceProblems: string[] = [];
   const owners: VerifyResult["owners"] = [];
   const c = record.contracts;
   const same = (a: string, b: string) => getAddress(a) === getAddress(b);
@@ -118,6 +126,12 @@ export async function verifyDeployment(
     }
     const implEas = await call<Address>(implAddr, "getEAS");
     if (implEas && !same(implEas, record.eas)) problems.push(`${name}'s implementation uses EAS ${implEas}.`);
+    // The proxy's admin is also an immutable (masked in the fingerprint): it must be the same ProxyAdmin.
+    const tup = bundle.contracts.TransparentUpgradeableProxy;
+    for (const { start, length } of tup.immutables) {
+      const word = `0x${code!.slice(2 + 2 * start, 2 + 2 * (start + length))}`;
+      if (slotAddress(word as Hex) !== proxyAdminOf(proxy)) problems.push(`${name}'s proxy code names another admin.`);
+    }
     const admin = slotAddress(adminWord);
     if (admin !== proxyAdminOf(proxy) || !codeMatches(bundle, "ProxyAdmin", await client.getCode({ address: admin }))) {
       problems.push(`${name}'s admin ${admin} is not the ProxyAdmin the proxy created.`);
@@ -187,6 +201,10 @@ export async function verifyDeployment(
     ["edgeResolver", c.EdgeResolver],
     ["mirrorResolver", c.MirrorResolver],
     ["schemaRegistry", record.schemaRegistry],
+    // Sorting is deferred in v1: the deploy wires no overlay and sets no sorts anchor.
+    ["sortOverlay", ZERO],
+    ["SORT_INFO_SCHEMA_UID", ZERO_HASH],
+    ["sortsAnchorUID", ZERO_HASH],
   ];
   for (const [fn, want] of wiring) {
     const got = await call<string>(idx, fn, [], indexerAbi);
@@ -255,6 +273,13 @@ export async function verifyDeployment(
   }
 
   const codeOk = problems.length === 0;
-  const immutable = codeOk && easVerified && owners.length === 0 && sealed === true && modulesSealed === true;
-  return { codeOk, easVerified, immutable, problems, owners };
+  let proven = false;
+  if (codeOk) {
+    const bound = (await call<Hex>(c.MirrorResolver, "transportsAnchorUID", [], mirrorResolverAbi)) ?? ZERO_HASH;
+    const prov = await checkProvenance(client, bundle, record, bound);
+    proven = prov.proven;
+    provenanceProblems.push(...prov.problems);
+  }
+  const immutable = codeOk && easVerified && proven && owners.length === 0 && sealed === true && modulesSealed === true;
+  return { codeOk, easVerified, proven, immutable, problems, provenanceProblems, owners };
 }
