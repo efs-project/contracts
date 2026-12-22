@@ -12,7 +12,6 @@ import { RouteChainNotice } from "~~/components/explorer/RouteChainNotice";
 import { TagFilterDrawer } from "~~/components/explorer/TagFilterDrawer";
 import { TopicTree, type TreeRefresh } from "~~/components/explorer/TopicTree";
 import type { PathItem } from "~~/components/explorer/types";
-import deployedContracts from "~~/contracts/deployedContracts";
 import { useContainerName } from "~~/hooks/efs/useContainerName";
 import { useHashRoute } from "~~/hooks/efs/useHashRoute";
 import { useRouteChain } from "~~/hooks/efs/useRouteChain";
@@ -30,6 +29,8 @@ import { classifyPathChange } from "~~/utils/efs/explorerPath";
 import { clearFetchFileContentCache } from "~~/utils/efs/fetchFileContent";
 import { formatHashRoute, pushHashRoute, replaceHashRoute } from "~~/utils/efs/hashRoute";
 import { inferNetworkFlavor, networkLabel } from "~~/utils/scaffold-eth";
+import { customNetworkFor } from "~~/utils/efs/customNetworks";
+import { contracts } from "~~/utils/scaffold-eth/contract";
 
 export default function ExplorerClient() {
   const [currentPath, setCurrentPath] = useState<PathItem[]>([]);
@@ -164,11 +165,14 @@ export default function ExplorerClient() {
   // simply blank) — NOT to re-introduce an unfiltered path. (TopicTree's own lens
   // read is not yet exclude-filtered — see docs/FUTURE_WORK.md.)
   // See the matching note at `defaultLensesForContainer` in utils/efs/containers.ts.
+  // A network added in Settings → Networks (ADR-0072) names its own default lenses (the deploy key
+  // that wrote its demo content); they go ahead of the EFS content account and SystemAccount.
+  const customLenses = useMemo(() => customNetworkFor(targetNetwork.id)?.lenses, [targetNetwork.id]);
   const systemLenses = useMemo(() => {
-    const out: string[] = [EFS_CONTENT_LENS];
+    const out: string[] = [...(customLenses ?? []), EFS_CONTENT_LENS];
     if (systemAccountAddress) out.push(systemAccountAddress);
     return out;
-  }, [systemAccountAddress]);
+  }, [systemAccountAddress, customLenses]);
 
   const lensAddresses = useMemo(() => {
     return defaultLensesForContainer({
@@ -422,7 +426,7 @@ export default function ExplorerClient() {
     }
 
     const chainId = publicClient.chain.id;
-    const indexerConfig = deployedContracts[chainId as keyof typeof deployedContracts]?.Indexer;
+    const indexerConfig = contracts?.[chainId]?.Indexer;
 
     if (!indexerConfig) {
       console.error("Indexer contract not found for chain", chainId);

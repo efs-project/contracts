@@ -294,8 +294,8 @@ export const EDGE_RESOLVER_ABI = [
  */
 export async function getEdgeResolverAddress(chainId: number): Promise<`0x${string}` | undefined> {
   try {
-    const deployedContracts = await import("~~/contracts/deployedContracts");
-    const chainContracts = (deployedContracts.default as any)[chainId];
+    const { contracts } = await import("~~/utils/scaffold-eth/contract");
+    const chainContracts = contracts?.[chainId];
     return chainContracts?.EdgeResolver?.address as `0x${string}` | undefined;
   } catch {
     return undefined;

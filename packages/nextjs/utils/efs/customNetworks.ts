@@ -1,0 +1,138 @@
+/**
+ * Networks a visitor adds in the Explorer itself (Settings → Networks, ADR-0072), so EFS v1 can be
+ * browsed on any EVM chain without rebuilding the app. Stored in this browser's localStorage only.
+ *
+ * A custom network is an RPC URL plus a v1 deployment record (lib/v1deploy/record.ts). The record's
+ * addresses are added to the merged contracts map with main's ABIs (utils/scaffold-eth/contract.ts),
+ * and the chain is added to the network list (scaffold.config.ts), both when the app loads. Adding or
+ * removing one reloads the page.
+ *
+ * Built-in chain ids can't be overridden: a record for Sepolia can't replace the real Sepolia
+ * addresses.
+ */
+import type { Chain } from "viem";
+import { type V1DeploymentRecord, parseRecord } from "~~/lib/v1deploy/record";
+
+export const CUSTOM_NETWORKS_KEY = "efs.v1.customNetworks";
+
+export interface CustomNetwork {
+  chainId: number;
+  name: string;
+  rpcUrl: string;
+  currencySymbol: string;
+  blockExplorerUrl?: string;
+  record: V1DeploymentRecord;
+  /** Extra default lenses for this network, after the visitor's own and before `system`. */
+  lenses: `0x${string}`[];
+}
+
+/** Chain ids the build itself serves; a custom network may not reuse one. */
+export const RESERVED_CHAIN_IDS: ReadonlySet<number> = new Set([1, 11155111, 26001993, 31337, 5234, 14853]);
+
+export function validateRpcUrl(raw: string): string | undefined {
+  let u: URL;
+  try {
+    u = new URL(raw.trim());
+  } catch {
+    return "The RPC URL isn't a valid URL.";
+  }
+  const local = ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname);
+  if (u.protocol !== "https:" && !(u.protocol === "http:" && local)) {
+    return "The RPC URL must use https:// (plain http:// only for localhost).";
+  }
+  if (u.username || u.password) return "Put no username or password in the RPC URL.";
+  return undefined;
+}
+
+export function validateCustomNetwork(n: unknown): { network: CustomNetwork } | { error: string } {
+  if (typeof n !== "object" || n === null) return { error: "Not an object." };
+  const v = n as Record<string, unknown>;
+  const parsed = parseRecord(v.record);
+  if ("error" in parsed) return { error: parsed.error };
+  const chainId = parsed.record.chainId;
+  if (RESERVED_CHAIN_IDS.has(chainId)) return { error: `Chain ${chainId} is built in and can't be replaced.` };
+  if (typeof v.rpcUrl !== "string") return { error: "The RPC URL is missing." };
+  const rpcError = validateRpcUrl(v.rpcUrl);
+  if (rpcError) return { error: rpcError };
+  const name = typeof v.name === "string" && v.name.trim() ? v.name.trim().slice(0, 60) : `Chain ${chainId}`;
+  const currencySymbol =
+    typeof v.currencySymbol === "string" && /^[A-Za-z0-9.]{1,10}$/.test(v.currencySymbol.trim())
+      ? v.currencySymbol.trim()
+      : "ETH";
+  let blockExplorerUrl: string | undefined;
+  if (typeof v.blockExplorerUrl === "string" && v.blockExplorerUrl.trim()) {
+    try {
+      const u = new URL(v.blockExplorerUrl.trim());
+      if (u.protocol === "https:") blockExplorerUrl = u.origin + u.pathname.replace(/\/$/, "");
+    } catch {
+      // ignored: the explorer link is optional
+    }
+  }
+  const lenses = Array.isArray(v.lenses)
+    ? (v.lenses.filter(l => typeof l === "string" && /^0x[0-9a-fA-F]{40}$/.test(l)) as `0x${string}`[])
+    : [];
+  return {
+    network: { chainId, name, rpcUrl: v.rpcUrl.trim(), currencySymbol, blockExplorerUrl, record: parsed.record, lenses },
+  };
+}
+
+/** Every valid stored network. Invalid or duplicate entries are skipped, never thrown. */
+export function loadCustomNetworks(): CustomNetwork[] {
+  if (typeof window === "undefined") return [];
+  let raw: unknown;
+  try {
+    raw = JSON.parse(window.localStorage.getItem(CUSTOM_NETWORKS_KEY) ?? "[]");
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<number>();
+  const out: CustomNetwork[] = [];
+  for (const entry of raw) {
+    const r = validateCustomNetwork(entry);
+    if ("network" in r && !seen.has(r.network.chainId)) {
+      seen.add(r.network.chainId);
+      out.push(r.network);
+    }
+  }
+  return out;
+}
+
+export function saveCustomNetworks(networks: CustomNetwork[]): void {
+  window.localStorage.setItem(CUSTOM_NETWORKS_KEY, JSON.stringify(networks));
+}
+
+/** Add or replace (by chain id) one network. */
+export function upsertCustomNetwork(network: CustomNetwork): void {
+  saveCustomNetworks([...loadCustomNetworks().filter(n => n.chainId !== network.chainId), network]);
+}
+
+export function removeCustomNetwork(chainId: number): void {
+  saveCustomNetworks(loadCustomNetworks().filter(n => n.chainId !== chainId));
+}
+
+export function toViemChain(n: CustomNetwork): Chain {
+  return {
+    id: n.chainId,
+    name: n.name,
+    nativeCurrency: { name: n.currencySymbol, symbol: n.currencySymbol, decimals: 18 },
+    rpcUrls: { default: { http: [n.rpcUrl] } },
+    ...(n.blockExplorerUrl ? { blockExplorers: { default: { name: "Explorer", url: n.blockExplorerUrl } } } : {}),
+    testnet: true,
+  };
+}
+
+/** The custom network for a chain id, if this browser has one. */
+export function customNetworkFor(chainId: number | undefined): CustomNetwork | undefined {
+  if (chainId === undefined) return undefined;
+  return loadCustomNetworks().find(n => n.chainId === chainId);
+}
+
+/** A shareable JSON for a network: what someone else pastes into their Networks page. */
+export function exportCustomNetwork(n: CustomNetwork): string {
+  return JSON.stringify(
+    { name: n.name, rpcUrl: n.rpcUrl, currencySymbol: n.currencySymbol, blockExplorerUrl: n.blockExplorerUrl, lenses: n.lenses, record: n.record },
+    null,
+    2,
+  );
+}

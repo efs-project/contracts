@@ -27,7 +27,9 @@ import { WriteContractParameters, WriteContractReturnType } from "wagmi/actions"
 import { WriteContractVariables } from "wagmi/query";
 import deployedContractsData from "~~/contracts/deployedContracts";
 import externalContractsData from "~~/contracts/externalContracts";
+import { RECORD_CONTRACTS } from "~~/lib/v1deploy/record";
 import scaffoldConfig from "~~/scaffold.config";
+import { loadCustomNetworks } from "~~/utils/efs/customNetworks";
 
 type AddExternalFlag<T> = {
   [ChainId in keyof T]: {
@@ -58,6 +60,20 @@ const deepMergeContracts = <L extends Record<PropertyKey, any>, E extends Record
 };
 
 const contractsData = deepMergeContracts(deployedContractsData, externalContractsData);
+
+// Networks added in Settings → Networks (ADR-0072): their recorded addresses with this build's ABIs
+// (the local block is deployed from this same source tree). Built-in chain ids are refused on save.
+{
+  const local = (deployedContractsData as Record<number, Record<string, { abi: Abi }>>)[31337];
+  const external = (externalContractsData as Record<number, Record<string, { abi: Abi }>>)[31337];
+  for (const n of loadCustomNetworks()) {
+    const declarations: Record<string, { address: Address; abi: Abi; external?: true }> = {};
+    for (const name of RECORD_CONTRACTS) declarations[name] = { address: n.record.contracts[name], abi: local[name].abi };
+    declarations.EAS = { address: n.record.eas, abi: external.EAS.abi, external: true };
+    declarations.SchemaRegistry = { address: n.record.schemaRegistry, abi: external.SchemaRegistry.abi, external: true };
+    (contractsData as Record<number, unknown>)[n.chainId] = declarations;
+  }
+}
 
 export type InheritedFunctions = { readonly [key: string]: string };
 
