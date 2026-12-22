@@ -142,11 +142,33 @@ export function customNetworkFor(chainId: number | undefined): CustomNetwork | u
 }
 
 /** A shareable JSON for a network: what someone else pastes into their Networks page. */
-/** An RPC URL that may hold an access key: a query string, or a long token in its path. */
+const PUBLIC_RPC_PATH_SEGMENTS = new Set([
+  "rpc",
+  "v1",
+  "v2",
+  "v3",
+  "eth",
+  "evm",
+  "http",
+  "mainnet",
+  "testnet",
+  "public",
+]);
+
+/**
+ * Whether an RPC URL is safe to share. Fails closed: only a bare origin, or one with a few common
+ * path words, with no query, fragment, credentials or token-like host label. Anything else may hold
+ * an access key, so a shared setup leaves it out and the reader enters their own.
+ */
 export function rpcUrlLooksPrivate(url: string): boolean {
   try {
     const u = new URL(url);
-    return u.search !== "" || u.pathname.split("/").some(seg => /^[A-Za-z0-9_-]{16,}$/.test(seg));
+    if (u.search || u.hash || u.username || u.password) return true;
+    if (u.hostname.split(".").some(label => /^[A-Za-z0-9_-]{20,}$/.test(label))) return true;
+    return u.pathname
+      .split("/")
+      .filter(Boolean)
+      .some(seg => !PUBLIC_RPC_PATH_SEGMENTS.has(seg.toLowerCase()));
   } catch {
     return true;
   }

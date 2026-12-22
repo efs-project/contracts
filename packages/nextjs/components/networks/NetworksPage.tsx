@@ -188,6 +188,9 @@ export function NetworksPage() {
 
 function AddNetworkForm() {
   const [rpcUrl, setRpcUrl] = useState("");
+  // The RPC a pasted setup suggests. It is never filled in for the visitor: the check is only as
+  // honest as the RPC it reads, so the RPC must be one the visitor chose.
+  const [suggestedRpc, setSuggestedRpc] = useState<string>();
   const [name, setName] = useState("");
   const [symbol, setSymbol] = useState("ETH");
   const [explorer, setExplorer] = useState("");
@@ -203,7 +206,7 @@ function AddNetworkForm() {
     try {
       const j = JSON.parse(text);
       if (j && typeof j === "object" && "record" in j) {
-        if (typeof j.rpcUrl === "string" && !rpcUrl) setRpcUrl(j.rpcUrl);
+        setSuggestedRpc(typeof j.rpcUrl === "string" ? j.rpcUrl : undefined);
         if (typeof j.name === "string" && !name) setName(j.name);
         if (typeof j.currencySymbol === "string") setSymbol(j.currencySymbol);
         if (typeof j.blockExplorerUrl === "string" && !explorer) setExplorer(j.blockExplorerUrl);
@@ -257,7 +260,9 @@ function AddNetworkForm() {
       } catch {
         // a deploy from some other tool: no default lens
       }
-      setPending({ network: { ...v.network, lenses: madeByDeployer ? [v.network.record.deployer] : [] }, result });
+      // ...and only when the whole history is proven, through an RPC the visitor entered.
+      const lens = madeByDeployer && result.proven;
+      setPending({ network: { ...v.network, lenses: lens ? [v.network.record.deployer] : [] }, result });
     } catch (e) {
       setError(`Couldn't read the chain: ${e instanceof Error ? e.message.split("\n")[0] : String(e)}`);
     } finally {
@@ -278,6 +283,12 @@ function AddNetworkForm() {
             placeholder="https://"
             spellCheck={false}
           />
+          {suggestedRpc && suggestedRpc !== rpcUrl && (
+            <span className="label-text-alt mt-1 opacity-70">
+              The setup suggests <code className="break-all">{suggestedRpc}</code>. The check trusts whichever RPC you
+              enter, so use one you trust.
+            </span>
+          )}
         </label>
         <label className="form-control">
           <span className="label-text mb-1">Name</span>

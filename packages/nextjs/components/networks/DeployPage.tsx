@@ -317,6 +317,22 @@ function Run({
       ? "…"
       : `${Number(formatUnits(v, 18)).toLocaleString(undefined, { maximumFractionDigits: 6 })} ${symbol}`;
 
+  // The network is saved as soon as the deploy finishes, then again after the refund: the record
+  // lists every transaction the key sent, and the refund is one of them (provenance.ts).
+  const saveNetwork = useCallback(
+    (record: V1DeploymentRecord) =>
+      upsertCustomNetwork({
+        chainId: session.chainId,
+        name: session.name,
+        rpcUrl: session.rpcUrl,
+        currencySymbol: session.currencySymbol,
+        blockExplorerUrl: session.blockExplorerUrl,
+        record,
+        lenses: [record.deployer],
+      }),
+    [session],
+  );
+
   const refund = useCallback(
     async (record?: V1DeploymentRecord) => {
       if (!session.refundTo) return;
@@ -336,6 +352,7 @@ function Run({
           else setPhase({ kind: "stopped", session, message, unrecoverable: true });
           return;
         }
+        if (record) saveNetwork(sessionRecord(session, bundle));
         destroySession(session.address);
         if (record) setPhase({ kind: "done", session, record: sessionRecord(session, bundle), refunded: sent });
         else setPhase({ kind: "setup" });
@@ -345,7 +362,7 @@ function Run({
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [session, bundle, setPhase, symbol],
+    [session, bundle, setPhase, symbol, saveNetwork],
   );
 
   const deploy = useCallback(async () => {
@@ -358,15 +375,7 @@ function Run({
         onReceipt: r => setSpent(s => s + r.gasUsed * r.effectiveGasPrice),
         onProgress: p => setProgress(prev => ({ ...prev, [p.stepId]: p.state })),
       });
-      upsertCustomNetwork({
-        chainId: session.chainId,
-        name: session.name,
-        rpcUrl: session.rpcUrl,
-        currencySymbol: session.currencySymbol,
-        blockExplorerUrl: session.blockExplorerUrl,
-        record,
-        lenses: [record.deployer],
-      });
+      saveNetwork(record);
       setPhase({ kind: "done", session, record });
       await refund(record);
     } catch (e) {
@@ -383,7 +392,7 @@ function Run({
         setPhase({ kind: "stopped", session, message: short(e), unrecoverable: false });
       }
     }
-  }, [session, bundle, setPhase, refund]);
+  }, [session, bundle, setPhase, refund, saveNetwork]);
 
   if (phase.kind === "done") {
     const json = JSON.stringify(phase.record, null, 2);
@@ -467,7 +476,7 @@ function Run({
       <div className="flex flex-wrap gap-2">
         {phase.kind === "fund" && (
           <button className="btn btn-sm btn-primary" disabled={!funded} onClick={() => void deploy()}>
-            {funded ? "Deploy" : "Waiting for funds…"}
+            {!funded ? "Waiting for funds…" : session.txs.length > 0 ? "Resume" : "Deploy"}
           </button>
         )}
         {running && (
