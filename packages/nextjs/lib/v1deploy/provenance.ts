@@ -14,7 +14,9 @@
  *  - one of the deploy's own calls, with exactly the calldata the plan gives, each at most once;
  *  - an attestation through EAS (`attest` / `multiAttest`), which is how demo content is written;
  *  - a plain transfer with no data (the refund).
- * Anything else, or one missing entry, leaves the deployment unproven.
+ * Anything else, or one missing entry, leaves the deployment unproven. So does reusing an EAS that
+ * was already on the chain: its creation isn't in this key's history, so whatever its init code
+ * wrote can't be ruled out, however well its runtime code matches.
  */
 import { type PublicClient, encodeFunctionData, getAddress, getContractAddress, toFunctionSelector } from "viem";
 import { indexerAbi, mirrorResolverAbi, ownableAbi, schemaRegistryAbi, systemAccountAbi } from "./abis";
@@ -172,6 +174,9 @@ export async function checkProvenance(
     if (getAddress(tx.to) === getAddress(plan.eas) && EAS_WRITE_SELECTORS.has(tx.input.slice(0, 10) as Hex)) continue;
     problems.push(`Transaction ${i} (${txs[i]}) is a call the deploy doesn't make.`);
     break;
+  }
+  if (!plan.deploysEas) {
+    problems.push("EAS and its schema registry were already on the chain, so their history can't be proven here.");
   }
   if (problems.length === 0 && creation !== plan.creations.length) {
     problems.push(`The record proves ${creation} of the ${plan.creations.length} contract creations.`);

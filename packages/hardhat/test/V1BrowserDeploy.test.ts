@@ -294,9 +294,15 @@ describe("V1 browser deploy (ADR-0072)", function () {
         bundle,
         recordFromPlan(planB, { ownership: "renounce", demoContent: false, txs: runB.txs }),
       );
-      expect(result.provenanceProblems).to.deep.equal([]);
+      // Its own creations are proven; the reused EAS's history is not, so no immutable badge.
+      expect(result.provenanceProblems).to.deep.equal([
+        "EAS and its schema registry were already on the chain, so their history can't be proven here.",
+      ]);
+      expect(result.proven).to.equal(false);
       expect(result.problems).to.deep.equal([]);
-      expect(result.immutable).to.equal(true);
+      expect(result.easVerified).to.equal(true);
+      expect(result.owners).to.deep.equal([]);
+      expect(result.immutable).to.equal(false);
     });
 
     it("stops, unrecoverably, when the key's nonce was used by something else", async () => {

@@ -25,17 +25,20 @@ export interface DeploySession {
   demoContent: boolean;
   refundTo?: `0x${string}`;
   createdAt: number;
+  /** Every transaction hash the key sent, in nonce order: goes into the record (provenance.ts). */
+  txs: `0x${string}`[];
   /** Set once every step finished; only the refund is left. */
   deployed?: boolean;
 }
 
-export function newSession(fields: Omit<DeploySession, "privateKey" | "address" | "createdAt">): DeploySession {
+export function newSession(fields: Omit<DeploySession, "privateKey" | "address" | "createdAt" | "txs">): DeploySession {
   const privateKey = generatePrivateKey();
   const session: DeploySession = {
     ...fields,
     privateKey,
     address: privateKeyToAccount(privateKey).address,
     createdAt: Date.now(),
+    txs: [],
   };
   saveSession(session);
   return session;
@@ -53,7 +56,9 @@ export function listSessions(): DeploySession[] {
     if (!k?.startsWith(PREFIX)) continue;
     try {
       const s = JSON.parse(window.localStorage.getItem(k) ?? "") as DeploySession;
-      if (/^0x[0-9a-fA-F]{64}$/.test(s.privateKey) && privateKeyToAccount(s.privateKey).address === s.address) out.push(s);
+      if (/^0x[0-9a-fA-F]{64}$/.test(s.privateKey) && privateKeyToAccount(s.privateKey).address === s.address) {
+        out.push({ ...s, txs: Array.isArray(s.txs) ? s.txs : [] });
+      }
     } catch {
       // skip a damaged entry rather than lose the others
     }
