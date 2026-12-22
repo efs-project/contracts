@@ -1,0 +1,274 @@
+// The Explorer's in-browser v1 deploy (ADR-0072), run here against the in-process Hardhat chain.
+//
+// The engine lives in packages/nextjs/lib/v1deploy and talks viem; these tests drive it over
+// Hardhat's provider with a fresh throwaway key, exactly as the browser does over an RPC URL.
+// They also pin the copies the browser keeps (schemas, bootstrap tree, ABI fragments, the code
+// bundle) to the contracts, so the two can't drift.
+
+import { expect } from "chai";
+import * as fs from "fs";
+import { artifacts, ethers, network } from "hardhat";
+import {
+  type AbiFunction,
+  createPublicClient,
+  createWalletClient,
+  custom,
+  defineChain,
+  parseEther,
+  toFunctionSelector,
+} from "viem";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
+import { BOOTSTRAP_SCAFFOLDING as LIB_BOOTSTRAP } from "../deploy-lib/orchestrate";
+import { RESOLVERS as LIB_RESOLVERS, SCHEMAS as LIB_SCHEMAS } from "../deploy-lib/schemas";
+import { V1_DEPLOY_BUNDLE_PATH, buildV1DeployBundle, serializeBundle } from "../scripts/generateV1DeployBundle";
+import * as abis from "../../nextjs/lib/v1deploy/abis";
+import type { V1DeployBundle } from "../../nextjs/lib/v1deploy/bundle";
+import {
+  CANCELLED,
+  DeployStopped,
+  type EngineContext,
+  buildSteps,
+  refundAll,
+  runSteps,
+} from "../../nextjs/lib/v1deploy/engine";
+import { type DeployPlan, buildDeployPlan } from "../../nextjs/lib/v1deploy/plan";
+import { recordFromPlan } from "../../nextjs/lib/v1deploy/record";
+import * as web from "../../nextjs/lib/v1deploy/schemas";
+import { verifyDeployment } from "../../nextjs/lib/v1deploy/verify";
+
+// The whole renounced deploy, measured on this chain. The deploy page quotes funding from
+// V1_DEPLOY_GAS_BUDGET; this test fails if a real run needs more than it.
+import { V1_DEPLOY_GAS_BUDGET } from "../../nextjs/lib/v1deploy/budget";
+
+const chain = defineChain({
+  id: 31337,
+  name: "Hardhat",
+  nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
+  rpcUrls: { default: { http: ["http://unused.invalid"] } },
+});
+
+function clients(privateKey = generatePrivateKey()) {
+  const transport = custom(network.provider);
+  const account = privateKeyToAccount(privateKey);
+  const publicClient = createPublicClient({ chain, transport, pollingInterval: 10 });
+  const walletClient = createWalletClient({ chain, transport, account, pollingInterval: 10 });
+  return { account, publicClient, walletClient };
+}
+
+async function fund(address: string, eth = "20") {
+  const [funder] = await ethers.getSigners();
+  await (await funder.sendTransaction({ to: address, value: parseEther(eth) })).wait();
+}
+
+async function context(bundle: V1DeployBundle, plan: DeployPlan, c: ReturnType<typeof clients>) {
+  const gas = { used: 0n };
+  const ctx: EngineContext = {
+    plan,
+    bundle,
+    publicClient: c.publicClient as any,
+    walletClient: c.walletClient as any,
+    log: () => {},
+    onReceipt: r => {
+      gas.used += r.gasUsed;
+    },
+  };
+  return { ctx, gas };
+}
+
+describe("V1 browser deploy (ADR-0072)", function () {
+  this.timeout(240_000);
+  let bundle: V1DeployBundle;
+
+  before(async function () {
+    if (network.name !== "hardhat") this.skip();
+    bundle = (await buildV1DeployBundle()) as unknown as V1DeployBundle;
+  });
+
+  describe("copies the browser keeps", () => {
+    it("the committed code bundle is current", async () => {
+      const fresh = serializeBundle(await buildV1DeployBundle());
+      const committed = fs.readFileSync(V1_DEPLOY_BUNDLE_PATH, "utf8");
+      expect(committed === fresh, "run `yarn workspace @se-2/hardhat bundle:v1-deploy` and commit the result").to.equal(
+        true,
+      );
+    });
+
+    it("the schema set and bootstrap tree match deploy-lib", () => {
+      expect(web.SCHEMAS.map(s => ({ ...s }))).to.deep.equal(LIB_SCHEMAS.map(s => ({ ...s })));
+      expect([...web.RESOLVERS]).to.deep.equal(LIB_RESOLVERS);
+      expect(web.BOOTSTRAP_SCAFFOLDING.map(s => ({ ...s }))).to.deep.equal(LIB_BOOTSTRAP);
+    });
+
+    it("every ABI fragment exists in the contract it calls", async () => {
+      const targets: [keyof typeof abis, string[]][] = [
+        ["schemaRegistryAbi", ["@ethereum-attestation-service/eas-contracts/contracts/SchemaRegistry.sol:SchemaRegistry"]],
+        ["easAbi", ["@ethereum-attestation-service/eas-contracts/contracts/EAS.sol:EAS"]],
+        ["indexerAbi", ["EFSIndexer"]],
+        ["edgeResolverAbi", ["EdgeResolver"]],
+        ["mirrorResolverAbi", ["MirrorResolver"]],
+        ["listResolverAbi", ["ListResolver"]],
+        ["listEntryResolverAbi", ["ListEntryResolver"]],
+        ["aliasResolverAbi", ["AliasResolver"]],
+        ["whiteoutResolverAbi", ["WhiteoutResolver"]],
+        ["systemAccountAbi", ["SystemAccount"]],
+        [
+          "ownableAbi",
+          [
+            "EFSIndexer",
+            "MirrorResolver",
+            "SystemAccount",
+            "@openzeppelin/contracts/proxy/transparent/ProxyAdmin.sol:ProxyAdmin",
+          ],
+        ],
+      ];
+      for (const [key, names] of targets) {
+        for (const name of names) {
+          const art = await artifacts.readArtifact(name);
+          const have = new Set(
+            (art.abi as AbiFunction[]).filter(i => i.type === "function").map(i => toFunctionSelector(i)),
+          );
+          for (const item of abis[key] as readonly AbiFunction[]) {
+            expect(have.has(toFunctionSelector(item)), `${key}.${item.name} missing from ${name}`).to.equal(true);
+          }
+        }
+      }
+    });
+  });
+
+  describe("a full run", () => {
+    it("deploys its own EAS, renounces every owner, verifies as immutable and refunds", async () => {
+      const c = clients();
+      await fund(c.account.address);
+      const plan = buildDeployPlan({ bundle, chainId: 31337, deployer: c.account.address, startNonce: 0 });
+      const { ctx, gas } = await context(bundle, plan, c);
+      await runSteps(ctx, buildSteps(plan, { ownership: "renounce" }));
+
+      const result = await verifyDeployment(
+        c.publicClient as any,
+        bundle,
+        recordFromPlan(plan, { ownership: "renounce", demoContent: false }),
+      );
+      expect(result.problems).to.deep.equal([]);
+      expect(result.immutable).to.equal(true);
+      expect(gas.used < V1_DEPLOY_GAS_BUDGET, `used ${gas.used} gas, budget ${V1_DEPLOY_GAS_BUDGET}`).to.equal(true);
+
+      const [funder] = await ethers.getSigners();
+      const before = await ethers.provider.getBalance(funder.address);
+      const { sent } = await refundAll(ctx, funder.address as `0x${string}`);
+      expect(sent > 0n).to.equal(true);
+      expect(await ethers.provider.getBalance(c.account.address)).to.equal(0n);
+      expect((await ethers.provider.getBalance(funder.address)) - before).to.equal(sent);
+    });
+
+    it("keep mode leaves all 11 owner roles with the key and is not immutable", async () => {
+      const c = clients();
+      await fund(c.account.address);
+      const plan = buildDeployPlan({ bundle, chainId: 31337, deployer: c.account.address, startNonce: 0 });
+      const { ctx } = await context(bundle, plan, c);
+      await runSteps(ctx, buildSteps(plan, { ownership: "keep" }));
+      const result = await verifyDeployment(
+        c.publicClient as any,
+        bundle,
+        recordFromPlan(plan, { ownership: "keep", demoContent: false }),
+      );
+      expect(result.codeOk).to.equal(true);
+      expect(result.immutable).to.equal(false);
+      expect(result.owners).to.have.length(11);
+    });
+
+    it("resumes after a stop by what the chain says, and finishes", async () => {
+      const key = generatePrivateKey();
+      const c = clients(key);
+      await fund(c.account.address);
+      const plan = buildDeployPlan({ bundle, chainId: 31337, deployer: c.account.address, startNonce: 0 });
+      const steps = buildSteps(plan, { ownership: "renounce" });
+      const first = await context(bundle, plan, c);
+      let ran = 0;
+      first.ctx.isCancelled = () => ran >= 25;
+      await runSteps(first.ctx, steps, p => {
+        if (p.state === "done") ran++;
+      }).then(
+        () => expect.fail("should have stopped"),
+        e => expect((e as Error).message).to.equal(CANCELLED),
+      );
+
+      // A new tab: new clients, rebuilt plan, no stored progress.
+      const again = clients(key);
+      const plan2 = buildDeployPlan({ bundle, chainId: 31337, deployer: again.account.address, startNonce: 0 });
+      expect(plan2.proxies).to.deep.equal(plan.proxies);
+      const second = await context(bundle, plan2, again);
+      let skipped = 0;
+      await runSteps(second.ctx, buildSteps(plan2, { ownership: "renounce" }), p => {
+        if (p.state === "skipped") skipped++;
+      });
+      expect(skipped >= 25).to.equal(true);
+      const result = await verifyDeployment(
+        again.publicClient as any,
+        bundle,
+        recordFromPlan(plan2, { ownership: "renounce", demoContent: false }),
+      );
+      expect(result.immutable).to.equal(true);
+    });
+
+    it("reuses an EAS already on the chain", async () => {
+      const a = clients();
+      await fund(a.account.address);
+      const planA = buildDeployPlan({ bundle, chainId: 31337, deployer: a.account.address, startNonce: 0 });
+      // Only the EAS + registry creations.
+      const easOnly = buildSteps(planA, { ownership: "keep" }).filter(s =>
+        ["create:SchemaRegistry", "create:EAS"].includes(s.id),
+      );
+      await runSteps((await context(bundle, planA, a)).ctx, easOnly);
+
+      const b = clients();
+      await fund(b.account.address);
+      const planB = buildDeployPlan({
+        bundle,
+        chainId: 31337,
+        deployer: b.account.address,
+        startNonce: 0,
+        existingEas: { eas: planA.eas, schemaRegistry: planA.schemaRegistry },
+      });
+      expect(planB.deploysEas).to.equal(false);
+      await runSteps((await context(bundle, planB, b)).ctx, buildSteps(planB, { ownership: "renounce" }));
+      const result = await verifyDeployment(
+        b.publicClient as any,
+        bundle,
+        recordFromPlan(planB, { ownership: "renounce", demoContent: false }),
+      );
+      expect(result.problems).to.deep.equal([]);
+      expect(result.immutable).to.equal(true);
+    });
+
+    it("stops, unrecoverably, when the key's nonce was used by something else", async () => {
+      const c = clients();
+      await fund(c.account.address);
+      const plan = buildDeployPlan({ bundle, chainId: 31337, deployer: c.account.address, startNonce: 0 });
+      await c.walletClient.sendTransaction({ to: c.account.address, value: 0n });
+      const { ctx } = await context(bundle, plan, c);
+      const err = await runSteps(ctx, buildSteps(plan, { ownership: "renounce" })).then(
+        () => undefined,
+        e => e,
+      );
+      expect(err).to.be.instanceOf(DeployStopped);
+      expect((err as DeployStopped).unrecoverable).to.equal(true);
+      expect((err as DeployStopped).stepId).to.equal("create:SchemaRegistry");
+    });
+
+    it("verify refuses a record that names the wrong code", async () => {
+      const c = clients();
+      await fund(c.account.address);
+      const plan = buildDeployPlan({ bundle, chainId: 31337, deployer: c.account.address, startNonce: 0 });
+      await runSteps((await context(bundle, plan, c)).ctx, buildSteps(plan, { ownership: "renounce" }));
+      const record = recordFromPlan(plan, { ownership: "renounce", demoContent: false });
+      // Swap two views: both are real v1 code, but in the wrong slot.
+      const swapped = {
+        ...record,
+        contracts: { ...record.contracts, EFSRouter: record.contracts.EFSFileView, EFSFileView: record.contracts.EFSRouter },
+      };
+      const result = await verifyDeployment(c.publicClient as any, bundle, swapped);
+      expect(result.codeOk).to.equal(false);
+      expect(result.immutable).to.equal(false);
+    });
+  });
+});
