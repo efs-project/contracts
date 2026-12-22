@@ -13,6 +13,7 @@ export const schemaRegistryAbi = parseAbi([
 export const easAbi = parseAbi([
   "function getSchemaRegistry() view returns (address)",
   "function version() view returns (string)",
+  "function getAttestation(bytes32 uid) view returns ((bytes32 uid, bytes32 schema, uint64 time, uint64 expirationTime, uint64 revocationTime, bytes32 refUID, address recipient, address attester, bool revocable, bytes data))",
 ]);
 
 export const indexerAbi = parseAbi([
@@ -34,15 +35,20 @@ export const indexerAbi = parseAbi([
 
 export const edgeResolverAbi = parseAbi([
   "function initialize(bytes32 pinSchemaUID, bytes32 tagSchemaUID, address indexer_, address schemaRegistry_)",
+  "function PIN_SCHEMA_UID() view returns (bytes32)",
+  "function TAG_SCHEMA_UID() view returns (bytes32)",
+  "function indexer() view returns (address)",
+  "function schemaRegistry() view returns (address)",
 ]);
 
 export const mirrorResolverAbi = parseAbi([
   "function initialize(address indexer_, address owner_)",
   "function setTransportsAnchor(bytes32 uid)",
   "function transportsAnchorUID() view returns (bytes32)",
+  "function indexer() view returns (address)",
 ]);
 
-export const listResolverAbi = parseAbi(["function initialize()"]);
+export const listResolverAbi = parseAbi(["function initialize()", "function listSchemaUID() view returns (bytes32)"]);
 
 export const listEntryResolverAbi = parseAbi([
   "function initialize(bytes32 listSchemaUID)",
@@ -53,11 +59,15 @@ export const listEntryResolverAbi = parseAbi([
 export const aliasResolverAbi = parseAbi([
   "function initialize(bytes32 dataSchemaUID_, bytes32 anchorSchemaUID_)",
   "function redirectSchemaUID() view returns (bytes32)",
+  "function dataSchemaUID() view returns (bytes32)",
+  "function anchorSchemaUID() view returns (bytes32)",
 ]);
 
 export const whiteoutResolverAbi = parseAbi([
   "function initialize(address indexer_)",
   "function whiteoutSchemaUID() view returns (bytes32)",
+  "function indexer() view returns (address)",
+  "function anchorSchemaUID() view returns (bytes32)",
 ]);
 
 export const systemAccountAbi = parseAbi([
@@ -67,6 +77,7 @@ export const systemAccountAbi = parseAbi([
   "function sealModules()",
   "function bootstrapSealed() view returns (bool)",
   "function modulesSealed() view returns (bool)",
+  "function getAuthorizedModules() view returns (address[])",
 ]);
 
 /** OwnableUpgradeable (EFSIndexer, MirrorResolver, SystemAccount) and OZ v5 ProxyAdmin share these. */

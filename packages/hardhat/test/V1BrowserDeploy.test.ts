@@ -149,6 +149,7 @@ describe("V1 browser deploy (ADR-0072)", function () {
         recordFromPlan(plan, { ownership: "renounce", demoContent: false }),
       );
       expect(result.problems).to.deep.equal([]);
+      expect(result.easVerified).to.equal(true);
       expect(result.immutable).to.equal(true);
       expect(gas.used < V1_DEPLOY_GAS_BUDGET, `used ${gas.used} gas, budget ${V1_DEPLOY_GAS_BUDGET}`).to.equal(true);
 
@@ -253,6 +254,55 @@ describe("V1 browser deploy (ADR-0072)", function () {
       expect(err).to.be.instanceOf(DeployStopped);
       expect((err as DeployStopped).unrecoverable).to.equal(true);
       expect((err as DeployStopped).stepId).to.equal("create:SchemaRegistry");
+    });
+
+    it("stops before sealing when someone else wrote the root folder first", async () => {
+      const c = clients();
+      await fund(c.account.address);
+      const plan = buildDeployPlan({ bundle, chainId: 31337, deployer: c.account.address, startNonce: 0 });
+      const { ctx } = await context(bundle, plan, c);
+      const steps = buildSteps(plan, { ownership: "renounce" });
+      const upTo = steps.findIndex(s => s.id === "bootstrap");
+      await runSteps(ctx, steps.slice(0, upTo));
+
+      // The one-block window between registering ANCHOR and bootstrap: a stranger attests a root.
+      const [, stranger] = await ethers.getSigners();
+      const eas = await ethers.getContractAt(
+        "@ethereum-attestation-service/eas-contracts/contracts/IEAS.sol:IEAS",
+        plan.eas,
+        stranger,
+      );
+      await (
+        await eas.attest({
+          schema: plan.schemaUIDs.ANCHOR,
+          data: {
+            recipient: ethers.ZeroAddress,
+            expirationTime: 0,
+            revocable: false,
+            refUID: ethers.ZeroHash,
+            data: ethers.AbiCoder.defaultAbiCoder().encode(["string", "bytes32"], ["root", ethers.ZeroHash]),
+            value: 0,
+          },
+        })
+      ).wait();
+
+      const err = await runSteps(ctx, steps).then(
+        () => undefined,
+        e => e,
+      );
+      expect(err).to.be.instanceOf(DeployStopped);
+      expect((err as DeployStopped).stepId).to.equal("bootstrap");
+      expect((err as DeployStopped).unrecoverable).to.equal(true);
+      const sa = await ethers.getContractAt("SystemAccount", plan.proxies.SystemAccount);
+      expect(await sa.bootstrapSealed()).to.equal(false);
+
+      const result = await verifyDeployment(
+        c.publicClient as any,
+        bundle,
+        recordFromPlan(plan, { ownership: "renounce", demoContent: false }),
+      );
+      expect(result.codeOk).to.equal(false);
+      expect(result.problems.join(" ")).to.match(/not written by the system account|missing/);
     });
 
     it("verify refuses a record that names the wrong code", async () => {

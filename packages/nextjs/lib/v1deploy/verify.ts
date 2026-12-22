@@ -9,9 +9,21 @@
  * that matters is read back through its getter and compared to what the record implies.
  */
 import { type PublicClient, getAddress, parseAbi } from "viem";
-import { easAbi, indexerAbi, ownableAbi, schemaRegistryAbi, systemAccountAbi } from "./abis";
+import {
+  aliasResolverAbi,
+  easAbi,
+  edgeResolverAbi,
+  indexerAbi,
+  listEntryResolverAbi,
+  listResolverAbi,
+  mirrorResolverAbi,
+  ownableAbi,
+  schemaRegistryAbi,
+  systemAccountAbi,
+  whiteoutResolverAbi,
+} from "./abis";
 import { type V1DeployBundle, codeMatches } from "./bundle";
-import { ADMIN_SLOT, IMPLEMENTATION_SLOT, proxyAdminOf } from "./engine";
+import { ADMIN_SLOT, IMPLEMENTATION_SLOT, checkScaffolding, proxyAdminOf, slotAddress } from "./onchain";
 import type { Address, Hex } from "./plan";
 import type { RecordContract, V1DeploymentRecord } from "./record";
 import { type ResolverName, SCHEMAS, computeAllSchemaUIDs } from "./schemas";
@@ -44,18 +56,16 @@ const viewGetters = parseAbi([
 ]);
 
 export interface VerifyResult {
-  /** Every address runs the bundled code and is wired as the record says. */
+  /** Every EFS address runs the bundled code and is wired and bootstrapped as the record says. */
   codeOk: boolean;
-  /** codeOk, the system account is sealed, and every one of the 11 owners is the zero address. */
+  /** EAS and its schema registry run the code this bundle deploys. An EAS that was already on the
+   * chain usually doesn't (other compiler settings), and can't be proven from its code alone. */
+  easVerified: boolean;
+  /** codeOk and easVerified, the system account sealed with no modules, and all 11 owners zero. */
   immutable: boolean;
   problems: string[];
   /** Owner roles still held, by label. Empty when immutable. */
   owners: { label: string; owner: Address }[];
-}
-
-function slotAddress(word: Hex | undefined): Address {
-  if (!word || word === "0x") return ZERO;
-  return getAddress(`0x${word.slice(-40)}`);
 }
 
 export async function verifyDeployment(
@@ -79,13 +89,12 @@ export async function verifyDeployment(
   const chainId = await client.getChainId();
   if (chainId !== record.chainId) problems.push(`The RPC is chain ${chainId}, but the record is for chain ${record.chainId}.`);
 
-  // EAS: either bundled code we deployed, or an existing EAS bound to the recorded registry.
+  // EAS: bundled code we deployed, or an existing EAS bound to the recorded registry (unverified).
   const easCode = await client.getCode({ address: record.eas });
+  const registryCode = await client.getCode({ address: record.schemaRegistry });
   if (!easCode || easCode === "0x") problems.push(`No contract at EAS ${record.eas}.`);
-  else if (!codeMatches(bundle, "EAS", easCode)) {
-    const v = await call<string>(record.eas, "version", [], easAbi);
-    if (v === undefined) problems.push(`${record.eas} does not answer as EAS.`);
-  }
+  if (!registryCode || registryCode === "0x") problems.push(`No contract at the schema registry ${record.schemaRegistry}.`);
+  const easVerified = codeMatches(bundle, "EAS", easCode) && codeMatches(bundle, "SchemaRegistry", registryCode);
   const boundRegistry = await call<Address>(record.eas, "getSchemaRegistry", [], easAbi);
   if (boundRegistry && !same(boundRegistry, record.schemaRegistry)) {
     problems.push(`EAS uses registry ${boundRegistry}, not the recorded ${record.schemaRegistry}.`);
@@ -129,8 +138,41 @@ export async function verifyDeployment(
   };
   const uids = computeAllSchemaUIDs(resolverAddr);
   for (const s of SCHEMAS) {
-    const rec = await call<{ uid: Hex; resolver: Address }>(record.schemaRegistry, "getSchema", [uids[s.name]], schemaRegistryAbi);
-    if (rec && rec.uid !== uids[s.name]) problems.push(`The ${s.name} schema is not registered.`);
+    const rec = await call<{ uid: Hex; resolver: Address; revocable: boolean; schema: string }>(
+      record.schemaRegistry,
+      "getSchema",
+      [uids[s.name]],
+      schemaRegistryAbi,
+    );
+    if (!rec) continue;
+    if (rec.uid !== uids[s.name]) problems.push(`The ${s.name} schema is not registered.`);
+    else if (!same(rec.resolver, resolverAddr[s.resolver]) || rec.revocable !== s.revocable || rec.schema !== s.fieldString) {
+      problems.push(`The registry's ${s.name} schema record doesn't match v1's.`);
+    }
+  }
+
+  // What each resolver proxy was initialized with.
+  const resolverChecks: [Address, readonly unknown[], string, unknown][] = [
+    [c.EdgeResolver, edgeResolverAbi, "PIN_SCHEMA_UID", uids.PIN],
+    [c.EdgeResolver, edgeResolverAbi, "TAG_SCHEMA_UID", uids.TAG],
+    [c.EdgeResolver, edgeResolverAbi, "indexer", c.Indexer],
+    [c.EdgeResolver, edgeResolverAbi, "schemaRegistry", record.schemaRegistry],
+    [c.MirrorResolver, mirrorResolverAbi, "indexer", c.Indexer],
+    [c.ListResolver, listResolverAbi, "listSchemaUID", uids.LIST],
+    [c.ListEntryResolver, listEntryResolverAbi, "LIST_SCHEMA_UID", uids.LIST],
+    [c.ListEntryResolver, listEntryResolverAbi, "listEntrySchemaUID", uids.LIST_ENTRY],
+    [c.AliasResolver, aliasResolverAbi, "dataSchemaUID", uids.DATA],
+    [c.AliasResolver, aliasResolverAbi, "anchorSchemaUID", uids.ANCHOR],
+    [c.AliasResolver, aliasResolverAbi, "redirectSchemaUID", uids.REDIRECT],
+    [c.WhiteoutResolver, whiteoutResolverAbi, "indexer", c.Indexer],
+    [c.WhiteoutResolver, whiteoutResolverAbi, "anchorSchemaUID", uids.ANCHOR],
+    [c.WhiteoutResolver, whiteoutResolverAbi, "whiteoutSchemaUID", uids.WHITEOUT],
+  ];
+  for (const [address, abi, fn, want] of resolverChecks) {
+    const got = await call<string>(address, fn, [], abi);
+    if (got !== undefined && String(got).toLowerCase() !== String(want).toLowerCase()) {
+      problems.push(`${address}.${fn}() is ${got}, expected ${want}.`);
+    }
   }
 
   // Indexer wiring and its schema UIDs.
@@ -191,7 +233,28 @@ export async function verifyDeployment(
   }
   const sealed = await call<boolean>(c.SystemAccount, "bootstrapSealed", [], systemAccountAbi);
   const modulesSealed = await call<boolean>(c.SystemAccount, "modulesSealed", [], systemAccountAbi);
+  const modules = await call<Address[]>(c.SystemAccount, "getAuthorizedModules", [], systemAccountAbi);
+  if (modules && modules.length > 0) problems.push(`The system account authorizes modules ${modules.join(", ")}.`);
+
+  // The scaffolding the system lens shows must be the system account's own, and the mirror
+  // resolver must point at that /transports.
+  try {
+    const scaffold = await checkScaffolding(client, {
+      indexer: c.Indexer,
+      eas: record.eas,
+      systemAccount: c.SystemAccount,
+      anchorSchemaUID: uids.ANCHOR,
+    });
+    problems.push(...scaffold.problems);
+    const bound = await call<Hex>(c.MirrorResolver, "transportsAnchorUID", [], mirrorResolverAbi);
+    if (bound !== undefined && bound !== scaffold.transportsUID) {
+      problems.push(`MirrorResolver.transportsAnchorUID() is ${bound}, not the system account's /transports.`);
+    }
+  } catch {
+    problems.push("The bootstrap folders could not be read.");
+  }
 
   const codeOk = problems.length === 0;
-  return { codeOk, immutable: codeOk && owners.length === 0 && sealed === true && modulesSealed === true, problems, owners };
+  const immutable = codeOk && easVerified && owners.length === 0 && sealed === true && modulesSealed === true;
+  return { codeOk, easVerified, immutable, problems, owners };
 }

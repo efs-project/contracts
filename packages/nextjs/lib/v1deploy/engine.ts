@@ -24,7 +24,6 @@ import {
   type WalletClient,
   encodeFunctionData,
   getAddress,
-  getContractAddress,
 } from "viem";
 import {
   easAbi,
@@ -35,12 +34,12 @@ import {
   systemAccountAbi,
 } from "./abis";
 import { type V1DeployBundle, codeMatches } from "./bundle";
+import { ADMIN_SLOT, IMPLEMENTATION_SLOT, checkScaffolding, proxyAdminOf, slotAddress } from "./onchain";
 import { type Address, type DeployPlan, type Hex, ZERO_ADDRESS, ZERO_HASH } from "./plan";
 import { BOOTSTRAP_SCAFFOLDING, PROXIED, type ProxiedName, SCHEMAS } from "./schemas";
 
-/** ERC-1967 slots. */
-export const IMPLEMENTATION_SLOT = "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc" as const;
-export const ADMIN_SLOT = "0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103" as const;
+export { ADMIN_SLOT, IMPLEMENTATION_SLOT, proxyAdminOf };
+
 
 export type Ownership = "keep" | "renounce";
 
@@ -75,15 +74,6 @@ export class DeployStopped extends Error {
 
 export const CANCELLED = "__V1_DEPLOY_CANCELLED__";
 
-/** OZ v5 TransparentUpgradeableProxy creates its ProxyAdmin with `new` as its first creation (nonce 1). */
-export function proxyAdminOf(proxy: Address): Address {
-  return getContractAddress({ from: proxy, nonce: 1n });
-}
-
-function slotAddress(word: Hex | undefined): Address {
-  if (!word || word === "0x") return ZERO_ADDRESS;
-  return getAddress(`0x${word.slice(-40)}`);
-}
 
 async function waitForIdleNonce(ctx: EngineContext, stepId: string): Promise<number> {
   const address = ctx.walletClient.account.address;
@@ -220,24 +210,36 @@ function registerSteps(plan: DeployPlan): Step[] {
   });
 }
 
-async function systemTag(ctx: EngineContext, indexer: Address): Promise<Hex> {
-  const root = await read<Hex>(ctx, indexer, indexerAbi, "rootAnchorUID");
-  if (root === ZERO_HASH) return ZERO_HASH;
-  const tags = await read<Hex>(ctx, indexer, indexerAbi, "resolvePath", [root, "tags"]);
-  if (tags === ZERO_HASH) return ZERO_HASH;
-  return read<Hex>(ctx, indexer, indexerAbi, "resolvePath", [tags, "system"]);
-}
-
 function bootstrapSteps(plan: DeployPlan): Step[] {
   const { proxies: p, schemaUIDs: u } = plan;
   return [
     {
       id: "bootstrap",
       label: "Create the root, /tags and /transports folders as the system account",
+      // Not "do the folders exist": a foreign root could exist. bootstrap is idempotent over its own
+      // anchors and reverts PollutedAnchor on anyone else's, so it runs until the seal.
       async done(ctx) {
-        return (await systemTag(ctx, p.EFSIndexer)) !== ZERO_HASH;
+        return read<boolean>(ctx, p.SystemAccount, systemAccountAbi, "bootstrapSealed");
       },
       async run(ctx) {
+        const root = await read<Hex>(ctx, p.EFSIndexer, indexerAbi, "rootAnchorUID");
+        if (root !== ZERO_HASH) {
+          const { problems } = await checkScaffolding(ctx.publicClient, {
+            indexer: p.EFSIndexer,
+            eas: plan.eas,
+            systemAccount: p.SystemAccount,
+            anchorSchemaUID: u.ANCHOR,
+          });
+          const foreign = problems.filter(m => m.includes("was not written by the system account"));
+          if (foreign.length > 0) {
+            throw new DeployStopped(
+              "bootstrap",
+              `Someone else wrote EFS folders on this deploy before its bootstrap: ${foreign.join(" ")} ` +
+                "These addresses can't become a clean EFS. Refund and start a new deploy.",
+              true,
+            );
+          }
+        }
         await send(ctx, "bootstrap", {
           to: p.SystemAccount,
           data: encodeFunctionData({
@@ -259,9 +261,13 @@ function bootstrapSteps(plan: DeployPlan): Step[] {
         return (await read<Hex>(ctx, p.MirrorResolver, mirrorResolverAbi, "transportsAnchorUID")) !== ZERO_HASH;
       },
       async run(ctx) {
-        const root = await read<Hex>(ctx, p.EFSIndexer, indexerAbi, "rootAnchorUID");
-        const transports = await read<Hex>(ctx, p.EFSIndexer, indexerAbi, "resolvePath", [root, "transports"]);
-        if (transports === ZERO_HASH) throw new DeployStopped("transports", "/transports is missing after bootstrap.");
+        const { problems, transportsUID: transports } = await checkScaffolding(ctx.publicClient, {
+          indexer: p.EFSIndexer,
+          eas: plan.eas,
+          systemAccount: p.SystemAccount,
+          anchorSchemaUID: u.ANCHOR,
+        });
+        if (problems.length > 0) throw new DeployStopped("transports", problems.join(" "), true);
         await send(ctx, "transports", {
           to: p.MirrorResolver,
           data: encodeFunctionData({ abi: mirrorResolverAbi, functionName: "setTransportsAnchor", args: [transports] }),
@@ -273,7 +279,25 @@ function bootstrapSteps(plan: DeployPlan): Step[] {
 
 function sealSteps(plan: DeployPlan): Step[] {
   const sa = plan.proxies.SystemAccount;
-  return (["seal", "sealModules"] as const).map(fn => ({
+  const check: Step = {
+    id: "check-scaffolding",
+    label: "Check the system account wrote every bootstrap folder and holds no modules",
+    async done() {
+      return false;
+    },
+    async run(ctx) {
+      const { problems } = await checkScaffolding(ctx.publicClient, {
+        indexer: plan.proxies.EFSIndexer,
+        eas: plan.eas,
+        systemAccount: sa,
+        anchorSchemaUID: plan.schemaUIDs.ANCHOR,
+      });
+      const modules = await read<Address[]>(ctx, sa, systemAccountAbi, "getAuthorizedModules");
+      if (modules.length > 0) problems.push(`The system account authorizes modules ${modules.join(", ")}.`);
+      if (problems.length > 0) throw new DeployStopped("check-scaffolding", problems.join(" "), true);
+    },
+  };
+  const seals: Step[] = (["seal", "sealModules"] as const).map(fn => ({
     id: fn,
     label: fn === "seal" ? "Seal the system account's bootstrap" : "Seal the system account's module list",
     async done(ctx) {
@@ -283,6 +307,7 @@ function sealSteps(plan: DeployPlan): Step[] {
       await send(ctx, fn, { to: sa, data: encodeFunctionData({ abi: systemAccountAbi, functionName: fn }) });
     },
   }));
+  return [check, ...seals];
 }
 
 /** Every owner role in a v1 deploy: 3 Ownable contracts + one ProxyAdmin per proxy (8). */
@@ -356,6 +381,12 @@ function easCheckStep(plan: DeployPlan): Step {
       if (getAddress(registry) !== getAddress(plan.schemaRegistry)) {
         throw new DeployStopped("check-eas", `EAS ${plan.eas} uses registry ${registry}, not ${plan.schemaRegistry}.`);
       }
+      const regCode = await ctx.publicClient.getCode({ address: plan.schemaRegistry });
+      if (!regCode || regCode === "0x") {
+        throw new DeployStopped("check-eas", `There is no contract at the schema registry ${plan.schemaRegistry}.`);
+      }
+      // An EAS this bundle didn't build can't be proven from its code. The page asks the visitor to
+      // confirm it, and the verifier never gives such a deployment the immutable badge.
     },
   };
 }
