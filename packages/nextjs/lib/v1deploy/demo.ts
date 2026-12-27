@@ -7,10 +7,11 @@
  * besides the deploy's own, and every hash is reported to `onSent` for the record.
  */
 import { createFolder } from "../efs/createFolder";
+import { CHUNK_SIZE } from "../efs/sstore2";
 import { uploadOnchainFile } from "../efs/uploadOnchainFile";
 import type { EngineContext, Step } from "./engine";
 import type { DeployPlan, Hex } from "./plan";
-import { type Abi, type WalletClient, parseAbi, zeroAddress } from "viem";
+import { type Abi, type WalletClient, parseAbi, sha256, zeroAddress } from "viem";
 
 const indexerReads = parseAbi([
   "function rootAnchorUID() view returns (bytes32)",
@@ -35,22 +36,26 @@ export interface DemoFile {
   /** Text, or a same-origin path to fetch the bytes from. */
   text?: string;
   fetchPath?: string;
+  /** sha256 of the exact bytes, approved by the Content Lead. The deploy refuses any other bytes,
+   * and the history proof recognises the file's storage contract by it (provenance.ts). */
+  sha256: Hex;
 }
 
-const HOPE = `"Hope" is the thing with feathers -
-That perches in the soul -
-And sings the tune without the words -
-And never stops - at all -
+// The 1891 text (Poems, Second Series; public domain), as Project Gutenberg book 2679 gives it.
+const HOPE = `Hope is the thing with feathers
+That perches in the soul,
+And sings the tune without the words,
+And never stops at all,
 
-And sweetest - in the Gale - is heard -
-And sore must be the storm -
-That could abash the little Bird
-That kept so many warm -
+And sweetest in the gale is heard;
+And sore must be the storm
+That could abash the little bird
+That kept so many warm.
 
-I've heard it in the chillest land -
-And on the strangest Sea -
-Yet - never - in Extremity,
-It asked a crumb - of me.
+I've heard it in the chillest land,
+And on the strangest sea;
+Yet, never, in extremity,
+It asked a crumb of me.
 
 Emily Dickinson
 `;
@@ -61,17 +66,30 @@ export const DEMO_FILES: readonly DemoFile[] = [
     name: "hope-is-the-thing-with-feathers.txt",
     contentType: "text/plain; charset=utf-8",
     text: HOPE,
+    sha256: "0x4a1d9b5af30b4843d58b50a5e6818ae6f0fcaf3dc7182c629546a6a2da47af56",
   },
-  { folder: "images", name: "efs-logo.svg", contentType: "image/svg+xml", fetchPath: "/logo.svg" },
+  {
+    folder: "images",
+    name: "efs-logo.png",
+    contentType: "image/png",
+    // The Explorer header's logo, served by this site.
+    fetchPath: "/efs-logo.png",
+    sha256: "0xf50a3e1f804664b994f788b9a8e15f40e338a1c84d5eaa513d2c6e9a627de168",
+  },
 ];
 
-/** The inline (`data:`) limit. A larger file would deploy storage contracts the plan can't prove. */
-const DEMO_MAX_BYTES = 4096;
+/** The sha256 of every demo file, for the history proof. */
+export const DEMO_SHA256: ReadonlySet<string> = new Set(DEMO_FILES.map(f => f.sha256.toLowerCase()));
 
 async function bytesOf(f: DemoFile): Promise<Uint8Array> {
   const bytes = await readBytes(f);
-  if (bytes.length > DEMO_MAX_BYTES) {
-    throw new Error(`Demo file ${f.name} is ${bytes.length} bytes; demo files must fit inline (${DEMO_MAX_BYTES}).`);
+  if (sha256(bytes) !== f.sha256.toLowerCase()) {
+    throw new Error(`Demo file ${f.name} isn't the approved copy (its sha256 differs).`);
+  }
+  // A larger file than inline (`data:`) goes to one storage contract plus its manager, which the
+  // history proof recognises; more than one chunk it would not.
+  if (bytes.length > CHUNK_SIZE) {
+    throw new Error(`Demo file ${f.name} is ${bytes.length} bytes; a demo file must fit one storage chunk.`);
   }
   return bytes;
 }

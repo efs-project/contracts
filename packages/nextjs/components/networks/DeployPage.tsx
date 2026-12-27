@@ -10,7 +10,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { createPublicClient, formatUnits, getAddress, http, isAddress } from "viem";
-import { useAccount } from "wagmi";
+import { useAccount, usePublicClient } from "wagmi";
 import {
   refundSession,
   runSession,
@@ -156,7 +156,8 @@ export function DeployPage() {
 }
 
 function SetupForm({ onReady }: { onReady: (s: DeploySession) => void }) {
-  const { address: connected } = useAccount();
+  const { address: connected, chain: walletChain } = useAccount();
+  const walletClient = usePublicClient();
   const [rpcUrl, setRpcUrl] = useState("");
   const [name, setName] = useState("");
   const [symbol, setSymbol] = useState("ETH");
@@ -168,6 +169,9 @@ function SetupForm({ onReady }: { onReady: (s: DeploySession) => void }) {
   const [easConfirmed, setEasConfirmed] = useState(false);
   const [mainnet, setMainnet] = useState<{ chainId: number; name: string }>();
   const [mainnetOk, setMainnetOk] = useState(false);
+  // A contract wallet (a smart account) often doesn't exist at the same address on another chain.
+  const [contractWallet, setContractWallet] = useState<{ address: string; chainId: number; on: string }>();
+  const [contractWalletOk, setContractWalletOk] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
 
@@ -200,6 +204,25 @@ function SetupForm({ onReady }: { onReady: (s: DeploySession) => void }) {
           `This chain's blocks hold ${block.gasLimit.toLocaleString()} gas; the largest deploy step needs ${V1_DEPLOY_MAX_TX_GAS.toLocaleString()}.`,
         );
       }
+      // The connected wallet is a contract on its own chain but there is none at that address here:
+      // the refund would go to an address nobody may control on this chain. Say so before the key exists.
+      const to = getAddress(refundTo);
+      if (connected && to === getAddress(connected) && walletClient && walletChain && walletChain.id !== chainId) {
+        const [ownCode, targetCode] = await Promise.all([
+          walletClient.getCode({ address: to }).catch(() => undefined),
+          client.getCode({ address: to }),
+        ]);
+        const isContract = (c: string | undefined) => !!c && c !== "0x";
+        if (isContract(ownCode) && !isContract(targetCode)) {
+          if (!(contractWalletOk && contractWallet?.address === to && contractWallet.chainId === chainId)) {
+            setContractWallet({ address: to, chainId, on: walletChain.name });
+            setContractWalletOk(false);
+            return setError(
+              `${to} is a contract wallet on ${walletChain.name} but has no contract on chain ${chainId}. Enter an address you control on this chain, or confirm below.`,
+            );
+          }
+        }
+      }
       let existingEas: DeploySession["existingEas"];
       if (reuseEas) {
         if (!isAddress(easAddress)) return setError("Enter the chain's EAS address.");
@@ -230,7 +253,7 @@ function SetupForm({ onReady }: { onReady: (s: DeploySession) => void }) {
           blockExplorerUrl: explorer.trim() || undefined,
           existingEas,
           demoContent: demo,
-          refundTo: getAddress(refundTo),
+          refundTo: to,
         }),
       );
     } catch (e) {
@@ -280,6 +303,9 @@ function SetupForm({ onReady }: { onReady: (s: DeploySession) => void }) {
             placeholder="0x…"
             spellCheck={false}
           />
+          <span className="label-text-alt mt-1 opacity-70">
+            Use an address you control on this chain. It can&apos;t be changed once the key is made.
+          </span>
         </label>
       </div>
       <label className="label cursor-pointer justify-start gap-2">
@@ -333,6 +359,19 @@ function SetupForm({ onReady }: { onReady: (s: DeploySession) => void }) {
           />
           <span className="label-text text-sm">
             Deploy to {mainnet.name} with real funds. The contracts can never be changed or removed afterwards.
+          </span>
+        </label>
+      )}
+      {contractWallet && isAddress(refundTo) && getAddress(refundTo) === contractWallet.address && (
+        <label className="label cursor-pointer justify-start gap-2">
+          <input
+            type="checkbox"
+            className="checkbox checkbox-sm"
+            checked={contractWalletOk}
+            onChange={e => setContractWalletOk(e.target.checked)}
+          />
+          <span className="label-text text-sm">
+            I control {contractWallet.address} on chain {contractWallet.chainId} too, not only on {contractWallet.on}.
           </span>
         </label>
       )}

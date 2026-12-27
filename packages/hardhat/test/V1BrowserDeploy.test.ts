@@ -8,6 +8,7 @@
 import "./helpers/nextjsPaths";
 import { expect } from "chai";
 import * as fs from "fs";
+import * as path from "path";
 import { artifacts, ethers, network } from "hardhat";
 import {
   type AbiFunction,
@@ -15,7 +16,9 @@ import {
   createWalletClient,
   custom,
   defineChain,
+  getAddress,
   parseEther,
+  sha256,
   toFunctionSelector,
 } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
@@ -218,6 +221,21 @@ describe("V1 browser deploy (ADR-0072)", function () {
   });
 
   describe("copies the browser keeps", () => {
+    it("the demo files are the approved copies", () => {
+      // Approved by the Content Lead on 2026-12-27; a change needs their yes again.
+      expect(DEMO_FILES.map(f => [`/${f.folder}/${f.name}`, f.contentType, f.sha256])).to.deep.equal([
+        [
+          "/poems/hope-is-the-thing-with-feathers.txt",
+          "text/plain; charset=utf-8",
+          "0x4a1d9b5af30b4843d58b50a5e6818ae6f0fcaf3dc7182c629546a6a2da47af56",
+        ],
+        ["/images/efs-logo.png", "image/png", "0xf50a3e1f804664b994f788b9a8e15f40e338a1c84d5eaa513d2c6e9a627de168"],
+      ]);
+      expect(sha256(new TextEncoder().encode(DEMO_FILES[0].text!))).to.equal(DEMO_FILES[0].sha256);
+      const png = fs.readFileSync(path.join(__dirname, "../../nextjs/public/efs-logo.png"));
+      expect(sha256(new Uint8Array(png))).to.equal(DEMO_FILES[1].sha256);
+    });
+
     it("the committed code bundle is current", async () => {
       const fresh = serializeBundle(await buildV1DeployBundle());
       const committed = fs.readFileSync(V1_DEPLOY_BUNDLE_PATH, "utf8");
@@ -306,11 +324,18 @@ describe("V1 browser deploy (ADR-0072)", function () {
       const c = clients();
       await fund(c.account.address);
       const plan = buildDeployPlan({ bundle, chainId: 31337, deployer: c.account.address, startNonce: 0 });
-      const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8"/></svg>';
-      const files = [DEMO_FILES[0], { folder: "images", name: "square.svg", contentType: "image/svg+xml", text: svg }];
+      // The page fetches the logo from its own site; here it comes from the same file on disk.
+      const publicDir = path.join(__dirname, "../../nextjs/public");
+      const realFetch = globalThis.fetch;
+      globalThis.fetch = (async (url: string) =>
+        new Response(new Uint8Array(fs.readFileSync(path.join(publicDir, String(url))))) as any) as typeof fetch;
       const { ctx, gas, txs } = await context(bundle, plan, c);
-      const steps = buildSteps(plan, { ownership: "renounce", contentSteps: demoContentSteps(plan, files) });
-      await runSteps(ctx, steps);
+      const steps = buildSteps(plan, { ownership: "renounce", contentSteps: demoContentSteps(plan) });
+      try {
+        await runSteps(ctx, steps);
+      } finally {
+        globalThis.fetch = realFetch;
+      }
 
       const result = await verifyDeployment(
         c.publicClient as any,
@@ -321,13 +346,58 @@ describe("V1 browser deploy (ADR-0072)", function () {
       expect(result.immutable).to.equal(true);
       expect(gas.used < V1_DEPLOY_GAS_BUDGET + V1_DEMO_CONTENT_GAS_BUDGET, `used ${gas.used}`).to.equal(true);
 
-      // The router serves the poem through the deploy key's lens.
+      // The router serves both files, byte for byte, through the deploy key's lens.
       const router = await ethers.getContractAt("EFSRouter", plan.views.EFSRouter);
-      const [status] = await router.request(
-        ["poems", "hope-is-the-thing-with-feathers.txt"],
-        [{ key: "lenses", value: c.account.address }],
+      const served = async (folder: string, name: string) => {
+        const [status, body, headers] = await router.request(
+          [folder, name],
+          [{ key: "lenses", value: c.account.address }],
+        );
+        expect(status).to.equal(200n);
+        return { body: ethers.getBytes(body), headers: headers.map((h: any) => `${h.key}: ${h.value}`) };
+      };
+      const poem = await served("poems", "hope-is-the-thing-with-feathers.txt");
+      // Inline (`data:`) files come back as an external-body redirect carrying the data URI.
+      const redirect = poem.headers.find(h => h.includes("message/external-body"))!;
+      const b64 = /;base64,([A-Za-z0-9+/=]+)"/.exec(redirect)![1];
+      expect(Buffer.from(b64, "base64").toString("utf8")).to.equal(DEMO_FILES[0].text);
+      const logo = await served("images", "efs-logo.png");
+      expect(Buffer.from(logo.body).equals(fs.readFileSync(path.join(publicDir, "efs-logo.png")))).to.equal(true);
+      expect(logo.headers).to.include("Content-Type: image/png");
+
+      // The logo needed a storage chunk and its manager. The manager's runtime can't change its list.
+      const made: `0x${string}`[] = [];
+      for (const h of txs) {
+        const r = await c.publicClient.getTransactionReceipt({ hash: h });
+        if (r.contractAddress && !plan.creations.some(x => x.address === getAddress(r.contractAddress!))) {
+          made.push(getAddress(r.contractAddress));
+        }
+      }
+      expect(made.length).to.equal(2);
+      const managerCode = ethers.getBytes((await c.publicClient.getCode({ address: made[1] }))!);
+      const metadata =
+        managerCode.length - 2 - ((managerCode[managerCode.length - 2] << 8) | managerCode[managerCode.length - 1]);
+      const forbidden = new Set([0x55, 0xf0, 0xf1, 0xf2, 0xf4, 0xf5, 0xff]); // SSTORE, CREATE, calls, CREATE2, SELFDESTRUCT
+      for (let pc = 0; pc < metadata; pc++) {
+        const op = managerCode[pc];
+        expect(forbidden.has(op), `opcode 0x${op.toString(16)} at ${pc}`).to.equal(false);
+        if (op >= 0x60 && op <= 0x7f) pc += op - 0x5f;
+      }
+
+      // Control: a storage chunk with any other bytes is not a demo file, and the proof fails.
+      const other = await c.walletClient.sendTransaction({
+        account: c.account,
+        chain: c.walletClient.chain,
+        data: "0x6100038060" + "0a3d393df300" + "beef",
+      } as any);
+      await c.publicClient.waitForTransactionReceipt({ hash: other });
+      const tampered = await verifyDeployment(
+        c.publicClient as any,
+        bundle,
+        recordFromPlan(plan, { ownership: "renounce", demoContent: true, txs: [...txs, other] }),
       );
-      expect(status).to.equal(200n);
+      expect(tampered.proven).to.equal(false);
+      expect(tampered.provenanceProblems.join(" ")).to.contain("neither planned nor a demo file");
 
       // A second run writes nothing: every demo step is done by what the chain says.
       let ran = 0;

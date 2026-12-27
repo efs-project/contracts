@@ -13,18 +13,52 @@
  *    the planned nonce, creating the planned address;
  *  - one of the deploy's own calls, with exactly the calldata the plan gives, each at most once;
  *  - an attestation through EAS (`attest` / `multiAttest`), which is how demo content is written;
+ *  - with demo content, after every planned creation: a storage chunk holding exactly one demo
+ *    file (its sha256 is pinned in demo.ts; the init code only returns 0x00 plus those bytes), and
+ *    a chunk manager made from the fixed MockChunkedFile code over one such chunk. That contract
+ *    writes only its own chunk list, in its constructor, and its runtime code has no SSTORE, call,
+ *    create or self-destruct, so the list can never change;
  *  - a plain transfer with no data (the refund).
  * Anything else, or one missing entry, leaves the deployment unproven. So does reusing an EAS that
  * was already on the chain: its creation isn't in this key's history, so whatever its init code
  * wrote can't be ruled out, however well its runtime code matches.
  */
+import { MOCK_CHUNKED_FILE_ABI, MOCK_CHUNKED_FILE_BYTECODE } from "../efs/sstore2";
 import { indexerAbi, mirrorResolverAbi, ownableAbi, schemaRegistryAbi, systemAccountAbi } from "./abis";
 import type { V1DeployBundle } from "./bundle";
+import { DEMO_SHA256 } from "./demo";
 import { ownerRoles } from "./engine";
 import { type Address, type DeployPlan, type Hex, ZERO_ADDRESS, ZERO_HASH, buildDeployPlan } from "./plan";
 import type { V1DeploymentRecord } from "./record";
 import { BOOTSTRAP_SCAFFOLDING, SCHEMAS } from "./schemas";
-import { type PublicClient, encodeFunctionData, getAddress, getContractAddress, toFunctionSelector } from "viem";
+import {
+  type PublicClient,
+  encodeDeployData,
+  encodeFunctionData,
+  getAddress,
+  getContractAddress,
+  sha256,
+  toFunctionSelector,
+} from "viem";
+
+/** The SSTORE2 chunk init code uploadOnchainFile sends: PUSH2 size, copy 0x00 + data, return it. */
+const CHUNK_INIT = /^0x61([0-9a-f]{4})80600a3d393df300([0-9a-f]*)$/;
+
+/** A demo file's storage chunk: the bytes it holds, if the init code is exactly that. */
+function demoChunk(input: Hex): boolean {
+  const m = CHUNK_INIT.exec(input.toLowerCase());
+  if (!m || m[2].length % 2 !== 0) return false;
+  if (parseInt(m[1], 16) !== m[2].length / 2 + 1) return false;
+  return DEMO_SHA256.has(sha256(`0x${m[2]}`));
+}
+
+function chunkManagerFor(chunk: Address): Hex {
+  return encodeDeployData({
+    abi: MOCK_CHUNKED_FILE_ABI,
+    bytecode: MOCK_CHUNKED_FILE_BYTECODE as Hex,
+    args: [[chunk]],
+  }).toLowerCase() as Hex;
+}
 
 const EAS_WRITE_SELECTORS = new Set([
   toFunctionSelector(
@@ -151,6 +185,8 @@ export async function checkProvenance(
   }
   const calls = allowedCalls(plan, transportsUID);
   let creation = 0;
+  // Demo storage chunks this key made, each usable by one manager.
+  const chunks = new Set<string>();
   for (let i = 0; i < txs.length && problems.length === 0; i++) {
     const tx = await client.getTransaction({ hash: txs[i] }).catch(() => undefined);
     if (!tx) {
@@ -159,6 +195,23 @@ export async function checkProvenance(
     }
     if (getAddress(tx.from) !== getAddress(record.deployer) || tx.nonce !== i) {
       problems.push(`Transaction ${i} (${txs[i]}) isn't the deploy key's transaction at nonce ${i}.`);
+      break;
+    }
+    if (!tx.to && creation === plan.creations.length && record.demoContent) {
+      const input = tx.input.toLowerCase() as Hex;
+      const receipt = await client.getTransactionReceipt({ hash: txs[i] });
+      const made =
+        receipt.status === "success" && receipt.contractAddress ? getAddress(receipt.contractAddress) : undefined;
+      if (demoChunk(input)) {
+        if (made) chunks.add(made);
+        continue;
+      }
+      const chunk = [...chunks].find(c => chunkManagerFor(c as Address) === input);
+      if (chunk) {
+        chunks.delete(chunk);
+        continue;
+      }
+      problems.push(`Transaction ${i} creates a contract that is neither planned nor a demo file's storage.`);
       break;
     }
     if (!tx.to) {
