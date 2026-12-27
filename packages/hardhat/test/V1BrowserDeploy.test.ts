@@ -259,6 +259,42 @@ describe("V1 browser deploy (ADR-0072)", function () {
       expect(listSessions()[0].refundedAt).to.equal(undefined);
     });
 
+    it("fills the refund field once per connected wallet, so it can be cleared", async () => {
+      const { refundFieldFor } = await import("../../nextjs/lib/v1deploy/session");
+      const [a, b, typed] = ["0xaaaa", "0xbbbb", "0xcccc"];
+      expect(refundFieldFor("", undefined, a)).to.equal(a); // first connect fills it
+      expect(refundFieldFor("", a, a)).to.equal(""); // cleared by the person: stays clear
+      expect(refundFieldFor(typed, a, a)).to.equal(typed); // typed: kept
+      expect(refundFieldFor(a, a, b)).to.equal(b); // still the old wallet's: follows the new one
+      expect(refundFieldFor(typed, a, b)).to.equal(typed); // typed: a new wallet doesn't overwrite it
+      expect(refundFieldFor("", a, b)).to.equal(b);
+      expect(refundFieldFor(typed, a, undefined)).to.equal(typed); // disconnect changes nothing
+    });
+
+    it("replaces the network the person agreed to until a save succeeds", async () => {
+      const { newSession, listSessions, maySaveOver, savedNetwork } = await import("../../nextjs/lib/v1deploy/session");
+      const [, previous, stranger] = await ethers.getSigners();
+      const s = newSession({
+        chainId: 777001,
+        rpcUrl: "http://unused.invalid",
+        name: "x",
+        currencySymbol: "ETH",
+        demoContent: false,
+        replaceDeployer: previous.address as `0x${string}`,
+      });
+      expect(maySaveOver(s, undefined)).to.equal(true);
+      expect(maySaveOver(s, s.address.toLowerCase())).to.equal(true);
+      // A first save that failed or never ran: the agreed one may still be replaced, a later save too.
+      expect(maySaveOver(s, previous.address)).to.equal(true);
+      expect(maySaveOver(s, previous.address)).to.equal(true);
+      expect(maySaveOver(s, stranger.address)).to.equal(false);
+      // Once this key's network is saved, the agreement is used up, in storage too.
+      savedNetwork(s);
+      expect(maySaveOver(s, previous.address)).to.equal(false);
+      expect(listSessions()[0].replaceDeployer).to.equal(undefined);
+      expect(maySaveOver(s, s.address)).to.equal(true);
+    });
+
     it("is kept a day, so money that arrives late is found and refunded", async () => {
       const { newSession, listSessions, REFUND_KEEP_SECONDS } = await import("../../nextjs/lib/v1deploy/session");
       const { settleSession } = await import("../../nextjs/lib/v1deploy/browser");
@@ -280,9 +316,9 @@ describe("V1 browser deploy (ADR-0072)", function () {
       const { saveSession } = await import("../../nextjs/lib/v1deploy/session");
       saveSession(s);
 
-      // Deep enough, but within the day: kept.
+      // Deep enough, but within the day: kept (the page then looks every few minutes).
       await mine(5);
-      expect(await settleSession(stored()!, reader as any)).to.equal("settling");
+      expect(await settleSession(stored()!, reader as any)).to.equal("kept");
       expect(stored()).to.not.equal(undefined);
 
       // A second transfer lands: the key is unmarked and can be refunded.
@@ -300,11 +336,12 @@ describe("V1 browser deploy (ADR-0072)", function () {
       const again = stored()!;
       again.refundedAt = back.block!.toString();
       saveSession(again);
-      await mine(5);
       expect(await settleSession(stored()!, reader as any)).to.equal("settling");
+      await mine(5);
+      expect(await settleSession(stored()!, reader as any)).to.equal("kept");
       await network.provider.send("evm_increaseTime", [Number(REFUND_KEEP_SECONDS) - 120]);
       await mine(1);
-      expect(await settleSession(stored()!, reader as any)).to.equal("settling");
+      expect(await settleSession(stored()!, reader as any)).to.equal("kept");
       await network.provider.send("evm_increaseTime", [240]);
       await mine(1);
       expect(await settleSession(stored()!, reader as any)).to.equal("deleted");
@@ -537,6 +574,47 @@ describe("V1 browser deploy (ADR-0072)", function () {
       }
     });
 
+    it("with less than a transfer's fee, answers nothing to send before any estimate", async () => {
+      const c = clients();
+      const plan = buildDeployPlan({ bundle, chainId: 31337, deployer: c.account.address, startNonce: 0 });
+      const { ctx } = await context(bundle, plan, c);
+      const asked: string[] = [];
+      ctx.publicClient = {
+        ...c.publicClient,
+        estimateGas: async (a: any) => (asked.push("estimateGas"), c.publicClient.estimateGas(a)),
+        getCode: async (a: any) => (asked.push("getCode"), c.publicClient.getCode(a)),
+      } as any;
+      const [funder] = await ethers.getSigners();
+      await (await funder.sendTransaction({ to: c.account.address, value: 1000n })).wait();
+      const mock = await artifacts.readArtifact("MockOpGasPriceOracle");
+      await network.provider.send("hardhat_setCode", [OP_GAS_PRICE_ORACLE, mock.deployedBytecode]);
+      try {
+        const dust = await refundAll(ctx, funder.address as `0x${string}`);
+        expect(dust).to.deep.equal({ sent: 0n, left: 1000n, allowedLeft: 0n });
+        expect(asked).to.deep.equal([]);
+        // The control: with enough on the key the same client is asked, and the refund goes out.
+        await fund(c.account.address, "1");
+        const back = await refundAll(ctx, funder.address as `0x${string}`);
+        expect(back.sent > 0n).to.equal(true);
+        expect(asked).to.include("estimateGas");
+      } finally {
+        await network.provider.send("hardhat_setCode", [OP_GAS_PRICE_ORACLE, "0x"]);
+      }
+    });
+
+    it("proves the deployer lens before the refund and again with the refund listed", async () => {
+      const d = await fullDeploy(bundle);
+      const before = await verifyDeployment(d.c.publicClient as any, bundle, d.record);
+      expect(before.defaultLenses).to.deep.equal([d.plan.deployer]);
+      const [funder] = await ethers.getSigners();
+      await refundAll(d.ctx, funder.address as `0x${string}`);
+      const after = await verifyDeployment(d.c.publicClient as any, bundle, { ...d.record, txs: [...d.txs] });
+      expect(after.defaultLenses).to.deep.equal([d.plan.deployer]);
+      // The record saved before the refund no longer holds once the refund is sent.
+      const stale = await verifyDeployment(d.c.publicClient as any, bundle, { ...d.record, txs: d.txs.slice(0, -1) });
+      expect(stale.defaultLenses).to.deep.equal([]);
+    });
+
     it("keep mode leaves all 11 owner roles with the key and is not immutable", async () => {
       const c = clients();
       await fund(c.account.address);
@@ -723,6 +801,56 @@ describe("V1 browser deploy (ADR-0072)", function () {
       const result = await verifyDeployment(d.c.publicClient as any, bundle, { ...d.record, txs: [...d.txs, hash] });
       expect(result.proven).to.equal(false);
       expect(result.provenanceProblems.join(" ")).to.match(/a call the deploy doesn't make/);
+    });
+
+    it("an EAS attestation breaks the proof of a record without demo content", async () => {
+      const d = await fullDeploy(bundle);
+      // A plain schema someone else registered; the key attests to it.
+      const [funder] = await ethers.getSigners();
+      const registry = await ethers.getContractAt("SchemaRegistry", d.plan.schemaRegistry, funder);
+      await (await registry.register("bool note", ethers.ZeroAddress, true)).wait();
+      const schema = ethers.solidityPackedKeccak256(
+        ["string", "address", "bool"],
+        ["bool note", ethers.ZeroAddress, true],
+      );
+      const eas = await ethers.getContractAt("EAS", d.plan.eas);
+      const data = eas.interface.encodeFunctionData("attest", [
+        {
+          schema,
+          data: {
+            recipient: ethers.ZeroAddress,
+            expirationTime: 0n,
+            revocable: true,
+            refUID: `0x${"00".repeat(32)}`,
+            data: "0x",
+            value: 0n,
+          },
+        },
+      ]) as `0x${string}`;
+      const hash = await d.c.walletClient.sendTransaction({ to: d.plan.eas, value: 0n, data });
+      const txs = [...d.txs, hash];
+      const plain = await verifyDeployment(d.c.publicClient as any, bundle, { ...d.record, txs });
+      expect(plain.proven).to.equal(false);
+      expect(plain.provenanceProblems.join(" ")).to.match(/a call the deploy doesn't make/);
+      // The control: the same history, recorded as having demo content, is proven.
+      const demo = await verifyDeployment(d.c.publicClient as any, bundle, { ...d.record, demoContent: true, txs });
+      expect(demo.proven).to.equal(true);
+    });
+
+    it("a listed transaction that isn't mined breaks the proof", async () => {
+      const d = await fullDeploy(bundle);
+      const last = d.txs[d.txs.length - 1];
+      const pendingLast = {
+        ...d.c.publicClient,
+        getTransaction: async (a: any) => {
+          const tx = await d.c.publicClient.getTransaction(a);
+          return a.hash === last ? { ...tx, blockNumber: null, blockHash: null } : tx;
+        },
+      };
+      const result = await verifyDeployment(pendingLast as any, bundle, d.record);
+      expect(result.proven).to.equal(false);
+      expect(result.provenanceProblems.join(" ")).to.match(/isn't mined/);
+      expect((await verifyDeployment(d.c.publicClient as any, bundle, d.record)).proven).to.equal(true);
     });
 
     it("an owner-set sorts anchor fails the code check", async () => {

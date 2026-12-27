@@ -173,15 +173,15 @@ export function markRefunded(s: DeploySession, block: bigint, result: { left: bi
 }
 
 /**
- * Delete a refunded key once its refund is REFUND_SETTLE_BLOCKS deep and the balance still reads 0
- * (or no more than the data-fee remainder the refund was allowed to leave).
- * Returns "deleted", "settling" (not deep enough yet), or "funded" (money arrived since: the key
- * is unmarked and offered for refund again).
+ * Delete a refunded key once its refund is REFUND_SETTLE_BLOCKS deep, a day of chain time has
+ * passed since it, and the balance still reads no more than the refund's actual remainder.
+ * Returns "deleted", "settling" (not deep enough yet), "kept" (deep enough, within the day), or
+ * "funded" (money arrived since: the key is unmarked and offered for refund again).
  */
 export async function settleSession(
   s: DeploySession,
   client: PublicClient = createPublicClient({ chain: sessionChain(s), transport: http(s.rpcUrl, { timeout: 20_000 }) }),
-): Promise<"deleted" | "settling" | "funded"> {
+): Promise<"deleted" | "settling" | "kept" | "funded"> {
   if (s.refundedAt === undefined) return "funded";
   // A later poll in this same tab can unmark the live session while this one awaits RPC.
   // The lock must compare the copy we started with, including its original refund block.
@@ -206,7 +206,8 @@ export async function settleSession(
     client.getBlock({ blockNumber: refundBlockNumber }),
     client.getBlock({ blockNumber: head }),
   ]);
-  if (headBlock.timestamp < refundBlock.timestamp + REFUND_KEEP_SECONDS) return "settling";
+  // Deep enough, but within the day: nothing can change soon, so a caller may look less often.
+  if (headBlock.timestamp < refundBlock.timestamp + REFUND_KEEP_SECONDS) return "kept";
   // Another tab may have reopened the key since this read began; delete only the copy we checked.
   return withKeyLock(snapshot, async () => {
     destroySession(s.address);

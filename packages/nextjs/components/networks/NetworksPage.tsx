@@ -35,7 +35,7 @@ function StatusBadge({ check }: { check?: Check }) {
   if (!check || check.state === "checking") return <span className="badge badge-ghost">Checking…</span>;
   if (check.state === "error") return <span className="badge badge-warning">Check failed</span>;
   const r = check.result;
-  if (r.immutable) return <span className="badge badge-success">EFS v1 · immutable</span>;
+  if (r.immutable) return <span className="badge badge-success">EFS v1 · contracts immutable</span>;
   if (!r.codeOk) return <span className="badge badge-error">Not EFS v1</span>;
   if (r.owners.length > 0) return <span className="badge badge-info">EFS v1 · has owners</span>;
   if (!r.easVerified) return <span className="badge badge-info">EFS v1 · EAS not checked</span>;
@@ -52,7 +52,7 @@ function hostOf(url: string): string {
 
 /** One sentence on how far a deployment can be trusted not to change. */
 function summary(r: VerifyResult): string {
-  if (r.immutable) return "Nobody can change it.";
+  if (r.immutable) return "Nobody can change its contracts.";
   if (r.owners.length > 0) return `${r.owners.length} owner role(s) can still change it.`;
   if (!r.easVerified) return "Its EAS isn't one this app deploys, so it can't be checked here.";
   return "Its deploy history isn't fully proven, so hidden settings can't be ruled out.";
@@ -323,7 +323,7 @@ function AddNetworkForm() {
             {pending.network.lenses.length > 0 && (
               <p className="opacity-70 mt-1">
                 Its deploy key <code className="break-all">{pending.network.record.deployer}</code> becomes a default
-                lens on this network.
+                lens on this network: you&apos;ll see the files it published.
               </p>
             )}
           </div>

@@ -9,7 +9,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
-import { createPublicClient, formatUnits, getAddress, http, isAddress } from "viem";
+import { type PublicClient, createPublicClient, formatUnits, getAddress, http, isAddress } from "viem";
 import { useAccount, usePublicClient } from "wagmi";
 import {
   refundSession,
@@ -36,7 +36,10 @@ import {
   destroySession,
   isCurrentSession,
   listSessions,
+  maySaveOver,
   newSession,
+  refundFieldFor,
+  savedNetwork,
 } from "~~/lib/v1deploy/session";
 import { type VerifyResult, verifyDeployment } from "~~/lib/v1deploy/verify";
 import {
@@ -46,6 +49,15 @@ import {
   upsertCustomNetwork,
   validateRpcUrl,
 } from "~~/utils/efs/customNetworks";
+
+/** How often a refunded key that is deep enough is looked at, until its day is up. */
+const KEPT_KEY_POLL_MS = 180_000;
+
+/** The network's root; when the deployer isn't a default lens there, the link names it, so the
+ * demo files show. This link only: nothing is stored. */
+function openHref(chainId: number, deployer: string, readback?: VerifyResult): string {
+  return readback && readback.defaultLenses.length === 0 ? `/#${chainId}/?lenses=${deployer}` : `/#${chainId}/`;
+}
 
 type Phase =
   | { kind: "setup" }
@@ -197,9 +209,14 @@ function SetupForm({ onReady }: { onReady: (s: DeploySession) => void }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
 
+  // Filled once per connected wallet, so the person can clear it and type another address.
+  const filledFor = useRef<string>();
   useEffect(() => {
-    if (connected && !refundTo) setRefundTo(connected);
-  }, [connected, refundTo]);
+    // The updater runs later, so it gets the last-filled wallet as it was now.
+    const last = filledFor.current;
+    setRefundTo(field => refundFieldFor(field, last, connected));
+    if (connected) filledFor.current = connected;
+  }, [connected]);
 
   const start = async () => {
     setError(undefined);
@@ -447,8 +464,10 @@ function Run({
     void hasExtraDataFee(client).then(setExtraFee);
   }, [client]);
 
-  // Balance and gas price, every 5 s while funding.
+  // Balance and gas price, every 5 s while funding or stopped; nothing else needs them.
+  const polling = phase.kind === "fund" || phase.kind === "stopped";
   useEffect(() => {
+    if (!polling) return;
     let live = true;
     const tick = async () => {
       try {
@@ -467,7 +486,7 @@ function Run({
       live = false;
       clearInterval(id);
     };
-  }, [client, session.address]);
+  }, [client, session.address, polling]);
 
   const quote = gasPrice !== undefined ? fundingQuote(gasPrice, session.demoContent) : undefined;
   const minimum =
@@ -489,14 +508,9 @@ function Run({
     [],
   );
   const saveNetwork = useCallback(
-    (record: V1DeploymentRecord, initial = false) => {
+    (record: V1DeploymentRecord) => {
       try {
-        const saved = customNetworkFor(session.chainId);
-        if (
-          saved &&
-          saved.record.deployer !== session.address &&
-          !(initial && saved.record.deployer === session.replaceDeployer)
-        ) {
+        if (!maySaveOver(session, customNetworkFor(session.chainId)?.record.deployer)) {
           throw new Error("Another deployment is saved for this chain");
         }
         upsertCustomNetwork({
@@ -508,6 +522,7 @@ function Run({
           record,
           lenses: [],
         });
+        savedNetwork(session);
         setSaveError(undefined);
       } catch (e) {
         setSaveError(`Couldn't save the network in this browser (${short(e)}). Download the deployment to keep it.`);
@@ -567,7 +582,7 @@ function Run({
           onProgress: p => setProgress(prev => ({ ...prev, [p.stepId]: p.state })),
         }),
       );
-      saveNetwork(record, true);
+      saveNetwork(record);
       setPhase({ kind: "done", session, record });
       await refund(record);
     } catch (e) {
@@ -599,30 +614,36 @@ function Run({
       .then(r => {
         if (!live) return;
         setReadback(r);
-        if (refundedNow) updateDeploymentLenses(session.rpcUrl, doneRecord, r.defaultLenses);
+        // The Explorer checks the key's nonces each time it opens the network, so the lens needn't
+        // wait for the refund; the refund's save clears it and this readback grants it again.
+        updateDeploymentLenses(session.rpcUrl, doneRecord, r.defaultLenses);
       })
       .catch(e => live && setReadbackError(short(e)));
     return () => {
       live = false;
     };
-  }, [client, bundle, doneRecord, busy, refundedNow, session]);
+  }, [client, bundle, doneRecord, busy, session]);
 
   // Delete the refunded key a day after its refund, once that is a few blocks deep (session.ts).
+  // Every 5 s until the refund is deep enough, then every few minutes: a tab left open for the day
+  // mustn't get its person blocked by a free RPC.
   useEffect(() => {
     if (!refundedNow || keyGone || keyFunded) return;
     let live = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const tick = async () => {
-      const state = await settleSession(session).catch(() => "settling" as const);
-      if (live && state === "deleted") setKeyGone(true);
-      if (live && state === "funded") setKeyFunded(true);
+      const state = await settleSession(session, client as PublicClient).catch(() => "settling" as const);
+      if (!live) return;
+      if (state === "deleted") return setKeyGone(true);
+      if (state === "funded") return setKeyFunded(true);
+      timer = setTimeout(tick, state === "kept" ? KEPT_KEY_POLL_MS : 5000);
     };
     void tick();
-    const id = setInterval(tick, 5000);
     return () => {
       live = false;
-      clearInterval(id);
+      clearTimeout(timer);
     };
-  }, [refundedNow, keyGone, keyFunded, session]);
+  }, [refundedNow, keyGone, keyFunded, session, client]);
 
   if (phase.kind === "done") {
     const json = JSON.stringify(phase.record, null, 2);
@@ -634,7 +655,7 @@ function Run({
         <div className="alert alert-success text-sm">
           EFS v1 is on {session.name}
           {readback?.immutable
-            ? ", and nobody can change it."
+            ? ", and nobody can change its contracts."
             : session.existingEas && ownersChecked && readback?.owners.length === 0
               ? ". Its contracts have no owners; the EAS it uses was already there, so this app can't vouch for it."
               : "."}
@@ -669,7 +690,7 @@ function Run({
         )}
         <div className="flex flex-wrap gap-2">
           {!saveError && !busy && (readback || readbackError) && (
-            <a className="btn btn-sm btn-primary" href={`/#${session.chainId}/`}>
+            <a className="btn btn-sm btn-primary" href={openHref(session.chainId, phase.record.deployer, readback)}>
               Open it
             </a>
           )}

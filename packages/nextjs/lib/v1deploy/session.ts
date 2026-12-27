@@ -95,3 +95,31 @@ export function listSessions(): DeploySession[] {
 export function destroySession(address: `0x${string}`): void {
   window.localStorage.removeItem(PREFIX + address.toLowerCase());
 }
+
+/**
+ * The refund field's next value when the connected wallet is `connected`: filled once per wallet.
+ * A field the person cleared or typed stays as it is; one still holding the last wallet's address
+ * follows a newly connected wallet.
+ */
+export function refundFieldFor(field: string, lastFilled: string | undefined, connected: string | undefined): string {
+  if (!connected || connected === lastFilled) return field;
+  return !field || field === lastFilled ? connected : field;
+}
+
+/**
+ * May this key's deployment be saved over the network stored for its chain? Its own, yes; another
+ * only if it is the one the person agreed to replace when making the key (`replaceDeployer`),
+ * which holds until a save succeeds (`savedNetwork`).
+ */
+export function maySaveOver(s: DeploySession, storedDeployer: string | undefined): boolean {
+  if (!storedDeployer) return true;
+  const stored = storedDeployer.toLowerCase();
+  return stored === s.address.toLowerCase() || stored === s.replaceDeployer?.toLowerCase();
+}
+
+/** The agreement to replace is used up once this key's network is saved. */
+export function savedNetwork(s: DeploySession): void {
+  if (s.replaceDeployer === undefined) return;
+  s.replaceDeployer = undefined;
+  saveSession(s);
+}

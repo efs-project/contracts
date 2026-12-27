@@ -492,6 +492,13 @@ export async function refundAll(
   const balance = await ctx.publicClient.getBalance({ address: account.address });
   const left = () => ctx.publicClient.getBalance({ address: account.address });
   if (balance === 0n) return { sent: 0n, left: 0n, allowedLeft: 0n };
+  const gasPrice = await ctx.publicClient.getGasPrice();
+  const price = gasPrice * 2n;
+  // Less than a transfer's fee at this moment's price: nothing to send now. The key is kept (the
+  // price may fall); only the person can choose to forget it. Answered before any estimate, which
+  // some nodes refuse outright for a sender this poor.
+  const nothingToSend = { sent: 0n, left: balance, allowedLeft: 0n };
+  if (balance <= 21_000n * price) return nothingToSend;
   // A plain transfer to an address with no code costs exactly 21000 on most chains, and an exact
   // limit leaves no unused-gas dust (some nodes estimate 21001). Where the node asks for more
   // (Arbitrum adds its L1 cost as gas; a contract recipient runs code), the estimate is used, and
@@ -499,9 +506,8 @@ export async function refundAll(
   const targetCode = await ctx.publicClient.getCode({ address: to });
   const estimate = await ctx.publicClient.estimateGas({ account, to, value: 1n });
   const codeless = !targetCode || targetCode === "0x";
-  const gas = codeless && estimate <= 21_100n ? 21_000n : estimate;
-  const gasPrice = await ctx.publicClient.getGasPrice();
-  const price = gasPrice * 2n;
+  const gas = (codeless && estimate <= 21_100n) || estimate < 21_000n ? 21_000n : estimate;
+  if (balance <= gas * price) return nothingToSend;
   const fees = (await supports1559(ctx)) ? { maxFeePerGas: price, maxPriorityFeePerGas: price } : { gasPrice: price };
   let keepBacks = [0n, balance / 50n];
   let reserves = [0n, 0n];
@@ -524,8 +530,6 @@ export async function refundAll(
   }
   for (const [i, keepBack] of keepBacks.entries()) {
     const value = balance - gas * price - keepBack;
-    // Less than a transfer's fee at this moment's price: nothing to send now. The key is kept (the
-    // price may fall); only the person can choose to forget it.
     if (value <= 0n) return { sent: 0n, left: await left(), allowedLeft: 0n };
     let hash: Hex;
     try {

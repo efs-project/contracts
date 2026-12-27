@@ -12,7 +12,8 @@
  *  - a creation whose input is exactly the bundled creation code plus the planned arguments, at
  *    the planned nonce, creating the planned address;
  *  - one of the deploy's own calls with the planned calldata, including retries;
- *  - an attestation through EAS (`attest` / `multiAttest`), which is how demo content is written;
+ *  - with demo content, an attestation through EAS (`attest` / `multiAttest`), which is how the
+ *    demo files are written (not decoded: what the deployer publishes is theirs, as with any lens);
  *  - with demo content, after every planned creation: a storage chunk holding exactly one demo
  *    file (its sha256 is pinned in demo.ts; the init code only returns 0x00 plus those bytes), and
  *    a chunk manager made from the fixed MockChunkedFile code over one such chunk. That contract
@@ -193,6 +194,11 @@ export async function checkProvenance(
       problems.push(`Transaction ${txs[i]} can't be found.`);
       break;
     }
+    // A pending or dropped transaction an RPC still remembers proves nothing.
+    if (tx.blockNumber == null || tx.blockHash == null) {
+      problems.push(`Transaction ${i} (${txs[i]}) isn't mined.`);
+      break;
+    }
     if (getAddress(tx.from) !== getAddress(record.deployer) || tx.nonce !== i) {
       problems.push(`Transaction ${i} (${txs[i]}) isn't the deploy key's transaction at nonce ${i}.`);
       break;
@@ -234,7 +240,14 @@ export async function checkProvenance(
     const key = `${getAddress(tx.to)}:${tx.input.toLowerCase()}`;
     // One of the deploy's own calls. Repeating one (a retry after a revert) is harmless.
     if (calls.has(key)) continue;
-    if (getAddress(tx.to) === getAddress(plan.eas) && EAS_WRITE_SELECTORS.has(tx.input.slice(0, 10) as Hex)) continue;
+    // The demo files are written through EAS. Their content is the deployer's, like anyone's
+    // published files: it is not decoded here, and "immutable" speaks only of the contracts.
+    if (
+      record.demoContent &&
+      getAddress(tx.to) === getAddress(plan.eas) &&
+      EAS_WRITE_SELECTORS.has(tx.input.slice(0, 10) as Hex)
+    )
+      continue;
     problems.push(`Transaction ${i} (${txs[i]}) is a call the deploy doesn't make.`);
     break;
   }

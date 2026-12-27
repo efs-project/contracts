@@ -82,6 +82,8 @@ as a default lens before SystemAccount so the demo files are visible. This
 requires a verified deployment history and unchanged transaction and EAS
 delegation counts. Reusing an existing EAS leaves the history unproven and
 the deployer out of the defaults. Explicit lenses still take precedence.
+The "contracts immutable" badge covers the contracts only. What the deployer
+published is that person's content, as with any lens.
 See [proposed ADR-0072](../docs/adr/0072-any-chain-networks-and-browser-deploy.md)
 for the checks behind the immutable badge and the limits of a single RPC.
 
