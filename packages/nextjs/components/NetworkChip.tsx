@@ -42,10 +42,10 @@
 import { useEffect, useState } from "react";
 import { useAccount } from "wagmi";
 import { CheckIcon, DocumentDuplicateIcon, ExclamationTriangleIcon, GlobeAltIcon } from "@heroicons/react/24/outline";
-import deployedContracts from "~~/contracts/deployedContracts";
 import { useTargetNetwork } from "~~/hooks/scaffold-eth";
 // Local | Devnet | Sepolia inference is shared (NetworkSwitcher + explorer unreachable state use it too).
 import { type NetworkFlavor, inferNetworkFlavor, networkLabel } from "~~/utils/scaffold-eth";
+import { contracts } from "~~/utils/scaffold-eth/contract";
 
 // Build-time constants baked by next.config.js.
 const GIT_SHA: string = process.env.NEXT_PUBLIC_GIT_SHA ?? "";
@@ -214,7 +214,7 @@ export const NetworkChip = () => {
   // Deployed contracts for the active chain. Hardhat is chain 31337 — if a
   // future build targets a real network, the lookup falls back to empty.
   const chainContracts =
-    (deployedContracts as Record<number, Record<string, { address: string }>>)[activeChain?.id ?? 0] ?? {};
+    (contracts as Record<number, Record<string, { address: string }>> | null)?.[activeChain?.id ?? 0] ?? {};
 
   return (
     <div className="dropdown dropdown-end dropdown-top">

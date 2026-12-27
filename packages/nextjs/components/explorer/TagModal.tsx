@@ -164,8 +164,8 @@ export const TagModal = ({ uid, isFile, lensAddresses = [], onClose, onTagChange
       if (!addr) return;
       setEdgeResolverAddress(addr);
       // "tags" is a normal anchor under root — discovered the same way any folder is.
-      const indexer = await import("~~/contracts/deployedContracts").then(m => {
-        return (m.default as any)[publicClient.chain.id]?.Indexer;
+      const indexer = await import("~~/utils/scaffold-eth/contract").then(m => {
+        return m.contracts?.[publicClient.chain.id]?.Indexer;
       });
       if (!indexer) return;
       const tagsUID = (await publicClient.readContract({
@@ -348,9 +348,8 @@ export const TagModal = ({ uid, isFile, lensAddresses = [], onClose, onTagChange
       let definitionUID: string | undefined;
 
       // Look up or create a tag definition anchor under tagsRoot.
-      const indexer = await import("~~/contracts/deployedContracts").then(m => {
-        const chainId = publicClient.chain.id;
-        return (m.default as any)[chainId]?.Indexer;
+      const indexer = await import("~~/utils/scaffold-eth/contract").then(m => {
+        return m.contracts?.[publicClient.chain.id]?.Indexer;
       });
 
       if (indexer) {

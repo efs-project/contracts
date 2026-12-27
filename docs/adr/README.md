@@ -128,6 +128,7 @@ What else we looked at and why it lost.
 - [ADR-0048 — Sepolia freeze set + proxy-ready resolvers (burn to immutable)](./0048-sepolia-freeze-set-and-proxy-ready-resolvers.md)
 - [ADR-0061 — deployedContracts.ts is multi-chain; generation merges per-chain](./0061-multichain-deployedcontracts-merge.md)
 - [ADR-0062 — Devnet gets its own chainId (26001993), distinct from the local fork](./0062-devnet-own-chainid.md) _(supersedes ADR-0037 in part)_
+- [ADR-0072 — Any-chain networks and the one-click throwaway-key deploy](./0072-any-chain-networks-and-browser-deploy.md) _(Proposed)_
 
 ### Architectural Foundations
 

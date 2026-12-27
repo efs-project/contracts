@@ -52,6 +52,10 @@ export function useDeployedContractInfo<TContractName extends ContractName>(
   const publicClient = usePublicClient({ chainId: selectedNetwork.id });
 
   useEffect(() => {
+    // A check for a chain or contract the page has since left must not write its answer: on a
+    // link to another chain the page starts on the saved chain, and when that chain's RPC fails
+    // slowly its NOT_FOUND used to land after the link chain's DEPLOYED and hide the contract.
+    let stale = false;
     const checkContractDeployment = async () => {
       try {
         if (!isMounted() || !publicClient) return;
@@ -64,6 +68,7 @@ export function useDeployedContractInfo<TContractName extends ContractName>(
         const code = await publicClient.getBytecode({
           address: deployedContract.address,
         });
+        if (stale) return;
 
         // No code at the address => no contract deployed there (viem returns `undefined` for that, not `0x`)
         if (!hasContractCode(code)) {
@@ -72,12 +77,16 @@ export function useDeployedContractInfo<TContractName extends ContractName>(
         }
         setStatus(ContractCodeStatus.DEPLOYED);
       } catch (e) {
+        if (stale) return;
         console.error(e);
         setStatus(ContractCodeStatus.NOT_FOUND);
       }
     };
 
     checkContractDeployment();
+    return () => {
+      stale = true;
+    };
   }, [isMounted, contractName, deployedContract, publicClient]);
 
   return {

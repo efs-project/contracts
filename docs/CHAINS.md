@@ -121,3 +121,13 @@ Full field strings, `revocable` flags, and the human freeze sign-off: `docs/SEPO
 
 Not deployed. The same Safe-native ceremony (`docs/DEPLOYMENT.md` §4) reproduces these addresses/UIDs
 identically if deployed from the same EFS.eth Safe (CreateX is cross-chain, salts are frozen).
+
+---
+
+## Any other EVM chain — deployed from the Explorer
+
+The Explorer's **Networks** page can add any chain that runs EFS v1, from its RPC URL and a shared
+deployment record, and **Networks → Deploy** deploys v1 there from a throwaway key that renounces every
+owner and refunds what is left (ADR-0072). Those deploys use plain CREATE from the key, not the Safe
+ceremony, so their addresses and schema UIDs differ from the ones above. They are not listed here: each
+lives in its own record, which the Explorer checks on chain before it badges a deploy immutable.

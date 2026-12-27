@@ -1,4 +1,5 @@
 import * as chains from "viem/chains";
+import { loadCustomNetworks, toViemChain } from "~~/utils/efs/customNetworks";
 // Import the chain-id constant directly from the file (not the barrel) to avoid an import cycle.
 import { DEVNET_CHAIN_ID } from "~~/utils/scaffold-eth/networkLabel";
 
@@ -140,6 +141,9 @@ if ((TARGET_CHAIN === "devnet" || TARGET_CHAIN === "26001993") && !ALLOW_DEVNET_
 // Available networks: Sepolia + Devnet always; Local only when a node is around.
 const available: chains.Chain[] = [sepoliaChain, efsDevnetChain];
 if (LOCAL_AVAILABLE) available.push(hardhatChain);
+// Networks added on the Networks page (ADR-0072). Browser-only, so a prerendered page lists none;
+// built-in chain ids are refused when a network is loaded.
+available.push(...loadCustomNetworks().map(toViemChain));
 
 // Resolve the default (first) network. Explicit overrides win except production Devnet defaults,
 // which require the allow flag above; otherwise dev → Local, deployed → Sepolia.

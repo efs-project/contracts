@@ -4,7 +4,7 @@ import React, { useCallback, useRef, useState } from "react";
 import Image from "next/image";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { Bars3Icon, BugAntIcon, FolderIcon } from "@heroicons/react/24/outline";
+import { Bars3Icon, BugAntIcon, FolderIcon, GlobeAltIcon } from "@heroicons/react/24/outline";
 import { DevWalletSwitcher } from "~~/components/DevWalletSwitcher";
 import { FaucetStatus } from "~~/components/FaucetStatus";
 import { FeedbackButton } from "~~/components/FeedbackButton";
@@ -30,6 +30,11 @@ export const menuLinks: HeaderMenuLink[] = [
     label: "File Explorer",
     href: "/#/",
     icon: <FolderIcon className="h-4 w-4" />,
+  },
+  {
+    label: "Networks",
+    href: "/networks",
+    icon: <GlobeAltIcon className="h-4 w-4" />,
   },
   {
     label: "Debug Contracts",

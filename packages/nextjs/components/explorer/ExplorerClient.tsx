@@ -12,11 +12,11 @@ import { RouteChainNotice } from "~~/components/explorer/RouteChainNotice";
 import { TagFilterDrawer } from "~~/components/explorer/TagFilterDrawer";
 import { TopicTree, type TreeRefresh } from "~~/components/explorer/TopicTree";
 import type { PathItem } from "~~/components/explorer/types";
-import deployedContracts from "~~/contracts/deployedContracts";
 import { useContainerName } from "~~/hooks/efs/useContainerName";
 import { useHashRoute } from "~~/hooks/efs/useHashRoute";
 import { useRouteChain } from "~~/hooks/efs/useRouteChain";
 import { useDeployedContractInfo, useScaffoldReadContract, useTargetNetwork } from "~~/hooks/scaffold-eth";
+import { deployerLensHolds } from "~~/lib/v1deploy/provenance";
 import {
   ClassifiedContainer,
   EFS_CONTENT_LENS,
@@ -26,10 +26,12 @@ import {
   classifyTopLevelSegment,
   defaultLensesForContainer,
 } from "~~/utils/efs/containers";
+import { customNetworkFor } from "~~/utils/efs/customNetworks";
 import { classifyPathChange } from "~~/utils/efs/explorerPath";
 import { clearFetchFileContentCache } from "~~/utils/efs/fetchFileContent";
 import { formatHashRoute, pushHashRoute, replaceHashRoute } from "~~/utils/efs/hashRoute";
 import { inferNetworkFlavor, networkLabel } from "~~/utils/scaffold-eth";
+import { contracts } from "~~/utils/scaffold-eth/contract";
 
 export default function ExplorerClient() {
   const [currentPath, setCurrentPath] = useState<PathItem[]>([]);
@@ -164,11 +166,28 @@ export default function ExplorerClient() {
   // simply blank) — NOT to re-introduce an unfiltered path. (TopicTree's own lens
   // read is not yet exclude-filtered — see docs/FUTURE_WORK.md.)
   // See the matching note at `defaultLensesForContainer` in utils/efs/containers.ts.
+  // A network added in Settings → Networks (ADR-0072) adds one default lens: the deploy key that
+  // wrote its demo content, after the EFS content account and before SystemAccount.
+  // The lens holds only while the key has sent or signed nothing beyond its recorded deploy
+  // (deployerLensHolds): a key someone kept could otherwise post under it later. Until that read
+  // answers, the lens is left out.
+  const customNetwork = useMemo(() => customNetworkFor(targetNetwork.id), [targetNetwork.id]);
+  const [customLenses, setCustomLenses] = useState<string[]>();
+  useEffect(() => {
+    setCustomLenses(undefined);
+    const n = customNetwork;
+    if (!n?.lenses.length || !publicClient) return;
+    let live = true;
+    void deployerLensHolds(publicClient as any, n.record).then(ok => live && ok && setCustomLenses(n.lenses));
+    return () => {
+      live = false;
+    };
+  }, [customNetwork, publicClient]);
   const systemLenses = useMemo(() => {
-    const out: string[] = [EFS_CONTENT_LENS];
+    const out: string[] = [EFS_CONTENT_LENS, ...(customLenses ?? [])];
     if (systemAccountAddress) out.push(systemAccountAddress);
     return out;
-  }, [systemAccountAddress]);
+  }, [systemAccountAddress, customLenses]);
 
   const lensAddresses = useMemo(() => {
     return defaultLensesForContainer({
@@ -422,7 +441,7 @@ export default function ExplorerClient() {
     }
 
     const chainId = publicClient.chain.id;
-    const indexerConfig = deployedContracts[chainId as keyof typeof deployedContracts]?.Indexer;
+    const indexerConfig = contracts?.[chainId]?.Indexer;
 
     if (!indexerConfig) {
       console.error("Indexer contract not found for chain", chainId);
