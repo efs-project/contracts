@@ -64,6 +64,27 @@ someone else's DATA.
 > name for this concept. ADR-0043 (2026-05-05) renamed it to "lenses" across
 > the entire codebase, including ADRs 0013, 0014, 0026, 0031, and 0039.*
 
+### Visitor deployments in the v1 Explorer
+
+The Networks page lets a visitor add a deployment by supplying its record and
+an RPC endpoint they trust. The Explorer checks the contracts and their wiring
+through that endpoint. It stores the network in this browser and opens it at
+`/#<chainId>/` (ADR-0071). A saved network cannot replace a built-in chain.
+
+The Deploy page creates an independent v1 archive with ten schemas, including
+WHITEOUT. It leaves the project's Sepolia deployment and release process
+unchanged. It uses a temporary key, renounces all eleven owner roles, and
+refunds unspent funds. Reopen the page to finish an interrupted refund or to
+check for late deposits and remove a settled key after a day of chain time.
+
+For these visitor-added networks only, the Explorer can include the deployer
+as a default lens before SystemAccount so the demo files are visible. This
+requires a verified deployment history and unchanged transaction and EAS
+delegation counts. Reusing an existing EAS leaves the history unproven and
+the deployer out of the defaults. Explicit lenses still take precedence.
+See [proposed ADR-0072](../docs/adr/0072-any-chain-networks-and-browser-deploy.md)
+for the checks behind the immutable badge and the limits of a single RPC.
+
 ## Nine frozen EAS schemas
 
 The Sepolia freeze set is **nine** schemas: ANCHOR, DATA, MIRROR, PIN, TAG, PROPERTY, LIST, LIST_ENTRY, REDIRECT. SORT_INFO is **deferred** — not in the freeze set (see its row below); it remains a working overlay design (`07-Sort-Overlay-Architecture.md`) but is not registered as a frozen schema in this set.

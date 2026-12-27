@@ -11,6 +11,7 @@
  * addresses.
  */
 import type { Chain } from "viem";
+import * as chains from "viem/chains";
 import { type V1DeploymentRecord, parseRecord } from "~~/lib/v1deploy/record";
 
 export const CUSTOM_NETWORKS_KEY = "efs.v1.customNetworks";
@@ -69,8 +70,7 @@ export function validateCustomNetwork(n: unknown): { network: CustomNetwork } | 
       // ignored: the explorer link is optional
     }
   }
-  // The only lens a network may carry is its record's deployer, and only when the Networks page
-  // proved that key created the recorded contracts (NetworksPage) or this app deployed them.
+  // Both the import and deployment pages require a proven history for the deployer's lens.
   const deployer = parsed.record.deployer.toLowerCase();
   const lenses =
     Array.isArray(v.lenses) && v.lenses.length === 1 && String(v.lenses[0]).toLowerCase() === deployer
@@ -142,14 +142,29 @@ export function removeCustomNetwork(chainId: number): void {
   );
 }
 
+/** Only apply a check to the exact record and RPC it read. Never recreate a removed network. */
+export function updateDeploymentLenses(rpcUrl: string, record: V1DeploymentRecord, lenses: CustomNetwork["lenses"]) {
+  const saved = customNetworkFor(record.chainId);
+  if (!saved || saved.rpcUrl !== rpcUrl) return;
+  const checked = parseRecord(record);
+  if ("error" in checked || JSON.stringify(saved.record) !== JSON.stringify(checked.record)) return;
+  if (saved.lenses[0] !== lenses[0]) upsertCustomNetwork({ ...saved, lenses });
+  return { ...saved, lenses };
+}
+
+export function networkCurrency(chainId: number, symbol: string): Chain["nativeCurrency"] {
+  const known = Object.values(chains).find(c => c.id === chainId);
+  return known?.nativeCurrency ?? { name: symbol, symbol, decimals: 18 };
+}
+
 export function toViemChain(n: CustomNetwork): Chain {
   return {
     id: n.chainId,
     name: n.name,
-    nativeCurrency: { name: n.currencySymbol, symbol: n.currencySymbol, decimals: 18 },
+    nativeCurrency: networkCurrency(n.chainId, n.currencySymbol),
     rpcUrls: { default: { http: [n.rpcUrl] } },
     ...(n.blockExplorerUrl ? { blockExplorers: { default: { name: "Explorer", url: n.blockExplorerUrl } } } : {}),
-    testnet: true,
+    testnet: Object.values(chains).find(c => c.id === n.chainId)?.testnet,
   };
 }
 

@@ -9,7 +9,6 @@ import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { createPublicClient, http } from "viem";
 import { loadV1DeployBundle } from "~~/lib/v1deploy/bundle";
-import { deployerLensHolds, planForRecord } from "~~/lib/v1deploy/provenance";
 import { parseRecord } from "~~/lib/v1deploy/record";
 import { type VerifyResult, verifyDeployment } from "~~/lib/v1deploy/verify";
 import {
@@ -19,6 +18,7 @@ import {
   loadCustomNetworks,
   removeCustomNetwork,
   toViemChain,
+  updateDeploymentLenses,
   upsertCustomNetwork,
   validateCustomNetwork,
   validateRpcUrl,
@@ -33,7 +33,7 @@ async function checkNetwork(n: CustomNetwork): Promise<VerifyResult> {
 
 function StatusBadge({ check }: { check?: Check }) {
   if (!check || check.state === "checking") return <span className="badge badge-ghost">Checking…</span>;
-  if (check.state === "error") return <span className="badge badge-warning">Can&apos;t reach RPC</span>;
+  if (check.state === "error") return <span className="badge badge-warning">Check failed</span>;
   const r = check.result;
   if (r.immutable) return <span className="badge badge-success">EFS v1 · immutable</span>;
   if (!r.codeOk) return <span className="badge badge-error">Not EFS v1</span>;
@@ -97,6 +97,8 @@ export function NetworksPage() {
     setChecks(c => ({ ...c, [n.chainId]: { state: "checking" } }));
     try {
       const result = await checkNetwork(n);
+      const checked = updateDeploymentLenses(n.rpcUrl, n.record, result.defaultLenses);
+      if (checked) setNetworks(list => list.map(entry => (entry.chainId === n.chainId ? checked : entry)));
       setChecks(c => ({ ...c, [n.chainId]: { state: "done", result } }));
     } catch (e) {
       setChecks(c => ({
@@ -203,6 +205,7 @@ function AddNetworkForm() {
   // A pasted setup from "Copy setup" carries the RPC and name too; fill the fields from it.
   const onSetupChange = (text: string) => {
     setSetup(text);
+    setSuggestedRpc(undefined);
     setPending(undefined);
     try {
       const j = JSON.parse(text);
@@ -252,18 +255,7 @@ function AddNetworkForm() {
           `These addresses don't run EFS v1 on chain ${rpcChain}: ${result.problems.slice(0, 3).join(" ")}`,
         );
       }
-      // The deployer becomes a default lens only if the recorded addresses are its own CREATE
-      // addresses: that proves it made them, rather than a setup naming someone to promote.
-      let madeByDeployer = false;
-      try {
-        planForRecord(await loadV1DeployBundle(), v.network.record);
-        madeByDeployer = true;
-      } catch {
-        // a deploy from some other tool: no default lens
-      }
-      // ...and only when the whole history is proven, through an RPC the visitor entered.
-      const lens = madeByDeployer && result.proven && (await deployerLensHolds(client as any, v.network.record));
-      setPending({ network: { ...v.network, lenses: lens ? [v.network.record.deployer] : [] }, result });
+      setPending({ network: { ...v.network, lenses: result.defaultLenses }, result });
     } catch (e) {
       setError(`Couldn't read the chain: ${e instanceof Error ? e.message.split("\n")[0] : String(e)}`);
     } finally {
@@ -274,7 +266,7 @@ function AddNetworkForm() {
   return (
     <section className="space-y-3">
       <h2 className="text-lg font-semibold">Add a network</h2>
-      <div className="grid gap-3 sm:grid-cols-2">
+      <fieldset className="grid gap-3 sm:grid-cols-2" disabled={busy} onChange={() => setPending(undefined)}>
         <label className="form-control sm:col-span-2">
           <span className="label-text mb-1">RPC URL</span>
           <input
@@ -319,7 +311,7 @@ function AddNetworkForm() {
             spellCheck={false}
           />
         </label>
-      </div>
+      </fieldset>
       {error && <p className="text-error text-sm">{error}</p>}
       {pending && (
         <div className="alert">

@@ -24,7 +24,7 @@ import {
 import { type V1DeployBundle, codeMatches } from "./bundle";
 import { ADMIN_SLOT, IMPLEMENTATION_SLOT, checkScaffolding, proxyAdminOf, slotAddress } from "./onchain";
 import type { Address, Hex } from "./plan";
-import { checkProvenance } from "./provenance";
+import { checkProvenance, deployerLensHolds } from "./provenance";
 import type { RecordContract, V1DeploymentRecord } from "./record";
 import { type ResolverName, SCHEMAS, computeAllSchemaUIDs } from "./schemas";
 import { type PublicClient, getAddress, parseAbi } from "viem";
@@ -66,13 +66,16 @@ export interface VerifyResult {
   /** The record lists every transaction its deploy key sent and each is one the deploy makes, so
    * nothing outside the bundled code was ever written (provenance.ts). */
   proven: boolean;
+  /** Same policy for local deployments and pasted records. */
+  defaultLenses: Address[];
   /** codeOk, easVerified and proven, the system account sealed with no modules, and all 11 owners zero. */
   immutable: boolean;
   problems: string[];
   /** Why the history couldn't be proven, when it couldn't. */
   provenanceProblems: string[];
-  /** Owner roles still held, by label. Empty when immutable. */
-  owners: { label: string; owner: Address }[];
+  /** Empty owners only proves renunciation if every role was read. */
+  ownersComplete: boolean;
+  owners: { address: Address; label: string; owner: Address }[];
 }
 
 export async function verifyDeployment(
@@ -83,6 +86,7 @@ export async function verifyDeployment(
   const problems: string[] = [];
   const provenanceProblems: string[] = [];
   const owners: VerifyResult["owners"] = [];
+  let ownersRead = 0;
   const c = record.contracts;
   const same = (a: string, b: string) => getAddress(a) === getAddress(b);
   const call = async <T>(
@@ -144,7 +148,9 @@ export async function verifyDeployment(
       problems.push(`${name}'s admin ${admin} is not the ProxyAdmin the proxy created.`);
     }
     const adminOwner = await call<Address>(admin, "owner", [], ownableAbi);
-    if (adminOwner && adminOwner !== ZERO) owners.push({ label: `${name} upgrades`, owner: adminOwner });
+    if (adminOwner) ownersRead++;
+    if (adminOwner && adminOwner !== ZERO)
+      owners.push({ address: admin, label: `${name} upgrades`, owner: adminOwner });
   }
 
   // Schema UIDs follow from the resolver proxies; each must be registered to that proxy.
@@ -276,7 +282,8 @@ export async function verifyDeployment(
   // Ownable contracts and the system account's seals.
   for (const name of ["Indexer", "MirrorResolver", "SystemAccount"] as const) {
     const o = await call<Address>(c[name], "owner", [], ownableAbi);
-    if (o && o !== ZERO) owners.push({ label: `${name} settings`, owner: o });
+    if (o) ownersRead++;
+    if (o && o !== ZERO) owners.push({ address: c[name], label: `${name} settings`, owner: o });
   }
   const sealed = await call<boolean>(c.SystemAccount, "bootstrapSealed", [], systemAccountAbi);
   const modulesSealed = await call<boolean>(c.SystemAccount, "modulesSealed", [], systemAccountAbi);
@@ -285,6 +292,7 @@ export async function verifyDeployment(
 
   // The scaffolding the system lens shows must be the system account's own, and the mirror
   // resolver must point at that /transports.
+  let bound: Hex | undefined;
   try {
     const scaffold = await checkScaffolding(client, {
       indexer: c.Indexer,
@@ -293,7 +301,7 @@ export async function verifyDeployment(
       anchorSchemaUID: uids.ANCHOR,
     });
     problems.push(...scaffold.problems);
-    const bound = await call<Hex>(c.MirrorResolver, "transportsAnchorUID", [], mirrorResolverAbi);
+    bound = await call<Hex>(c.MirrorResolver, "transportsAnchorUID", [], mirrorResolverAbi);
     if (bound !== undefined && bound !== scaffold.transportsUID) {
       problems.push(`MirrorResolver.transportsAnchorUID() is ${bound}, not the system account's /transports.`);
     }
@@ -303,12 +311,31 @@ export async function verifyDeployment(
 
   const codeOk = problems.length === 0;
   let proven = false;
-  if (codeOk) {
-    const bound = (await call<Hex>(c.MirrorResolver, "transportsAnchorUID", [], mirrorResolverAbi)) ?? ZERO_HASH;
+  if (codeOk && bound) {
     const prov = await checkProvenance(client, bundle, record, bound);
     proven = prov.proven;
     provenanceProblems.push(...prov.problems);
   }
-  const immutable = codeOk && easVerified && proven && owners.length === 0 && sealed === true && modulesSealed === true;
-  return { codeOk, easVerified, proven, immutable, problems, provenanceProblems, owners };
+  const ownersComplete = ownersRead === 11;
+  const immutable =
+    codeOk &&
+    easVerified &&
+    proven &&
+    ownersComplete &&
+    owners.length === 0 &&
+    sealed === true &&
+    modulesSealed === true;
+  // checkProvenance also checks the deployer's CREATE addresses against the plan.
+  const defaultLenses = proven && (await deployerLensHolds(client, record)) ? [record.deployer] : [];
+  return {
+    codeOk,
+    easVerified,
+    proven,
+    defaultLenses,
+    immutable,
+    problems,
+    provenanceProblems,
+    owners,
+    ownersComplete,
+  };
 }

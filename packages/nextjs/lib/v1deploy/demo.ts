@@ -1,15 +1,12 @@
 /**
  * Demo content for a browser deploy (ADR-0072): a few folders and small files, written by the
  * deploy key through the Explorer's own folder and upload code, so the new chain looks the way
- * v1 did. Each file is small enough to ride inline as a `data:` mirror (no storage deploys).
- *
- * Every write goes through EAS `attest` / `multiAttest`, the only calls provenance.ts allows
- * besides the deploy's own, and every hash is reported to `onSent` for the record.
+ * v1 did. The poem is inline. The logo needs a storage chunk and its manager.
  */
 import { createFolder } from "../efs/createFolder";
 import { CHUNK_SIZE } from "../efs/sstore2";
-import { uploadOnchainFile } from "../efs/uploadOnchainFile";
-import type { EngineContext, Step } from "./engine";
+import { UPLOAD_CANCELLED, uploadOnchainFile } from "../efs/uploadOnchainFile";
+import { CANCELLED, type EngineContext, type Step } from "./engine";
 import type { DeployPlan, Hex } from "./plan";
 import { type Abi, type WalletClient, parseAbi, sha256, zeroAddress } from "viem";
 
@@ -101,6 +98,19 @@ async function readBytes(f: DemoFile): Promise<Uint8Array> {
   return new Uint8Array(await res.arrayBuffer());
 }
 
+/** Report the receipts the folder and upload helpers already wait for, without polling twice. */
+function trackingClient(ctx: EngineContext): EngineContext["publicClient"] {
+  const client = ctx.publicClient;
+  return {
+    ...client,
+    async waitForTransactionReceipt(args) {
+      const r = await client.waitForTransactionReceipt(args);
+      ctx.onReceipt?.({ hash: r.transactionHash, gasUsed: r.gasUsed, effectiveGasPrice: r.effectiveGasPrice });
+      return r;
+    },
+  };
+}
+
 /** The wallet client, with every sent hash reported to the engine (for the provenance list). */
 function reporting(ctx: EngineContext): WalletClient {
   const wc = ctx.walletClient;
@@ -165,7 +175,7 @@ export function demoContentSteps(plan: DeployPlan, files: readonly DemoFile[] = 
         parentAnchorUID: root,
         anchorParent: { refUID: root, recipient: zeroAddress },
         account: plan.deployer,
-        publicClient: ctx.publicClient,
+        publicClient: trackingClient(ctx),
         attest: async ({ args }) =>
           wc.writeContract({
             address: plan.eas,
@@ -216,7 +226,8 @@ export function demoContentSteps(plan: DeployPlan, files: readonly DemoFile[] = 
         contentType: f.contentType,
         parentAnchorUID: folder,
         walletClient: reporting(ctx),
-        publicClient: ctx.publicClient,
+        publicClient: trackingClient(ctx),
+        isCancelled: ctx.isCancelled,
         chainId: plan.chainId,
         easAddress: plan.eas,
         indexerAddress: p.EFSIndexer,
@@ -230,6 +241,9 @@ export function demoContentSteps(plan: DeployPlan, files: readonly DemoFile[] = 
         edgeResolverAddress: p.EdgeResolver,
         edgeResolverAbi: edgeReads,
         onProgress: ctx.log,
+      }).catch(e => {
+        if (e instanceof Error && e.message === UPLOAD_CANCELLED) throw new Error(CANCELLED);
+        throw e;
       });
     },
   }));

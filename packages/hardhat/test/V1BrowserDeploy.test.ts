@@ -32,6 +32,7 @@ import {
   DeployStopped,
   type EngineContext,
   buildSteps,
+  ownerRoles,
   refundAll,
   OP_GAS_PRICE_ORACLE,
   runSteps,
@@ -138,6 +139,23 @@ describe("V1 browser deploy (ADR-0072)", function () {
         // The control: the same entry on a free chain id loads.
         store[nets.CUSTOM_NETWORKS_KEY] = JSON.stringify([entry(777123)]);
         expect(nets.loadCustomNetworks().map(n => n.chainId)).to.deep.equal([777123]);
+        const links = await import("../../nextjs/utils/scaffold-eth/networks");
+        const saved = nets.loadCustomNetworks()[0];
+        expect(links.getBlockExplorerAddressLink(nets.toViemChain(saved), deployer)).to.equal("");
+        const explorer = "https://explorer.example";
+        nets.upsertCustomNetwork({ ...saved, blockExplorerUrl: explorer });
+        expect(links.getBlockExplorerTxLink(saved.chainId, "0x123")).to.equal(explorer + "/tx/0x123");
+        expect(nets.toViemChain({ ...saved, chainId: 22222 }).nativeCurrency.decimals).to.equal(9);
+        expect(nets.toViemChain({ ...saved, chainId: 10 }).testnet).not.to.equal(true);
+        nets.updateDeploymentLenses(saved.rpcUrl, saved.record, [deployer]);
+        expect(nets.customNetworkFor(saved.chainId)?.lenses).to.deep.equal([deployer]);
+        // An earlier verification must not change a replacement RPC or a newer refund history.
+        nets.updateDeploymentLenses(saved.rpcUrl + "/old", saved.record, []);
+        nets.updateDeploymentLenses(saved.rpcUrl, { ...saved.record, txs: [] }, []);
+        expect(nets.customNetworkFor(saved.chainId)?.lenses).to.deep.equal([deployer]);
+        nets.removeCustomNetwork(saved.chainId);
+        nets.updateDeploymentLenses(saved.rpcUrl, saved.record, [deployer]);
+        expect(nets.customNetworkFor(saved.chainId)).to.equal(undefined);
         store[nets.CUSTOM_NETWORKS_KEY] = JSON.stringify([...nets.RESERVED_CHAIN_IDS].map(entry));
         expect(nets.loadCustomNetworks()).to.deep.equal([]);
         store[nets.CUSTOM_NETWORKS_KEY] = "{not json";
@@ -149,10 +167,10 @@ describe("V1 browser deploy (ADR-0072)", function () {
   });
 
   describe("the deploy key after its refund", () => {
-    it("is kept a day, so money that arrives late is found and refunded", async () => {
+    const g = globalThis as { window?: unknown };
+    const before = g.window;
+    beforeEach(() => {
       const store = new Map<string, string>();
-      const g = globalThis as { window?: unknown };
-      const before = g.window;
       g.window = {
         localStorage: {
           get length() {
@@ -164,59 +182,133 @@ describe("V1 browser deploy (ADR-0072)", function () {
           removeItem: (k: string) => void store.delete(k),
         },
       };
-      try {
-        const { newSession, listSessions, REFUND_KEEP_SECONDS } = await import("../../nextjs/lib/v1deploy/session");
-        const { settleSession } = await import("../../nextjs/lib/v1deploy/browser");
-        const s = newSession({
-          chainId: 31337,
-          rpcUrl: "http://unused.invalid",
-          name: "Hardhat",
-          currencySymbol: "ETH",
-          demoContent: false,
-        });
-        const c = clients(s.privateKey);
-        // No block-number cache: this chain mines faster than viem's cache expires.
-        const reader = createPublicClient({ chain, transport: custom(network.provider), cacheTime: 0 });
-        const mine = (n: number) => network.provider.send("hardhat_mine", [`0x${n.toString(16)}`]);
-        const stored = () => listSessions().find(x => x.address === s.address);
-        // The page marks a refund at its block; this key had nothing on it.
-        s.refundedAt = (await reader.getBlockNumber()).toString();
-        s.allowedLeft = "0";
-        const { saveSession } = await import("../../nextjs/lib/v1deploy/session");
-        saveSession(s);
+    });
+    afterEach(() => {
+      g.window = before;
+    });
 
-        // Deep enough, but within the day: kept.
-        await mine(5);
-        expect(await settleSession(stored()!, reader as any)).to.equal("settling");
-        expect(stored()).to.not.equal(undefined);
+    it("refuses an old tab after a session advances or is forgotten", async () => {
+      const { newSession, listSessions, saveSession, destroySession } = await import(
+        "../../nextjs/lib/v1deploy/session"
+      );
+      const { withKeyLock, settleSession } = await import("../../nextjs/lib/v1deploy/browser");
+      const s = newSession({
+        chainId: 31337,
+        rpcUrl: "http://unused.invalid",
+        name: "Hardhat",
+        currencySymbol: "ETH",
+        demoContent: false,
+      });
+      const [old] = listSessions();
+      s.deployed = true;
+      s.refundedAt = "1";
+      saveSession(s);
+      const [staleRefund] = listSessions();
+      s.txs.push("0x1234");
+      s.refundedAt = "2";
+      saveSession(s);
+      const client = { getChainId: async () => 31337, getBlockNumber: async () => 4n, getBalance: async () => 10n };
+      await settleSession(staleRefund, client as any).catch(() => undefined);
+      expect(listSessions()[0].txs).to.deep.equal(s.txs);
+      const canRun = (snapshot: typeof s) => withKeyLock(snapshot, async () => true).catch(() => false);
+      expect(await canRun(old)).to.equal(false);
+      expect(await canRun(s)).to.equal(true);
+      destroySession(s.address);
+      expect(await canRun(s)).to.equal(false);
+    });
 
-        // A second transfer lands: the key is unmarked and can be refunded.
-        await fund(s.address, "1");
-        expect(await settleSession(stored()!, reader as any)).to.equal("funded");
-        expect(stored()!.refundedAt).to.equal(undefined);
-        const plan = buildDeployPlan({ bundle, chainId: 31337, deployer: s.address, startNonce: 0 });
-        const { ctx } = await context(bundle, plan, c);
-        const [funder] = await ethers.getSigners();
-        const back = await refundAll(ctx, funder.address as `0x${string}`);
-        expect(back.left).to.equal(0n);
-        expect(back.sent > 0n).to.equal(true);
+    it("keeps new money seen by an overlapping poll while the old one checks the deadline", async () => {
+      const { newSession, listSessions } = await import("../../nextjs/lib/v1deploy/session");
+      const { markRefunded, settleSession } = await import("../../nextjs/lib/v1deploy/browser");
+      const s = newSession({
+        chainId: 31337,
+        rpcUrl: "http://unused.invalid",
+        name: "Hardhat",
+        currencySymbol: "ETH",
+        demoContent: false,
+      });
+      markRefunded(s, 1n, { left: 0n, allowedLeft: 0n });
+      const client = { getChainId: async () => 31337, getBlockNumber: async () => 4n, getBalance: async () => 10n };
+      const slow = {
+        ...client,
+        getBalance: async () => 0n,
+        getBlock: async ({ blockNumber }: { blockNumber: bigint }) => {
+          if (blockNumber === 4n) expect(await settleSession(s, client as any)).to.equal("funded");
+          return { timestamp: blockNumber * 86400n };
+        },
+      };
+      const state = await settleSession(s, slow as any).catch((e: Error) => e.message);
+      expect(state).not.to.equal("deleted");
+      expect(listSessions()).to.have.length(1);
+      expect(listSessions()[0].refundedAt).to.equal(undefined);
+    });
 
-        // Marked again at the second refund: still kept until a day of chain time has passed.
-        const again = stored()!;
-        again.refundedAt = back.block!.toString();
-        saveSession(again);
-        await mine(5);
-        expect(await settleSession(stored()!, reader as any)).to.equal("settling");
-        await network.provider.send("evm_increaseTime", [Number(REFUND_KEEP_SECONDS) - 120]);
-        await mine(1);
-        expect(await settleSession(stored()!, reader as any)).to.equal("settling");
-        await network.provider.send("evm_increaseTime", [240]);
-        await mine(1);
-        expect(await settleSession(stored()!, reader as any)).to.equal("deleted");
-        expect(stored()).to.equal(undefined);
-      } finally {
-        g.window = before;
-      }
+    it("detects a late transfer even if it fits inside the original fee reserve", async () => {
+      const { newSession, listSessions } = await import("../../nextjs/lib/v1deploy/session");
+      const { markRefunded, settleSession } = await import("../../nextjs/lib/v1deploy/browser");
+      const s = newSession({
+        chainId: 31337,
+        rpcUrl: "http://unused.invalid",
+        name: "Hardhat",
+        currencySymbol: "ETH",
+        demoContent: false,
+      });
+      markRefunded(s, 1n, { left: 10n, allowedLeft: 20n });
+      const client = { getChainId: async () => 31337, getBlockNumber: async () => 4n, getBalance: async () => 11n };
+      expect(await settleSession(listSessions()[0], client as any)).to.equal("funded");
+      expect(listSessions()[0].refundedAt).to.equal(undefined);
+    });
+
+    it("is kept a day, so money that arrives late is found and refunded", async () => {
+      const { newSession, listSessions, REFUND_KEEP_SECONDS } = await import("../../nextjs/lib/v1deploy/session");
+      const { settleSession } = await import("../../nextjs/lib/v1deploy/browser");
+      const s = newSession({
+        chainId: 31337,
+        rpcUrl: "http://unused.invalid",
+        name: "Hardhat",
+        currencySymbol: "ETH",
+        demoContent: false,
+      });
+      const c = clients(s.privateKey);
+      // No block-number cache: this chain mines faster than viem's cache expires.
+      const reader = createPublicClient({ chain, transport: custom(network.provider), cacheTime: 0 });
+      const mine = (n: number) => network.provider.send("hardhat_mine", [`0x${n.toString(16)}`]);
+      const stored = () => listSessions().find(x => x.address === s.address);
+      // The page marks a refund at its block; this key had nothing on it.
+      s.refundedAt = (await reader.getBlockNumber()).toString();
+      s.allowedLeft = "0";
+      const { saveSession } = await import("../../nextjs/lib/v1deploy/session");
+      saveSession(s);
+
+      // Deep enough, but within the day: kept.
+      await mine(5);
+      expect(await settleSession(stored()!, reader as any)).to.equal("settling");
+      expect(stored()).to.not.equal(undefined);
+
+      // A second transfer lands: the key is unmarked and can be refunded.
+      await fund(s.address, "1");
+      expect(await settleSession(stored()!, reader as any)).to.equal("funded");
+      expect(stored()!.refundedAt).to.equal(undefined);
+      const plan = buildDeployPlan({ bundle, chainId: 31337, deployer: s.address, startNonce: 0 });
+      const { ctx } = await context(bundle, plan, c);
+      const [funder] = await ethers.getSigners();
+      const back = await refundAll(ctx, funder.address as `0x${string}`);
+      expect(back.left).to.equal(0n);
+      expect(back.sent > 0n).to.equal(true);
+
+      // Marked again at the second refund: still kept until a day of chain time has passed.
+      const again = stored()!;
+      again.refundedAt = back.block!.toString();
+      saveSession(again);
+      await mine(5);
+      expect(await settleSession(stored()!, reader as any)).to.equal("settling");
+      await network.provider.send("evm_increaseTime", [Number(REFUND_KEEP_SECONDS) - 120]);
+      await mine(1);
+      expect(await settleSession(stored()!, reader as any)).to.equal("settling");
+      await network.provider.send("evm_increaseTime", [240]);
+      await mine(1);
+      expect(await settleSession(stored()!, reader as any)).to.equal("deleted");
+      expect(stored()).to.equal(undefined);
     });
   });
 
@@ -303,7 +395,22 @@ describe("V1 browser deploy (ADR-0072)", function () {
       expect(result.provenanceProblems).to.deep.equal([]);
       expect(result.easVerified).to.equal(true);
       expect(result.proven).to.equal(true);
+      expect(result.defaultLenses).to.deep.equal([plan.deployer]);
       expect(result.immutable).to.equal(true);
+      const offline = await verifyDeployment(
+        {
+          ...c.publicClient,
+          readContract: (request: any) => {
+            if (request.functionName === "owner") throw new Error("read failed");
+            return c.publicClient.readContract(request);
+          },
+        } as any,
+        bundle,
+        record,
+      );
+      expect(offline.codeOk).to.equal(false);
+      expect(offline.immutable).to.equal(false);
+      expect(offline.ownersComplete).to.equal(false);
       expect(gas.used < V1_DEPLOY_GAS_BUDGET, `used ${gas.used} gas, budget ${V1_DEPLOY_GAS_BUDGET}`).to.equal(true);
 
       const [funder] = await ethers.getSigners();
@@ -367,12 +474,16 @@ describe("V1 browser deploy (ADR-0072)", function () {
 
       // The logo needed a storage chunk and its manager. The manager's runtime can't change its list.
       const made: `0x${string}`[] = [];
+      let totalGas = 0n;
       for (const h of txs) {
         const r = await c.publicClient.getTransactionReceipt({ hash: h });
+        expect(r.status).to.equal("success");
+        totalGas += r.gasUsed;
         if (r.contractAddress && !plan.creations.some(x => x.address === getAddress(r.contractAddress!))) {
           made.push(getAddress(r.contractAddress));
         }
       }
+      expect(gas.used).to.equal(totalGas);
       expect(made.length).to.equal(2);
       const managerCode = ethers.getBytes((await c.publicClient.getCode({ address: made[1] }))!);
       const metadata =
@@ -440,6 +551,11 @@ describe("V1 browser deploy (ADR-0072)", function () {
       expect(result.codeOk).to.equal(true);
       expect(result.immutable).to.equal(false);
       expect(result.owners).to.have.length(11);
+      expect(result.owners.map(o => o.address).sort()).to.deep.equal(
+        ownerRoles(plan)
+          .map(o => o.address)
+          .sort(),
+      );
     });
 
     it("resumes after a stop by what the chain says, and finishes", async () => {
@@ -510,6 +626,7 @@ describe("V1 browser deploy (ADR-0072)", function () {
         "EAS and its schema registry were already on the chain, so their history can't be proven here.",
       ]);
       expect(result.proven).to.equal(false);
+      expect(result.defaultLenses).to.deep.equal([]);
       expect(result.problems).to.deep.equal([]);
       expect(result.easVerified).to.equal(true);
       expect(result.owners).to.deep.equal([]);

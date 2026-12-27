@@ -126,6 +126,8 @@ export const NETWORKS_EXTRA_DATA: Record<string, ChainAttributes> = {
  * Gives the block explorer transaction URL, returns empty string if the network is a local chain
  */
 export function getBlockExplorerTxLink(chainId: number, txnHash: string) {
+  const custom = customNetworkFor(chainId);
+  if (custom) return custom.blockExplorerUrl ? `${custom.blockExplorerUrl}/tx/${txnHash}` : "";
   const chainNames = Object.keys(chains);
 
   const targetChainArr = chainNames.filter(chainName => {
@@ -167,6 +169,7 @@ export function getBlockExplorerAddressLink(network: chains.Chain, address: stri
   }
 
   if (!blockExplorerBaseURL) {
+    if (customNetworkFor(network.id)) return "";
     return `https://etherscan.io/address/${address}`;
   }
 

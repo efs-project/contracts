@@ -8,7 +8,7 @@
 // sides lets the Explorer prove "this address runs exactly this v1 code" without knowing the values.
 //
 // Run after a compile: `yarn workspace @se-2/hardhat bundle:v1-deploy`. The test
-// test/V1DeployBundle.test.ts fails while the committed file differs from a fresh run.
+// test/V1BrowserDeploy.test.ts fails while the committed file differs from a fresh run.
 
 import * as fs from "fs";
 import * as path from "path";

@@ -63,7 +63,7 @@ export function recordFromPlan(
     },
     ownership: opts.ownership,
     demoContent: opts.demoContent,
-    ...(opts.txs ? { txs: opts.txs } : {}),
+    ...(opts.txs ? { txs: [...opts.txs] } : {}),
   };
 }
 

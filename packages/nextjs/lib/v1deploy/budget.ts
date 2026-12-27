@@ -7,8 +7,8 @@
 // 10 schemas, bootstrap, transports, both seals, 11 renounces.
 export const V1_DEPLOY_GAS_BUDGET = 48_000_000n;
 
-/** Extra gas per demo-content run, on top of the budget above. */
-export const V1_DEMO_CONTENT_GAS_BUDGET = 15_000_000n;
+/** Includes both folders, the inline poem, the logo chunk and manager, and all file attestations. */
+export const V1_DEMO_CONTENT_GAS_BUDGET = 26_000_000n;
 
 /** The largest single transaction (SystemAccount.bootstrap); a chain's block gas limit must fit it. */
 export const V1_DEPLOY_MAX_TX_GAS = 11_000_000n;

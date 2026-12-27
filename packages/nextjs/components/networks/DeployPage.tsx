@@ -31,9 +31,21 @@ import { hasExtraDataFee, knownMainnet } from "~~/lib/v1deploy/chainFacts";
 import { DEMO_FILES } from "~~/lib/v1deploy/demo";
 import { CANCELLED, DeployStopped, type RunProgress, ownerRoles } from "~~/lib/v1deploy/engine";
 import type { V1DeploymentRecord } from "~~/lib/v1deploy/record";
-import { type DeploySession, destroySession, listSessions, newSession, saveSession } from "~~/lib/v1deploy/session";
+import {
+  type DeploySession,
+  destroySession,
+  isCurrentSession,
+  listSessions,
+  newSession,
+} from "~~/lib/v1deploy/session";
 import { type VerifyResult, verifyDeployment } from "~~/lib/v1deploy/verify";
-import { RESERVED_CHAIN_IDS, customNetworkFor, upsertCustomNetwork, validateRpcUrl } from "~~/utils/efs/customNetworks";
+import {
+  RESERVED_CHAIN_IDS,
+  customNetworkFor,
+  updateDeploymentLenses,
+  upsertCustomNetwork,
+  validateRpcUrl,
+} from "~~/utils/efs/customNetworks";
 
 type Phase =
   | { kind: "setup" }
@@ -61,7 +73,7 @@ export function DeployPage() {
   // Reread the stored keys every time the page comes back to setup: one may have been refunded and
   // deleted (here or in another tab) since the list was last read.
   useEffect(() => {
-    if (phase.kind !== "setup") return;
+    if (phase.kind !== "setup" || !bundle || onPathGateway()) return;
     setUnfinished(listSessions());
     // Refunded keys are deleted once their refund has settled (session.ts).
     let live = true;
@@ -69,12 +81,21 @@ export function DeployPage() {
       // A tab closed between the refund and saving the network leaves the saved record one
       // transaction short; bring it up to date before the key (and its list) goes.
       const saved = customNetworkFor(s.chainId);
-      if (bundle && s.deployed && saved?.record.deployer === s.address) {
-        upsertCustomNetwork({ ...saved, record: sessionRecord(s, bundle) });
+      if (s.deployed && saved?.record.deployer === s.address && isCurrentSession(s)) {
+        const record = sessionRecord(s, bundle);
+        if (JSON.stringify(saved.record.txs) !== JSON.stringify(record.txs)) {
+          upsertCustomNetwork({ ...saved, record, lenses: [] });
+        }
+        if (!s.existingEas && (!saved.lenses.length || saved.record.txs?.length !== record.txs?.length)) {
+          const client = createPublicClient({ chain: sessionChain(s), transport: http(s.rpcUrl) });
+          void verifyDeployment(client as any, bundle, record)
+            .then(result => updateDeploymentLenses(s.rpcUrl, record, result.defaultLenses))
+            .catch(() => undefined);
+        }
       }
-      return settleSession(s).catch(() => "settling");
+      return settleSession(s);
     };
-    void Promise.all(listSessions().map(s => (s.refundedAt ? settle(s) : null))).then(
+    void Promise.allSettled(listSessions().map(s => (s.refundedAt ? settle(s) : null))).then(
       () => live && setUnfinished(listSessions()),
     );
     return () => {
@@ -93,7 +114,7 @@ export function DeployPage() {
         <h1 className="text-2xl font-semibold">Deploy EFS v1</h1>
         <p className="opacity-70 text-sm">
           Deploys the v1 contracts and demo content to any EVM chain. A one-time key does the work, gives up every admin
-          right and sends back what&apos;s left. The key is kept for a day in case more funds arrive, then deleted.
+          right and sends back what&apos;s left. Return here after a day to check for late deposits and delete the key.
         </p>
       </div>
 
@@ -113,8 +134,9 @@ export function DeployPage() {
                     `Forget the deploy key ${s.address}? Anything still on it on chain ${s.chainId} is lost unless you copied the key.`,
                   );
                   if (!ok) return;
-                  destroySession(s.address);
-                  setUnfinished(listSessions());
+                  void withKeyLock(s, async () => destroySession(s.address))
+                    .catch(e => window.alert(short(e)))
+                    .finally(() => setUnfinished(listSessions()));
                 }}
               >
                 Forget
@@ -244,9 +266,18 @@ function SetupForm({ onReady }: { onReady: (s: DeploySession) => void }) {
         })) as `0x${string}`;
         existingEas = { eas: getAddress(easAddress), schemaRegistry: getAddress(schemaRegistry) };
       }
+      const previous = customNetworkFor(chainId);
+      if (
+        previous &&
+        !window.confirm(
+          `Replace the saved network "${previous.name}" (chain ${chainId}) when this deployment finishes? Copy its setup first if you need to keep it.`,
+        )
+      )
+        return;
       onReady(
         newSession({
           chainId,
+          replaceDeployer: previous?.record.deployer,
           rpcUrl: rpcUrl.trim(),
           name: name.trim() || `Chain ${chainId}`,
           currencySymbol: /^[A-Za-z0-9.]{1,10}$/.test(symbol.trim()) ? symbol.trim() : "ETH",
@@ -265,7 +296,7 @@ function SetupForm({ onReady }: { onReady: (s: DeploySession) => void }) {
 
   return (
     <section className="space-y-3">
-      <div className="grid gap-3 sm:grid-cols-2">
+      <fieldset className="grid gap-3 sm:grid-cols-2" disabled={busy}>
         <label className="form-control sm:col-span-2">
           <span className="label-text mb-1">RPC URL</span>
           <input
@@ -307,7 +338,7 @@ function SetupForm({ onReady }: { onReady: (s: DeploySession) => void }) {
             Use an address you control on this chain. It can&apos;t be changed once the key is made.
           </span>
         </label>
-      </div>
+      </fieldset>
       <label className="label cursor-pointer justify-start gap-2">
         <input
           type="checkbox"
@@ -393,7 +424,7 @@ function Run({
   setPhase: (p: Phase) => void;
 }) {
   const session = phase.session;
-  const symbol = session.currencySymbol;
+  const { symbol, decimals } = sessionChain(session).nativeCurrency;
   const [balance, setBalance] = useState<bigint>();
   const [gasPrice, setGasPrice] = useState<bigint>();
   const [progress, setProgress] = useState<Record<string, RunProgress["state"]>>({});
@@ -443,10 +474,7 @@ function Run({
     gasPrice !== undefined
       ? ((V1_DEPLOY_GAS_BUDGET + (session.demoContent ? V1_DEMO_CONTENT_GAS_BUDGET : 0n)) * gasPrice * 11n) / 10n
       : undefined;
-  const fmt = (v?: bigint) =>
-    v === undefined
-      ? "…"
-      : `${Number(formatUnits(v, 18)).toLocaleString(undefined, { maximumFractionDigits: 6 })} ${symbol}`;
+  const fmt = (v?: bigint) => (v === undefined ? "…" : `${formatUnits(v, decimals)} ${symbol}`);
 
   // The network is saved as soon as the deploy finishes, then again after the refund: the record
   // lists every transaction the key sent, and the refund is one of them (provenance.ts).
@@ -461,8 +489,16 @@ function Run({
     [],
   );
   const saveNetwork = useCallback(
-    (record: V1DeploymentRecord) => {
+    (record: V1DeploymentRecord, initial = false) => {
       try {
+        const saved = customNetworkFor(session.chainId);
+        if (
+          saved &&
+          saved.record.deployer !== session.address &&
+          !(initial && saved.record.deployer === session.replaceDeployer)
+        ) {
+          throw new Error("Another deployment is saved for this chain");
+        }
         upsertCustomNetwork({
           chainId: session.chainId,
           name: session.name,
@@ -470,7 +506,7 @@ function Run({
           currencySymbol: session.currencySymbol,
           blockExplorerUrl: session.blockExplorerUrl,
           record,
-          lenses: [record.deployer],
+          lenses: [],
         });
         setSaveError(undefined);
       } catch (e) {
@@ -489,7 +525,7 @@ function Run({
       setBusy(true);
       setKeyFunded(false);
       try {
-        const { sent, left, refunded } = await withKeyLock(session.address, () => refundSession(session, bundle, to));
+        const { sent, left, refunded } = await withKeyLock(session, () => refundSession(session, bundle, to));
         if (record) saveNetwork(sessionRecord(session, bundle));
         if (!refunded) {
           // Keep the key: deleting it now would lose what is still on it.
@@ -523,7 +559,7 @@ function Run({
     cancel.current = false;
     setPhase({ kind: "running", session });
     try {
-      const record = await withKeyLock(session.address, () =>
+      const record = await withKeyLock(session, () =>
         runSession(session, bundle, {
           log: m => setLog(l => [...l.slice(-200), m]),
           isCancelled: () => cancel.current,
@@ -531,7 +567,7 @@ function Run({
           onProgress: p => setProgress(prev => ({ ...prev, [p.stepId]: p.state })),
         }),
       );
-      saveNetwork(record);
+      saveNetwork(record, true);
       setPhase({ kind: "done", session, record });
       await refund(record);
     } catch (e) {
@@ -555,16 +591,21 @@ function Run({
 
   // Read back every owner role once the deploy is done.
   useEffect(() => {
-    if (!doneRecord) return;
+    setReadback(undefined);
+    if (!doneRecord || busy) return;
     let live = true;
     setReadbackError(undefined);
     void verifyDeployment(client as any, bundle, doneRecord)
-      .then(r => live && setReadback(r))
+      .then(r => {
+        if (!live) return;
+        setReadback(r);
+        if (refundedNow) updateDeploymentLenses(session.rpcUrl, doneRecord, r.defaultLenses);
+      })
       .catch(e => live && setReadbackError(short(e)));
     return () => {
       live = false;
     };
-  }, [client, bundle, doneRecord]);
+  }, [client, bundle, doneRecord, busy, refundedNow, session]);
 
   // Delete the refunded key a day after its refund, once that is a few blocks deep (session.ts).
   useEffect(() => {
@@ -585,21 +626,23 @@ function Run({
 
   if (phase.kind === "done") {
     const json = JSON.stringify(phase.record, null, 2);
-    const held = new Map((readback?.owners ?? []).map(o => [o.label, o.owner]));
+    const held = new Map((readback?.owners ?? []).map(o => [o.address, o.owner]));
+    const ownersChecked = readback?.codeOk && readback.ownersComplete && !readbackError;
+    const shareable = (refundedNow || keyGone) && !keyFunded && !busy;
     return (
       <section className="space-y-3">
         <div className="alert alert-success text-sm">
           EFS v1 is on {session.name}
           {readback?.immutable
             ? ", and nobody can change it."
-            : session.existingEas && readback?.owners.length === 0
+            : session.existingEas && ownersChecked && readback?.owners.length === 0
               ? ". Its contracts have no owners; the EAS it uses was already there, so this app can't vouch for it."
               : "."}
           {refundedNow &&
             ` ${fmt(phase.refunded)} went back to ${session.refundTo}. ${
               keyGone
                 ? "The deploy key is deleted."
-                : "The deploy key is kept for a day in case more funds arrive, then deleted."
+                : "Keep this page open or return after a day to check for late deposits and delete the key."
             }`}
         </div>
         {keyFunded && (
@@ -611,6 +654,11 @@ function Run({
           </div>
         )}
         {saveError && <div className="alert alert-warning text-sm">{saveError}</div>}
+        {!refundedNow && !phase.refundError && (
+          <button className="btn btn-sm btn-primary" disabled={busy} onClick={() => void refund(phase.record)}>
+            {busy ? "Refunding…" : "Finish refund"}
+          </button>
+        )}
         {phase.refundError && (
           <div className="alert alert-warning text-sm">
             The refund didn&apos;t go through: {phase.refundError}
@@ -620,10 +668,12 @@ function Run({
           </div>
         )}
         <div className="flex flex-wrap gap-2">
-          <a className="btn btn-sm btn-primary" href={`/#${session.chainId}/`}>
-            Open it
-          </a>
-          {(refundedNow || keyGone) && (
+          {!saveError && !busy && (readback || readbackError) && (
+            <a className="btn btn-sm btn-primary" href={`/#${session.chainId}/`}>
+              Open it
+            </a>
+          )}
+          {shareable && (
             <>
               <button className="btn btn-sm" onClick={() => void navigator.clipboard.writeText(json)}>
                 Copy deployment
@@ -639,7 +689,7 @@ function Run({
           )}
         </div>
         <p className="text-xs opacity-60">
-          {refundedNow || keyGone
+          {shareable
             ? "Share the deployment JSON so others can add this network on their Networks page."
             : "The deployment JSON is ready to share once the refund is done: it lists the refund too."}
         </p>
@@ -650,15 +700,25 @@ function Run({
               ? `(couldn't read them: ${readbackError})`
               : readback === undefined
                 ? "(reading…)"
-                : readback.owners.length === 0
-                  ? "· all 11 renounced"
-                  : `· ${readback.owners.length} still held`}
+                : !ownersChecked
+                  ? "· verification incomplete"
+                  : readback.owners.length === 0
+                    ? "· all 11 renounced"
+                    : `· ${readback.owners.length} still held`}
           </summary>
           <ul className="mt-2 space-y-0.5 text-xs">
             {ownerRoles(plan).map(r => (
               <li key={r.id}>
                 {r.label}:{" "}
-                {readback === undefined ? "…" : held.has(r.label) ? <code>{held.get(r.label)}</code> : "none"}
+                {held.has(r.address) ? (
+                  <code>{held.get(r.address)}</code>
+                ) : ownersChecked ? (
+                  "none"
+                ) : readback || readbackError ? (
+                  "unknown"
+                ) : (
+                  "…"
+                )}
               </li>
             ))}
           </ul>
@@ -751,14 +811,14 @@ function Run({
           </button>
         )}
         {phase.kind === "stopped" && !phase.unrecoverable && (
-          <button className="btn btn-sm btn-primary" onClick={() => void deploy()}>
+          <button className="btn btn-sm btn-primary" disabled={busy || session.retired} onClick={() => void deploy()}>
             Resume
           </button>
         )}
         {(phase.kind === "fund" || phase.kind === "stopped") && (
           <button
             className="btn btn-sm"
-            disabled={!balance || busy}
+            disabled={(!balance && !session.retired) || busy}
             onClick={() => {
               const midDeploy = session.txs.length > 0 && !session.deployed && !session.retired;
               if (
@@ -773,13 +833,7 @@ function Run({
           </button>
         )}
         {(phase.kind === "fund" || phase.kind === "stopped") && (
-          <button
-            className="btn btn-sm btn-ghost"
-            onClick={() => {
-              saveSession(session);
-              setPhase({ kind: "setup" });
-            }}
-          >
+          <button className="btn btn-sm btn-ghost" disabled={busy} onClick={() => setPhase({ kind: "setup" })}>
             Back
           </button>
         )}
@@ -795,8 +849,8 @@ function KeyBackup({ session }: { session: DeploySession }) {
     <details className="text-xs opacity-70">
       <summary className="cursor-pointer">Key backup</summary>
       <p className="mt-1">
-        The key is kept in this browser until a day after its refund, in case more funds arrive, then deleted. If you
-        clear this site&apos;s data first, any funds on it are lost unless you saved it.
+        Return to this page a day after the refund to check for late deposits and delete the key. If you clear this
+        site&apos;s data first, any funds on it are lost unless you saved it.
       </p>
       <button className="btn btn-xs mt-1" onClick={() => void navigator.clipboard.writeText(session.privateKey)}>
         Copy the private key

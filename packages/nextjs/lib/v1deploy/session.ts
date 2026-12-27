@@ -25,6 +25,8 @@ export interface DeploySession {
   name: string;
   currencySymbol: string;
   blockExplorerUrl?: string;
+  /** Existing deployment the visitor agreed to replace when starting this run. */
+  replaceDeployer?: `0x${string}`;
   /** An EAS already on the chain to reuse, with its registry. Omitted: the deploy brings its own. */
   existingEas?: { eas: `0x${string}`; schemaRegistry: `0x${string}` };
   demoContent: boolean;
@@ -36,8 +38,7 @@ export interface DeploySession {
   deployed?: boolean;
   /** The block the refund landed in (decimal string). The key is kept until it has settled. */
   refundedAt?: string;
-  /** What the refund may leave on the key (decimal wei): the unused part of an OP-Stack data-fee
-   * reserve or of the refund's own gas, else 0. */
+  /** Actual remainder at the refund block (decimal wei), never the maximum fee reserve. */
   allowedLeft?: string;
   /** Refunded before the deploy finished: its nonces no longer fit the plan, so it can only refund. */
   retired?: boolean;
@@ -65,6 +66,11 @@ export function newSession(fields: Omit<DeploySession, "privateKey" | "address" 
 
 export function saveSession(s: DeploySession): void {
   window.localStorage.setItem(PREFIX + s.address.toLowerCase(), JSON.stringify(s));
+}
+
+/** A tab can outlive another tab's deploy, refund or deletion of this key. */
+export function isCurrentSession(s: DeploySession): boolean {
+  return window.localStorage.getItem(PREFIX + s.address.toLowerCase()) === JSON.stringify(s);
 }
 
 export function listSessions(): DeploySession[] {

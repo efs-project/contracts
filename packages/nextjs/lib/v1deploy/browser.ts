@@ -12,7 +12,7 @@ import {
   REFUND_KEEP_SECONDS,
   REFUND_SETTLE_BLOCKS,
   destroySession,
-  listSessions,
+  isCurrentSession,
   saveSession,
 } from "./session";
 import {
@@ -26,12 +26,13 @@ import {
   keccak256,
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
+import { networkCurrency } from "~~/utils/efs/customNetworks";
 
 export function sessionChain(s: DeploySession): Chain {
   return {
     id: s.chainId,
     name: s.name,
-    nativeCurrency: { name: s.currencySymbol, symbol: s.currencySymbol, decimals: 18 },
+    nativeCurrency: networkCurrency(s.chainId, s.currencySymbol),
     rpcUrls: { default: { http: [s.rpcUrl] } },
   };
 }
@@ -78,12 +79,16 @@ export async function pruneTxs(s: DeploySession, client: PublicClient): Promise<
  * Run `fn` holding this key's lock, so two tabs (or a double click) can't deploy or refund the same
  * key at once. Throws if another holder has it.
  */
-export async function withKeyLock<T>(address: string, fn: () => Promise<T>): Promise<T> {
+export async function withKeyLock<T>(s: DeploySession, fn: () => Promise<T>): Promise<T> {
   const locks = typeof navigator !== "undefined" ? navigator.locks : undefined;
-  if (!locks) return fn();
-  return locks.request(`efs.v1.deployKey.${address.toLowerCase()}`, { ifAvailable: true }, async lock => {
-    if (!lock) throw new Error("This deploy key is busy in another tab or action. Wait for it to finish.");
+  const run = () => {
+    if (!isCurrentSession(s)) throw new Error("This deploy changed in another tab. Reload before continuing.");
     return fn();
+  };
+  if (!locks) return run();
+  return locks.request(`efs.v1.deployKey.${s.address.toLowerCase()}`, { ifAvailable: true }, async lock => {
+    if (!lock) throw new Error("This deploy key is busy in another tab or action. Wait for it to finish.");
+    return run();
   });
 }
 
@@ -91,9 +96,12 @@ export function sessionContext(
   s: DeploySession,
   bundle: V1DeployBundle,
   hooks: Pick<EngineContext, "log" | "isCancelled" | "onReceipt">,
+  refund = false,
 ): { ctx: EngineContext; plan: DeployPlan; steps: Step[] } {
   // Record each hash the moment it is sent, so a crash right after can't lose it from the proof.
   const onSent = (hash: `0x${string}`) => {
+    // Mark the key before a refund is broadcast so a crash cannot offer Resume.
+    if (refund && !s.deployed) s.retired = true;
     if (!s.txs.includes(hash)) s.txs.push(hash);
     saveSession(s);
   };
@@ -130,6 +138,7 @@ export async function runSession(
   bundle: V1DeployBundle,
   hooks: Pick<EngineContext, "log" | "isCancelled" | "onReceipt"> & { onProgress?: (p: RunProgress) => void },
 ): Promise<V1DeploymentRecord> {
+  if (s.retired || s.refundedAt || s.deployed) throw new Error("This key can only refund.");
   const { ctx, plan, steps } = sessionContext(s, bundle, hooks);
   await pruneTxs(s, ctx.publicClient as PublicClient);
   await runSteps(ctx, steps, hooks.onProgress);
@@ -140,24 +149,27 @@ export async function runSession(
 
 /** Send the key's balance home, and mark the session refunded (the key itself is kept, see below). */
 export async function refundSession(s: DeploySession, bundle: V1DeployBundle, to: `0x${string}`) {
-  const { ctx } = sessionContext(s, bundle, { log: () => {} });
+  const { ctx } = sessionContext(s, bundle, { log: () => {} }, true);
   // A refund starts unmarked: a stale mark from an earlier refund must not let this one's leftover
   // be deleted with the key.
   s.refundedAt = undefined;
   s.allowedLeft = undefined;
   saveSession(s);
   const result = await refundAll(ctx, to);
-  if (result.hash && !s.deployed) s.retired = true;
   await pruneTxs(s, ctx.publicClient as PublicClient);
   // Nothing was on the key: count it refunded from now, so it settles.
   const block =
     result.block ?? (result.left <= result.allowedLeft ? await ctx.publicClient.getBlockNumber() : undefined);
-  if (block !== undefined && result.left <= result.allowedLeft) {
-    s.refundedAt = block.toString();
-    s.allowedLeft = result.allowedLeft.toString();
-    saveSession(s);
-  }
-  return { ...result, refunded: s.refundedAt !== undefined && result.left <= result.allowedLeft };
+  if (block !== undefined) markRefunded(s, block, result);
+  return { ...result, refunded: s.refundedAt !== undefined };
+}
+
+export function markRefunded(s: DeploySession, block: bigint, result: { left: bigint; allowedLeft: bigint }) {
+  if (result.left > result.allowedLeft) return;
+  s.refundedAt = block.toString();
+  // Any increase after this block is new money, even inside the fee reserve.
+  s.allowedLeft = result.left.toString();
+  saveSession(s);
 }
 
 /**
@@ -171,28 +183,35 @@ export async function settleSession(
   client: PublicClient = createPublicClient({ chain: sessionChain(s), transport: http(s.rpcUrl, { timeout: 20_000 }) }),
 ): Promise<"deleted" | "settling" | "funded"> {
   if (s.refundedAt === undefined) return "funded";
+  // A later poll in this same tab can unmark the live session while this one awaits RPC.
+  // The lock must compare the copy we started with, including its original refund block.
+  const snapshot = { ...s, txs: [...s.txs] };
+  const refundBlockNumber = BigInt(s.refundedAt);
   // A restarted dev chain or a changed URL answers for another chain; never delete on its word.
   if ((await client.getChainId()) !== s.chainId) return "settling";
   const head = await client.getBlockNumber();
+  if (head < refundBlockNumber) return "settling";
   const balance = await client.getBalance({ address: s.address, blockNumber: head });
-  if (balance > BigInt(s.allowedLeft ?? "0")) {
-    s.refundedAt = undefined;
-    saveSession(s);
-    return "funded";
+  if (balance > BigInt(snapshot.allowedLeft ?? "0")) {
+    return withKeyLock(snapshot, async () => {
+      s.refundedAt = undefined;
+      saveSession(s);
+      return "funded" as const;
+    });
   }
-  if (head < BigInt(s.refundedAt) + REFUND_SETTLE_BLOCKS) return "settling";
+  if (head < refundBlockNumber + REFUND_SETTLE_BLOCKS) return "settling";
   // ...and a day of chain time since the refund, for money still on its way. Chain time, so a
   // wrong clock on this computer can't shorten it.
   const [refundBlock, headBlock] = await Promise.all([
-    client.getBlock({ blockNumber: BigInt(s.refundedAt) }),
+    client.getBlock({ blockNumber: refundBlockNumber }),
     client.getBlock({ blockNumber: head }),
   ]);
   if (headBlock.timestamp < refundBlock.timestamp + REFUND_KEEP_SECONDS) return "settling";
   // Another tab may have reopened the key since this read began; delete only the copy we checked.
-  const stored = listSessions().find(x => x.address === s.address);
-  if (!stored || stored.refundedAt !== s.refundedAt || stored.txs.length !== s.txs.length) return "settling";
-  destroySession(s.address);
-  return "deleted";
+  return withKeyLock(snapshot, async () => {
+    destroySession(s.address);
+    return "deleted" as const;
+  });
 }
 
 export function sessionRecord(s: DeploySession, bundle: V1DeployBundle): V1DeploymentRecord {

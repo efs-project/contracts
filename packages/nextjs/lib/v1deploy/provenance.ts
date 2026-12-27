@@ -11,7 +11,7 @@
  * its length) and that every entry is one the deploy makes:
  *  - a creation whose input is exactly the bundled creation code plus the planned arguments, at
  *    the planned nonce, creating the planned address;
- *  - one of the deploy's own calls, with exactly the calldata the plan gives, each at most once;
+ *  - one of the deploy's own calls with the planned calldata, including retries;
  *  - an attestation through EAS (`attest` / `multiAttest`), which is how demo content is written;
  *  - with demo content, after every planned creation: a storage chunk holding exactly one demo
  *    file (its sha256 is pinned in demo.ts; the init code only returns 0x00 plus those bytes), and
