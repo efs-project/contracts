@@ -2,10 +2,20 @@
  * Run a {@link DeploySession} in the browser: clients over the session's RPC URL, the plan, the
  * steps, and the record (ADR-0072).
  */
+import { fundingMinimum } from "./budget";
 import type { V1DeployBundle } from "./bundle";
 import { demoContentSteps } from "./demo";
-import { type EngineContext, type RunProgress, type Step, buildSteps, refundAll, runSteps } from "./engine";
+import {
+  DeployStopped,
+  type EngineContext,
+  type RunProgress,
+  type Step,
+  buildSteps,
+  refundAll,
+  runSteps,
+} from "./engine";
 import { type DeployPlan, buildDeployPlan } from "./plan";
+import { checkDeployPrice } from "./priceCheck";
 import { type V1DeploymentRecord, recordFromPlan } from "./record";
 import {
   type DeploySession,
@@ -22,6 +32,7 @@ import {
   createPublicClient,
   createWalletClient,
   encodeFunctionData,
+  formatUnits,
   http,
   keccak256,
 } from "viem";
@@ -145,6 +156,55 @@ export async function runSession(
   s.deployed = true;
   saveSession(s);
   return recordFromPlan(plan, { ownership: "renounce", demoContent: s.demoContent, txs: s.txs });
+}
+
+/** What {@link deploySession} reads from the chain before it starts. */
+export interface PricingClient {
+  getBlock(): Promise<{ gasLimit: bigint }>;
+  estimateGas(args: { account: `0x${string}`; data: `0x${string}` }): Promise<bigint>;
+  getBalance(args: { address: `0x${string}` }): Promise<bigint>;
+  getGasPrice(): Promise<bigint>;
+}
+
+/**
+ * Deploy or resume: price the deploy on the chain again, then run it, all under the key lock.
+ *
+ * The person may come back to a funded key after the chain's prices moved. The check saves the
+ * new estimate into the session, so it runs inside the lock, after the lock has checked that this
+ * tab's copy is still the stored one: a stale tab then stops having written nothing.
+ */
+export async function deploySession(
+  s: DeploySession,
+  bundle: V1DeployBundle,
+  client: PricingClient,
+  currency: { decimals: number; symbol: string },
+  hooks: Pick<EngineContext, "log" | "isCancelled" | "onReceipt"> & { onProgress?: (p: RunProgress) => void },
+): Promise<V1DeploymentRecord> {
+  return withKeyLock(s, async () => {
+    const block = await client.getBlock();
+    const price = await checkDeployPrice(client, bundle, {
+      chainId: s.chainId,
+      existingEas: s.existingEas,
+      blockGasLimit: block.gasLimit,
+    });
+    if (!price.ok) throw new DeployStopped("price", price.message);
+    if (s.routerGas !== price.routerGas.toString()) {
+      s.routerGas = price.routerGas.toString();
+      saveSession(s);
+    }
+    if (s.txs.length === 0) {
+      const [held, nowPrice] = await Promise.all([client.getBalance({ address: s.address }), client.getGasPrice()]);
+      const need = fundingMinimum(nowPrice, s.demoContent, price.budgets);
+      if (held < need) {
+        const amount = (v: bigint) => `${formatUnits(v, currency.decimals)} ${currency.symbol}`;
+        throw new DeployStopped(
+          "price",
+          `The deploy now needs at least ${amount(need)} on the key, which holds ${amount(held)}. Nothing was sent. Send the difference, then resume.`,
+        );
+      }
+    }
+    return runSession(s, bundle, hooks);
+  });
 }
 
 /** Send the key's balance home, and mark the session refunded (the key itself is kept, see below). */

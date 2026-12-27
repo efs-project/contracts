@@ -1085,5 +1085,56 @@ describe("V1 browser deploy (ADR-0072)", function () {
         await rpc.close();
       }
     });
+    it("re-prices a stale tab's Deploy under the key lock, so it writes nothing", async function () {
+      const g = globalThis as { window?: unknown };
+      const before = g.window;
+      const store = new Map<string, string>();
+      g.window = {
+        localStorage: {
+          get length() {
+            return store.size;
+          },
+          key: (i: number) => [...store.keys()][i] ?? null,
+          getItem: (k: string) => store.get(k) ?? null,
+          setItem: (k: string, v: string) => void store.set(k, v),
+          removeItem: (k: string) => void store.delete(k),
+        },
+      };
+      try {
+        const { newSession, listSessions, saveSession } = await import("../../nextjs/lib/v1deploy/session");
+        const { deploySession } = await import("../../nextjs/lib/v1deploy/browser");
+        const s = newSession({
+          chainId: 31337,
+          rpcUrl: "http://unused.invalid",
+          name: "Hardhat",
+          currencySymbol: "ETH",
+          demoContent: false,
+        });
+        const [staleTab] = listSessions();
+        // The other tab sent a transaction and retired the key.
+        s.txs.push("0x1234");
+        s.retired = true;
+        saveSession(s);
+        const stored = new Map(store);
+        // The chain now prices the router differently from what the stale tab last saw.
+        const calls: string[] = [];
+        const client = {
+          getBlock: async () => (calls.push("getBlock"), { gasLimit: 200_000_000n }),
+          estimateGas: async () => (calls.push("estimateGas"), V1_ROUTER_CREATION_GAS * 3n),
+          getBalance: async () => (calls.push("getBalance"), 10n ** 20n),
+          getGasPrice: async () => (calls.push("getGasPrice"), 1n),
+        };
+        const quiet = { log: () => undefined, isCancelled: () => false, onReceipt: () => undefined };
+        const err = await deploySession(staleTab, bundle, client, { decimals: 18, symbol: "ETH" }, quiet).then(
+          () => undefined,
+          (e: Error) => e,
+        );
+        expect(err?.message).to.equal("This deploy changed in another tab. Reload before continuing.");
+        expect([...store.entries()]).to.deep.equal([...stored.entries()]);
+        expect(calls).to.deep.equal([]);
+      } finally {
+        g.window = before;
+      }
+    });
   });
 });
