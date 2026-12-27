@@ -568,40 +568,42 @@ function Run({
     cancel.current = false;
     setPhase({ kind: "running", session });
     try {
-      // Priced again: the person may come back to a funded key after the chain's prices moved.
-      const block = await client.getBlock();
-      const price = await checkDeployPrice(client, bundle, {
-        chainId: session.chainId,
-        existingEas: session.existingEas,
-        blockGasLimit: block.gasLimit,
-      });
-      if (!price.ok) throw new DeployStopped("price", price.message);
-      if (session.routerGas !== price.routerGas.toString()) {
-        session.routerGas = price.routerGas.toString();
-        saveSession(session);
-      }
-      if (session.txs.length === 0) {
-        const [held, nowPrice] = await Promise.all([
-          client.getBalance({ address: session.address }),
-          client.getGasPrice(),
-        ]);
-        const need = fundingMinimum(nowPrice, session.demoContent, price.budgets);
-        if (held < need) {
-          const amount = (v: bigint) => `${formatUnits(v, decimals)} ${symbol}`;
-          throw new DeployStopped(
-            "price",
-            `The deploy now needs at least ${amount(need)} on the key, which holds ${amount(held)}. Nothing was sent. Send the difference, then resume.`,
-          );
+      // Inside the key lock, after its current-session check: a stale tab must not save over a
+      // newer copy of this session.
+      const record = await withKeyLock(session, async () => {
+        // Priced again: the person may come back to a funded key after the chain's prices moved.
+        const block = await client.getBlock();
+        const price = await checkDeployPrice(client, bundle, {
+          chainId: session.chainId,
+          existingEas: session.existingEas,
+          blockGasLimit: block.gasLimit,
+        });
+        if (!price.ok) throw new DeployStopped("price", price.message);
+        if (session.routerGas !== price.routerGas.toString()) {
+          session.routerGas = price.routerGas.toString();
+          saveSession(session);
         }
-      }
-      const record = await withKeyLock(session, () =>
-        runSession(session, bundle, {
+        if (session.txs.length === 0) {
+          const [held, nowPrice] = await Promise.all([
+            client.getBalance({ address: session.address }),
+            client.getGasPrice(),
+          ]);
+          const need = fundingMinimum(nowPrice, session.demoContent, price.budgets);
+          if (held < need) {
+            const amount = (v: bigint) => `${formatUnits(v, decimals)} ${symbol}`;
+            throw new DeployStopped(
+              "price",
+              `The deploy now needs at least ${amount(need)} on the key, which holds ${amount(held)}. Nothing was sent. Send the difference, then resume.`,
+            );
+          }
+        }
+        return runSession(session, bundle, {
           log: m => setLog(l => [...l.slice(-200), m]),
           isCancelled: () => cancel.current,
           onReceipt: r => setSpent(s => s + r.gasUsed * r.effectiveGasPrice),
           onProgress: p => setProgress(prev => ({ ...prev, [p.stepId]: p.state })),
-        }),
-      );
+        });
+      });
       saveNetwork(record);
       setPhase({ kind: "done", session, record });
       await refund(record);
