@@ -90,7 +90,7 @@ export function computeAllSchemaUIDs(proxies: Record<ResolverName, `0x${string}`
   return out;
 }
 
-/** The scaffolding SystemAccount.bootstrap authors: root → tags, transports → 12 transports, tags/system. */
+/** The scaffolding SystemAccount.bootstrap authors: root → tags, transports → 12 transports. */
 export const BOOTSTRAP_SCAFFOLDING: readonly { name: string; parentIndex: number }[] = [
   { name: "root", parentIndex: -1 },
   { name: "tags", parentIndex: 0 },
@@ -107,5 +107,4 @@ export const BOOTSTRAP_SCAFFOLDING: readonly { name: string; parentIndex: number
   { name: "rsync", parentIndex: 2 },
   { name: "bittorrent", parentIndex: 2 },
   { name: "data", parentIndex: 2 },
-  { name: "system", parentIndex: 1 },
 ];
