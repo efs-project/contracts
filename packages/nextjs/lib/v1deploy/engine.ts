@@ -524,8 +524,9 @@ export async function refundAll(
   }
   for (const [i, keepBack] of keepBacks.entries()) {
     const value = balance - gas * price - keepBack;
-    // Less than a transfer's fee: sending it would cost more than it returns, so it may stay.
-    if (value <= 0n) return { sent: 0n, left: await left(), allowedLeft: balance };
+    // Less than a transfer's fee at this moment's price: nothing to send now. The key is kept (the
+    // price may fall); only the person can choose to forget it.
+    if (value <= 0n) return { sent: 0n, left: await left(), allowedLeft: 0n };
     let hash: Hex;
     try {
       hash = await ctx.walletClient.sendTransaction({

@@ -31,7 +31,7 @@ import { hasExtraDataFee, knownMainnet } from "~~/lib/v1deploy/chainFacts";
 import { DEMO_FILES } from "~~/lib/v1deploy/demo";
 import { CANCELLED, DeployStopped, type RunProgress, ownerRoles } from "~~/lib/v1deploy/engine";
 import type { V1DeploymentRecord } from "~~/lib/v1deploy/record";
-import { type DeploySession, listSessions, newSession, saveSession } from "~~/lib/v1deploy/session";
+import { type DeploySession, destroySession, listSessions, newSession, saveSession } from "~~/lib/v1deploy/session";
 import { type VerifyResult, verifyDeployment } from "~~/lib/v1deploy/verify";
 import { RESERVED_CHAIN_IDS, customNetworkFor, upsertCustomNetwork, validateRpcUrl } from "~~/utils/efs/customNetworks";
 
@@ -106,6 +106,19 @@ export function DeployPage() {
                 {s.name} (chain {s.chainId}) · key <code>{s.address.slice(0, 10)}…</code>
                 {s.refundedAt && " · refunded, deleted after a few blocks"}
               </span>
+              <button
+                className="btn btn-xs btn-ghost"
+                onClick={() => {
+                  const ok = window.confirm(
+                    `Forget the deploy key ${s.address}? Anything still on it on chain ${s.chainId} is lost unless you copied the key.`,
+                  );
+                  if (!ok) return;
+                  destroySession(s.address);
+                  setUnfinished(listSessions());
+                }}
+              >
+                Forget
+              </button>
               {!s.refundedAt && (
                 <button
                   className="btn btn-xs"

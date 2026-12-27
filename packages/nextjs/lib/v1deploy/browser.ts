@@ -142,7 +142,7 @@ export async function refundSession(s: DeploySession, bundle: V1DeployBundle, to
   const result = await refundAll(ctx, to);
   if (result.hash && !s.deployed) s.retired = true;
   await pruneTxs(s, ctx.publicClient as PublicClient);
-  // Nothing (or less than a transfer's fee) was on the key: count it refunded from now, so it settles.
+  // Nothing was on the key: count it refunded from now, so it settles.
   const block =
     result.block ?? (result.left <= result.allowedLeft ? await ctx.publicClient.getBlockNumber() : undefined);
   if (block !== undefined && result.left <= result.allowedLeft) {

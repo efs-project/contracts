@@ -193,3 +193,35 @@ export async function checkProvenance(
   }
   return { proven: problems.length === 0, problems };
 }
+
+const easNonceAbi = [
+  {
+    type: "function",
+    name: "getNonce",
+    stateMutability: "view",
+    inputs: [{ name: "account", type: "address" }],
+    outputs: [{ type: "uint256" }],
+  },
+] as const;
+
+/**
+ * Whether the deployer can still stand as a default lens: its key has sent nothing beyond the
+ * recorded deploy (nonce equals the list), and it has signed no delegated EAS attestation or
+ * revocation (EAS's delegation nonce is 0; a browser deploy never uses one). Someone who kept the
+ * key could otherwise post under the lens later. Any failed read answers no.
+ *
+ * This holds at the moment it is read: a delegated signature relayed afterwards is caught at the
+ * next check (each time the Explorer opens the network).
+ */
+export async function deployerLensHolds(client: PublicClient, record: V1DeploymentRecord): Promise<boolean> {
+  if (record.txs === undefined) return false;
+  try {
+    const [count, easNonce] = await Promise.all([
+      client.getTransactionCount({ address: record.deployer }),
+      client.readContract({ address: record.eas, abi: easNonceAbi, functionName: "getNonce", args: [record.deployer] }),
+    ]);
+    return count === record.txs.length && easNonce === 0n;
+  } catch {
+    return false;
+  }
+}

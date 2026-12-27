@@ -35,7 +35,7 @@ import {
 } from "../../nextjs/lib/v1deploy/engine";
 import { type DeployPlan, buildDeployPlan } from "../../nextjs/lib/v1deploy/plan";
 import { DEMO_FILES, demoContentSteps } from "../../nextjs/lib/v1deploy/demo";
-import { planForRecord } from "../../nextjs/lib/v1deploy/provenance";
+import { deployerLensHolds, planForRecord } from "../../nextjs/lib/v1deploy/provenance";
 import { recordFromPlan } from "../../nextjs/lib/v1deploy/record";
 import * as web from "../../nextjs/lib/v1deploy/schemas";
 import { verifyDeployment } from "../../nextjs/lib/v1deploy/verify";
@@ -510,6 +510,50 @@ describe("V1 browser deploy (ADR-0072)", function () {
       expect(() => planForRecord(bundle, claimed)).to.throw(/not where a deploy from/);
       const result = await verifyDeployment(d.c.publicClient as any, bundle, claimed);
       expect(result.proven).to.equal(false);
+    });
+
+    it("the deployer lens lapses once the key sends or signs anything more", async () => {
+      const d = await fullDeploy(bundle);
+      expect(await deployerLensHolds(d.c.publicClient as any, d.record)).to.equal(true);
+      expect(await deployerLensHolds(d.c.publicClient as any, { ...d.record, txs: undefined })).to.equal(false);
+      // A transaction beyond the record (the key was kept).
+      const [funder] = await ethers.getSigners();
+      await d.c.walletClient.sendTransaction({
+        account: d.c.account,
+        chain: d.c.walletClient.chain,
+        to: funder.address as `0x${string}`,
+        value: 1n,
+      });
+      expect(await deployerLensHolds(d.c.publicClient as any, d.record)).to.equal(false);
+      // A delegated EAS signature relayed by someone else moves EAS's nonce instead.
+      const fresh = await fullDeploy(bundle);
+      const eas = await ethers.getContractAt(
+        ["function increaseNonce(uint256)", "function getNonce(address) view returns (uint256)"],
+        fresh.record.eas,
+      );
+      await fund(fresh.c.account.address, "1");
+      await fresh.c.walletClient.writeContract({
+        account: fresh.c.account,
+        chain: fresh.c.walletClient.chain,
+        address: fresh.record.eas,
+        abi: [
+          {
+            type: "function",
+            name: "increaseNonce",
+            stateMutability: "nonpayable",
+            inputs: [{ name: "n", type: "uint256" }],
+            outputs: [],
+          },
+        ],
+        functionName: "increaseNonce",
+        args: [1n],
+      });
+      expect(await eas.getNonce(fresh.c.account.address)).to.equal(1n);
+      // Its key also moved (the call above), so check the EAS half alone with a record that counts it.
+      const txsPlusOne = [...fresh.record.txs!, fresh.record.txs![0]];
+      expect(await deployerLensHolds(fresh.c.publicClient as any, { ...fresh.record, txs: txsPlusOne })).to.equal(
+        false,
+      );
     });
 
     it("verify refuses a record that names the wrong code", async () => {

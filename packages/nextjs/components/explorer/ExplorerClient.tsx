@@ -16,6 +16,7 @@ import { useContainerName } from "~~/hooks/efs/useContainerName";
 import { useHashRoute } from "~~/hooks/efs/useHashRoute";
 import { useRouteChain } from "~~/hooks/efs/useRouteChain";
 import { useDeployedContractInfo, useScaffoldReadContract, useTargetNetwork } from "~~/hooks/scaffold-eth";
+import { deployerLensHolds } from "~~/lib/v1deploy/provenance";
 import {
   ClassifiedContainer,
   EFS_CONTENT_LENS,
@@ -167,19 +168,17 @@ export default function ExplorerClient() {
   // See the matching note at `defaultLensesForContainer` in utils/efs/containers.ts.
   // A network added in Settings → Networks (ADR-0072) adds one default lens: the deploy key that
   // wrote its demo content, after the EFS content account and before SystemAccount.
-  // The lens holds only while the key has sent nothing beyond its recorded deploy: a key someone
-  // kept could otherwise post under it later. Until that one read answers, the lens is left out.
+  // The lens holds only while the key has sent or signed nothing beyond its recorded deploy
+  // (deployerLensHolds): a key someone kept could otherwise post under it later. Until that read
+  // answers, the lens is left out.
   const customNetwork = useMemo(() => customNetworkFor(targetNetwork.id), [targetNetwork.id]);
   const [customLenses, setCustomLenses] = useState<string[]>();
   useEffect(() => {
     setCustomLenses(undefined);
     const n = customNetwork;
-    if (!n?.lenses.length || !publicClient || n.record.txs === undefined) return;
+    if (!n?.lenses.length || !publicClient) return;
     let live = true;
-    void publicClient
-      .getTransactionCount({ address: n.record.deployer })
-      .then(count => live && count === n.record.txs!.length && setCustomLenses(n.lenses))
-      .catch(() => {});
+    void deployerLensHolds(publicClient as any, n.record).then(ok => live && ok && setCustomLenses(n.lenses));
     return () => {
       live = false;
     };

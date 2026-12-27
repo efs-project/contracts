@@ -9,7 +9,7 @@ import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { createPublicClient, http } from "viem";
 import { loadV1DeployBundle } from "~~/lib/v1deploy/bundle";
-import { planForRecord } from "~~/lib/v1deploy/provenance";
+import { deployerLensHolds, planForRecord } from "~~/lib/v1deploy/provenance";
 import { parseRecord } from "~~/lib/v1deploy/record";
 import { type VerifyResult, verifyDeployment } from "~~/lib/v1deploy/verify";
 import {
@@ -262,7 +262,7 @@ function AddNetworkForm() {
         // a deploy from some other tool: no default lens
       }
       // ...and only when the whole history is proven, through an RPC the visitor entered.
-      const lens = madeByDeployer && result.proven;
+      const lens = madeByDeployer && result.proven && (await deployerLensHolds(client as any, v.network.record));
       setPending({ network: { ...v.network, lenses: lens ? [v.network.record.deployer] : [] }, result });
     } catch (e) {
       setError(`Couldn't read the chain: ${e instanceof Error ? e.message.split("\n")[0] : String(e)}`);
