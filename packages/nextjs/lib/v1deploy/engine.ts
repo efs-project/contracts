@@ -30,6 +30,7 @@ import {
   encodeFunctionData,
   getAddress,
 } from "viem";
+import { estimateL1Fee } from "viem/op-stack";
 
 export { ADMIN_SLOT, IMPLEMENTATION_SLOT, proxyAdminOf };
 
@@ -459,21 +460,33 @@ export async function runSteps(
   }
 }
 
+/** The OP Stack's GasPriceOracle predeploy, present on Optimism, Base and the other OP chains. */
+export const OP_GAS_PRICE_ORACLE = "0x420000000000000000000000000000000000000F" as const;
+
+/** Whether the chain adds an OP-Stack data fee on top of gas × gas price. */
+export async function hasOpDataFee(client: PublicClient): Promise<boolean> {
+  const code = await client.getCode({ address: OP_GAS_PRICE_ORACLE }).catch(() => undefined);
+  return !!code && code !== "0x";
+}
+
 /**
- * Send everything the key holds, minus the transfer's own fee, to `to`. Pins maxFee = priority fee,
- * so the fee is exactly gas × price and nothing is left. Chains that add a separate data fee (some
- * L2s) refuse that exact amount; the second try keeps back a 2% margin.
+ * Send the key's whole balance, less the fee, to `to`. Pins maxFee = priority fee, so the fee is
+ * exactly gas × price. `left` is the balance read back afterwards.
+ *
+ * On a chain with an OP-Stack data fee the transfer also pays that fee, which can't be priced
+ * exactly in advance, so the refund keeps back twice the oracle's estimate (a second try keeps
+ * back 2% of the balance). What the data fee doesn't use stays on the key; `allowedLeft` says how
+ * much may be left that way. Elsewhere `allowedLeft` is 0.
  */
-/**
- * Send the key's whole balance, less the fee, to `to`. `left` is the balance read back afterwards:
- * only when it is zero is the key safe to delete (a fee spike or a too-small balance leaves some).
- */
-export async function refundAll(ctx: EngineContext, to: Address): Promise<{ sent: bigint; hash?: Hex; left: bigint }> {
+export async function refundAll(
+  ctx: EngineContext,
+  to: Address,
+): Promise<{ sent: bigint; hash?: Hex; block?: bigint; left: bigint; allowedLeft: bigint }> {
   const account = ctx.walletClient.account;
   await waitForIdleNonce(ctx, "refund");
   const balance = await ctx.publicClient.getBalance({ address: account.address });
   const left = () => ctx.publicClient.getBalance({ address: account.address });
-  if (balance === 0n) return { sent: 0n, left: 0n };
+  if (balance === 0n) return { sent: 0n, left: 0n, allowedLeft: 0n };
   // A plain transfer to an address with no code costs exactly 21000, and an exact limit leaves no
   // unused-gas dust (some nodes estimate 21001). A contract recipient gets its estimate.
   const targetCode = await ctx.publicClient.getCode({ address: to });
@@ -481,9 +494,27 @@ export async function refundAll(ctx: EngineContext, to: Address): Promise<{ sent
     !targetCode || targetCode === "0x" ? 21_000n : await ctx.publicClient.estimateGas({ account, to, value: 1n });
   const gasPrice = await ctx.publicClient.getGasPrice();
   const price = gasPrice * 2n;
-  for (const keepBack of [0n, balance / 50n]) {
+  const fees = (await supports1559(ctx)) ? { maxFeePerGas: price, maxPriorityFeePerGas: price } : { gasPrice: price };
+  let keepBacks = [0n, balance / 50n];
+  if (await hasOpDataFee(ctx.publicClient)) {
+    // The chain object here names no oracle, so pass the predeploy's address explicitly.
+    const dataFee = await estimateL1Fee(
+      ctx.walletClient as any,
+      {
+        account,
+        chain: ctx.walletClient.chain,
+        gasPriceOracleAddress: OP_GAS_PRICE_ORACLE,
+        to,
+        value: balance - gas * price,
+        gas,
+        ...fees,
+      } as any,
+    );
+    keepBacks = [dataFee * 2n, dataFee * 4n > balance / 50n ? dataFee * 4n : balance / 50n];
+  }
+  for (const keepBack of keepBacks) {
     const value = balance - gas * price - keepBack;
-    if (value <= 0n) return { sent: 0n, left: await left() };
+    if (value <= 0n) return { sent: 0n, left: await left(), allowedLeft: 0n };
     try {
       const hash = await ctx.walletClient.sendTransaction({
         account,
@@ -491,17 +522,17 @@ export async function refundAll(ctx: EngineContext, to: Address): Promise<{ sent
         to,
         value,
         gas,
-        ...((await supports1559(ctx)) ? { maxFeePerGas: price, maxPriorityFeePerGas: price } : { gasPrice: price }),
+        ...fees,
       });
       ctx.onSent?.(hash);
       const receipt = await ctx.publicClient.waitForTransactionReceipt({ hash, timeout: 300_000 });
       if (receipt.status !== "success") throw new Error(`refund ${hash} reverted`);
-      return { sent: value, hash, left: await left() };
+      return { sent: value, hash, block: receipt.blockNumber, left: await left(), allowedLeft: keepBack };
     } catch (e) {
-      if (keepBack !== 0n) throw e;
+      if (keepBack === keepBacks[keepBacks.length - 1]) throw e;
     }
   }
-  return { sent: 0n, left: await left() };
+  return { sent: 0n, left: await left(), allowedLeft: 0n };
 }
 
 async function supports1559(ctx: EngineContext): Promise<boolean> {

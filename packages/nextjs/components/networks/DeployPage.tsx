@@ -11,7 +11,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { createPublicClient, formatUnits, getAddress, http, isAddress } from "viem";
 import { useAccount } from "wagmi";
-import { refundSession, runSession, sessionChain, sessionContext, sessionRecord } from "~~/lib/v1deploy/browser";
+import {
+  refundSession,
+  runSession,
+  sessionChain,
+  sessionContext,
+  sessionRecord,
+  settleSession,
+} from "~~/lib/v1deploy/browser";
 import {
   V1_DEMO_CONTENT_GAS_BUDGET,
   V1_DEPLOY_GAS_BUDGET,
@@ -19,9 +26,12 @@ import {
   fundingQuote,
 } from "~~/lib/v1deploy/budget";
 import { type V1DeployBundle, loadV1DeployBundle } from "~~/lib/v1deploy/bundle";
-import { CANCELLED, DeployStopped, type RunProgress } from "~~/lib/v1deploy/engine";
+import { hasExtraDataFee, knownMainnet } from "~~/lib/v1deploy/chainFacts";
+import { DEMO_FILES } from "~~/lib/v1deploy/demo";
+import { CANCELLED, DeployStopped, type RunProgress, ownerRoles } from "~~/lib/v1deploy/engine";
 import type { V1DeploymentRecord } from "~~/lib/v1deploy/record";
-import { type DeploySession, destroySession, listSessions, newSession, saveSession } from "~~/lib/v1deploy/session";
+import { type DeploySession, listSessions, newSession, saveSession } from "~~/lib/v1deploy/session";
+import { type VerifyResult, verifyDeployment } from "~~/lib/v1deploy/verify";
 import { RESERVED_CHAIN_IDS, upsertCustomNetwork, validateRpcUrl } from "~~/utils/efs/customNetworks";
 
 type Phase =
@@ -30,6 +40,9 @@ type Phase =
   | { kind: "running"; session: DeploySession }
   | { kind: "stopped"; session: DeploySession; message: string; unrecoverable: boolean }
   | { kind: "done"; session: DeploySession; record: V1DeploymentRecord; refunded?: bigint; refundError?: string };
+
+/** An IPFS path gateway serves every site from one origin, so any of them could read a stored key. */
+const onPathGateway = () => /^\/ip[fn]s\//.test(window.location.pathname);
 
 const short = (e: unknown) =>
   (e instanceof Error ? ((e as { shortMessage?: string }).shortMessage ?? e.message) : String(e)).split("\n")[0];
@@ -47,7 +60,16 @@ export function DeployPage() {
   // Reread the stored keys every time the page comes back to setup: one may have been refunded and
   // deleted (here or in another tab) since the list was last read.
   useEffect(() => {
-    if (phase.kind === "setup") setUnfinished(listSessions());
+    if (phase.kind !== "setup") return;
+    setUnfinished(listSessions());
+    // Refunded keys are deleted once their refund has settled (session.ts).
+    let live = true;
+    void Promise.all(listSessions().map(s => (s.refundedAt ? settleSession(s).catch(() => "settling") : null))).then(
+      () => live && setUnfinished(listSessions()),
+    );
+    return () => {
+      live = false;
+    };
   }, [phase.kind]);
 
   if (!mounted) return <div className="p-8" aria-busy="true" />;
@@ -72,6 +94,7 @@ export function DeployPage() {
             <div key={s.address} className="flex flex-wrap items-center gap-2 text-sm">
               <span>
                 {s.name} (chain {s.chainId}) · key <code>{s.address.slice(0, 10)}…</code>
+                {s.refundedAt && " · refunded, deleted after a few blocks"}
               </span>
               <button
                 className="btn btn-xs"
@@ -88,8 +111,16 @@ export function DeployPage() {
         </section>
       )}
 
+      {onPathGateway() && (
+        <div className="alert alert-error text-sm">
+          This page is open through an IPFS path gateway, where every site shares one origin and could read the deploy
+          key. Open it from its own domain to deploy.
+        </div>
+      )}
       {!bundle && <p className="text-sm opacity-70">Loading the contracts…</p>}
-      {bundle && phase.kind === "setup" && <SetupForm onReady={session => setPhase({ kind: "fund", session })} />}
+      {bundle && phase.kind === "setup" && !onPathGateway() && (
+        <SetupForm onReady={session => setPhase({ kind: "fund", session })} />
+      )}
       {bundle && phase.kind !== "setup" && <Run bundle={bundle} phase={phase} setPhase={setPhase} />}
     </div>
   );
@@ -106,6 +137,8 @@ function SetupForm({ onReady }: { onReady: (s: DeploySession) => void }) {
   const [reuseEas, setReuseEas] = useState(false);
   const [easAddress, setEasAddress] = useState("");
   const [easConfirmed, setEasConfirmed] = useState(false);
+  const [mainnet, setMainnet] = useState<{ chainId: number; name: string }>();
+  const [mainnetOk, setMainnetOk] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
 
@@ -124,6 +157,14 @@ function SetupForm({ onReady }: { onReady: (s: DeploySession) => void }) {
       const [chainId, block] = await Promise.all([client.getChainId(), client.getBlock()]);
       if (RESERVED_CHAIN_IDS.has(chainId)) {
         return setError(`Chain ${chainId} is one this app already serves; deploy to another chain.`);
+      }
+      const mainnetName = knownMainnet(chainId);
+      if (mainnetName && !(mainnetOk && mainnet?.chainId === chainId)) {
+        setMainnet({ chainId, name: mainnetName });
+        setMainnetOk(false);
+        return setError(
+          `This RPC is ${mainnetName} (chain ${chainId}), a mainnet. Confirm below to deploy with real funds.`,
+        );
       }
       if (block.gasLimit < V1_DEPLOY_MAX_TX_GAS) {
         return setError(
@@ -253,6 +294,19 @@ function SetupForm({ onReady }: { onReady: (s: DeploySession) => void }) {
           </label>
         </div>
       )}
+      {mainnet && (
+        <label className="label cursor-pointer justify-start gap-2">
+          <input
+            type="checkbox"
+            className="checkbox checkbox-sm"
+            checked={mainnetOk}
+            onChange={e => setMainnetOk(e.target.checked)}
+          />
+          <span className="label-text text-sm">
+            Deploy to {mainnet.name} with real funds. The contracts can never be changed or removed afterwards.
+          </span>
+        </label>
+      )}
       {error && <p className="text-error text-sm">{error}</p>}
       <button className="btn btn-sm btn-primary" disabled={busy || !rpcUrl} onClick={() => void start()}>
         {busy ? "Checking the chain…" : "Create the deploy key"}
@@ -283,7 +337,15 @@ function Run({
     () => createPublicClient({ chain: sessionChain(session), transport: http(session.rpcUrl, { timeout: 20_000 }) }),
     [session],
   );
-  const steps = useMemo(() => sessionContext(session, bundle, { log: () => {} }).steps, [session, bundle]);
+  const { steps, plan } = useMemo(() => sessionContext(session, bundle, { log: () => {} }), [session, bundle]);
+  const [extraFee, setExtraFee] = useState(false);
+  const [keyGone, setKeyGone] = useState(false);
+  const [readback, setReadback] = useState<VerifyResult>();
+  const mainnetName = knownMainnet(session.chainId);
+
+  useEffect(() => {
+    void hasExtraDataFee(client).then(setExtraFee);
+  }, [client]);
 
   // Balance and gas price, every 5 s while funding.
   useEffect(() => {
@@ -337,8 +399,8 @@ function Run({
     async (record?: V1DeploymentRecord) => {
       if (!session.refundTo) return;
       try {
-        const { sent, left } = await refundSession(session, bundle, session.refundTo);
-        if (left !== 0n) {
+        const { sent, left, refunded } = await refundSession(session, bundle, session.refundTo);
+        if (!refunded) {
           // Keep the key: deleting it now would lose what is still on it.
           const message = `${fmt(left)} is still on the deploy key (too little to cover the fee, or the fee rose). Try again later, or copy the key below.`;
           if (record)
@@ -352,8 +414,8 @@ function Run({
           else setPhase({ kind: "stopped", session, message, unrecoverable: true });
           return;
         }
+        // The key is kept, marked refunded, until the refund has settled; the effect below then deletes it.
         if (record) saveNetwork(sessionRecord(session, bundle));
-        destroySession(session.address);
         if (record) setPhase({ kind: "done", session, record: sessionRecord(session, bundle), refunded: sent });
         else setPhase({ kind: "setup" });
       } catch (e) {
@@ -394,8 +456,40 @@ function Run({
     }
   }, [session, bundle, setPhase, refund, saveNetwork]);
 
+  const doneRecord = phase.kind === "done" ? phase.record : undefined;
+  const refundedNow = phase.kind === "done" && phase.refunded !== undefined && !phase.refundError;
+
+  // Read back every owner role once the deploy is done.
+  useEffect(() => {
+    if (!doneRecord) return;
+    let live = true;
+    void verifyDeployment(client as any, bundle, doneRecord)
+      .then(r => live && setReadback(r))
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [client, bundle, doneRecord]);
+
+  // Delete the refunded key once its refund is a few blocks deep (session.ts).
+  useEffect(() => {
+    if (!refundedNow || keyGone) return;
+    let live = true;
+    const tick = async () => {
+      const state = await settleSession(session).catch(() => "settling" as const);
+      if (live && state === "deleted") setKeyGone(true);
+    };
+    void tick();
+    const id = setInterval(tick, 5000);
+    return () => {
+      live = false;
+      clearInterval(id);
+    };
+  }, [refundedNow, keyGone, session]);
+
   if (phase.kind === "done") {
     const json = JSON.stringify(phase.record, null, 2);
+    const held = new Map((readback?.owners ?? []).map(o => [o.label, o.owner]));
     return (
       <section className="space-y-3">
         <div className="alert alert-success text-sm">
@@ -403,9 +497,10 @@ function Run({
           {session.existingEas
             ? ". Its contracts have no owners; the EAS it uses was already there, so this app can't vouch for it."
             : ", and nobody can change it."}
-          {phase.refunded !== undefined &&
-            !phase.refundError &&
-            ` ${fmt(phase.refunded)} went back to ${session.refundTo}, and the deploy key is deleted.`}
+          {refundedNow &&
+            ` ${fmt(phase.refunded)} went back to ${session.refundTo}. ${
+              keyGone ? "The deploy key is deleted." : "The deploy key is deleted once the refund is a few blocks deep."
+            }`}
         </div>
         {phase.refundError && (
           <div className="alert alert-warning text-sm">
@@ -433,6 +528,28 @@ function Run({
         <p className="text-xs opacity-60">
           Share the deployment JSON so others can add this network on their Networks page.
         </p>
+        <details className="text-sm">
+          <summary className="cursor-pointer">
+            Owner roles{" "}
+            {readback === undefined
+              ? "(reading…)"
+              : readback.owners.length === 0
+                ? "· all 11 renounced"
+                : `· ${readback.owners.length} still held`}
+          </summary>
+          <ul className="mt-2 space-y-0.5 text-xs">
+            {ownerRoles(plan).map(r => (
+              <li key={r.id}>
+                {r.label}:{" "}
+                {readback === undefined ? "…" : held.has(r.label) ? <code>{held.get(r.label)}</code> : "none"}
+              </li>
+            ))}
+          </ul>
+          <p className="mt-2 text-xs opacity-70">
+            With no owners, nobody can upgrade, pause or repair these contracts. A bug found later stays in this deploy;
+            the fix is a new deploy on another chain.
+          </p>
+        </details>
       </section>
     );
   }
@@ -445,9 +562,14 @@ function Run({
     <section className="space-y-4">
       {phase.kind === "fund" && (
         <div className="space-y-2">
+          {mainnetName && (
+            <div className="alert alert-warning text-sm">This is {mainnetName}. The funds you send are real.</div>
+          )}
           <p className="text-sm">
-            Send at least <strong>{fmt(quote)}</strong> to the deploy key on {session.name} (chain {session.chainId}).
-            Anything not spent comes back to <code className="break-all">{session.refundTo}</code>.
+            Send at least <strong>{fmt(quote)}</strong> to the deploy key, on {session.name} (chain {session.chainId})
+            only. Anything not spent comes back to <code className="break-all">{session.refundTo}</code>.
+            {extraFee &&
+              " This chain also charges a data fee that the quote leaves out, so send a little more; a small part of it may stay on the key."}
           </p>
           <div className="flex flex-wrap items-center gap-2">
             <code className="break-all text-sm bg-base-200 px-2 py-1 rounded">{session.address}</code>
@@ -456,6 +578,26 @@ function Run({
             </button>
           </div>
           <p className="text-sm opacity-70">Balance: {fmt(balance)}</p>
+          <details className="text-sm">
+            <summary className="cursor-pointer">What this deploys</summary>
+            <ul className="mt-2 space-y-0.5 text-xs">
+              {plan.creations.map(c => (
+                <li key={c.id}>
+                  {c.label} · <code>{c.address}</code>
+                </li>
+              ))}
+              <li>10 schemas, the root folders, then every owner role renounced (11)</li>
+              {session.demoContent &&
+                DEMO_FILES.map(f => (
+                  <li key={f.name}>
+                    Demo file /{f.folder}/{f.name}
+                  </li>
+                ))}
+            </ul>
+            <p className="mt-2 text-xs opacity-70">
+              Once it&apos;s done nobody, you included, can upgrade, pause or repair these contracts.
+            </p>
+          </details>
         </div>
       )}
 
@@ -491,7 +633,7 @@ function Run({
         )}
         {(phase.kind === "fund" || phase.kind === "stopped") && (
           <button className="btn btn-sm" disabled={!balance} onClick={() => void refund()}>
-            Refund and delete the key
+            Refund
           </button>
         )}
         {(phase.kind === "fund" || phase.kind === "stopped") && (

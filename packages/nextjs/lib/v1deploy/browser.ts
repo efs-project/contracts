@@ -7,7 +7,7 @@ import { demoContentSteps } from "./demo";
 import { type EngineContext, type RunProgress, type Step, buildSteps, refundAll, runSteps } from "./engine";
 import { type DeployPlan, buildDeployPlan } from "./plan";
 import { type V1DeploymentRecord, recordFromPlan } from "./record";
-import { type DeploySession, saveSession } from "./session";
+import { type DeploySession, REFUND_SETTLE_BLOCKS, destroySession, saveSession } from "./session";
 import { type Chain, createPublicClient, createWalletClient, http } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 
@@ -67,9 +67,39 @@ export async function runSession(
   return recordFromPlan(plan, { ownership: "renounce", demoContent: s.demoContent, txs: s.txs });
 }
 
+/** Send the key's balance home, and mark the session refunded (the key itself is kept, see below). */
 export async function refundSession(s: DeploySession, bundle: V1DeployBundle, to: `0x${string}`) {
   const { ctx } = sessionContext(s, bundle, { log: () => {} });
-  return refundAll(ctx, to);
+  const result = await refundAll(ctx, to);
+  // Nothing was on the key: count it refunded from now, so it settles like any other.
+  const block = result.block ?? (result.left === 0n ? await ctx.publicClient.getBlockNumber() : undefined);
+  if (block !== undefined && result.left <= result.allowedLeft) {
+    s.refundedAt = block.toString();
+    s.allowedLeft = result.allowedLeft.toString();
+    saveSession(s);
+  }
+  return { ...result, refunded: s.refundedAt !== undefined && result.left <= result.allowedLeft };
+}
+
+/**
+ * Delete a refunded key once its refund is REFUND_SETTLE_BLOCKS deep and the balance still reads 0
+ * (or no more than the data-fee remainder the refund was allowed to leave).
+ * Returns "deleted", "settling" (not deep enough yet), or "funded" (money arrived since: the key
+ * is unmarked and offered for refund again).
+ */
+export async function settleSession(s: DeploySession): Promise<"deleted" | "settling" | "funded"> {
+  if (s.refundedAt === undefined) return "funded";
+  const client = createPublicClient({ chain: sessionChain(s), transport: http(s.rpcUrl, { timeout: 20_000 }) });
+  const head = await client.getBlockNumber();
+  const balance = await client.getBalance({ address: s.address, blockNumber: head });
+  if (balance > BigInt(s.allowedLeft ?? "0")) {
+    s.refundedAt = undefined;
+    saveSession(s);
+    return "funded";
+  }
+  if (head < BigInt(s.refundedAt) + REFUND_SETTLE_BLOCKS) return "settling";
+  destroySession(s.address);
+  return "deleted";
 }
 
 export function sessionRecord(s: DeploySession, bundle: V1DeployBundle): V1DeploymentRecord {

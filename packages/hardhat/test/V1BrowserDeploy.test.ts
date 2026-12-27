@@ -30,6 +30,7 @@ import {
   type EngineContext,
   buildSteps,
   refundAll,
+  OP_GAS_PRICE_ORACLE,
   runSteps,
 } from "../../nextjs/lib/v1deploy/engine";
 import { type DeployPlan, buildDeployPlan } from "../../nextjs/lib/v1deploy/plan";
@@ -223,6 +224,25 @@ describe("V1 browser deploy (ADR-0072)", function () {
         if (p.state === "running" && p.stepId.startsWith("demo:")) ran++;
       });
       expect(ran).to.equal(0);
+    });
+
+    it("keeps back twice the quoted data fee on an OP-Stack chain, and reports what may stay", async () => {
+      const c = clients();
+      await fund(c.account.address, "1");
+      const plan = buildDeployPlan({ bundle, chainId: 31337, deployer: c.account.address, startNonce: 0 });
+      const { ctx } = await context(bundle, plan, c);
+      const mock = await artifacts.readArtifact("MockOpGasPriceOracle");
+      await network.provider.send("hardhat_setCode", [OP_GAS_PRICE_ORACLE, mock.deployedBytecode]);
+      try {
+        const [funder] = await ethers.getSigners();
+        const { sent, left, allowedLeft } = await refundAll(ctx, funder.address as `0x${string}`);
+        // The mock quotes 1e12 wei and this chain never charges it, so exactly the reserve stays.
+        expect(allowedLeft).to.equal(2n * 10n ** 12n);
+        expect(left).to.equal(allowedLeft);
+        expect(sent > 0n).to.equal(true);
+      } finally {
+        await network.provider.send("hardhat_setCode", [OP_GAS_PRICE_ORACLE, "0x"]);
+      }
     });
 
     it("keep mode leaves all 11 owner roles with the key and is not immutable", async () => {
