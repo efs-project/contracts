@@ -31,6 +31,8 @@ export interface DeploySession {
   existingEas?: { eas: `0x${string}`; schemaRegistry: `0x${string}` };
   demoContent: boolean;
   refundTo?: `0x${string}`;
+  /** The chain's estimate of the EFSRouter creation at the last price check (decimal gas). */
+  routerGas?: string;
   createdAt: number;
   /** Every transaction hash the key sent, in nonce order: goes into the record (provenance.ts). */
   txs: `0x${string}`[];

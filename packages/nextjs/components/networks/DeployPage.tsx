@@ -20,16 +20,12 @@ import {
   settleSession,
   withKeyLock,
 } from "~~/lib/v1deploy/browser";
-import {
-  V1_DEMO_CONTENT_GAS_BUDGET,
-  V1_DEPLOY_GAS_BUDGET,
-  V1_DEPLOY_MAX_TX_GAS,
-  fundingQuote,
-} from "~~/lib/v1deploy/budget";
+import { fundingMinimum, fundingQuote, scaledBudgets } from "~~/lib/v1deploy/budget";
 import { type V1DeployBundle, loadV1DeployBundle } from "~~/lib/v1deploy/bundle";
 import { hasExtraDataFee, knownMainnet } from "~~/lib/v1deploy/chainFacts";
 import { DEMO_FILES } from "~~/lib/v1deploy/demo";
 import { CANCELLED, DeployStopped, type RunProgress, ownerRoles } from "~~/lib/v1deploy/engine";
+import { checkDeployPrice } from "~~/lib/v1deploy/priceCheck";
 import type { V1DeploymentRecord } from "~~/lib/v1deploy/record";
 import {
   type DeploySession,
@@ -39,6 +35,7 @@ import {
   maySaveOver,
   newSession,
   refundFieldFor,
+  saveSession,
   savedNetwork,
 } from "~~/lib/v1deploy/session";
 import { type VerifyResult, verifyDeployment } from "~~/lib/v1deploy/verify";
@@ -180,7 +177,7 @@ export function DeployPage() {
       )}
       {!bundle && <p className="text-sm opacity-70">Loading the contracts…</p>}
       {bundle && phase.kind === "setup" && !onPathGateway() && (
-        <SetupForm onReady={session => setPhase({ kind: "fund", session })} />
+        <SetupForm bundle={bundle} onReady={session => setPhase({ kind: "fund", session })} />
       )}
       {bundle && phase.kind !== "setup" && !onPathGateway() && (
         <Run bundle={bundle} phase={phase} setPhase={setPhase} />
@@ -189,7 +186,7 @@ export function DeployPage() {
   );
 }
 
-function SetupForm({ onReady }: { onReady: (s: DeploySession) => void }) {
+function SetupForm({ bundle, onReady }: { bundle: V1DeployBundle; onReady: (s: DeploySession) => void }) {
   const { address: connected, chain: walletChain } = useAccount();
   const walletClient = usePublicClient();
   const [rpcUrl, setRpcUrl] = useState("");
@@ -238,11 +235,6 @@ function SetupForm({ onReady }: { onReady: (s: DeploySession) => void }) {
           `This RPC is ${mainnetName} (chain ${chainId}), a mainnet. Confirm below to deploy with real funds.`,
         );
       }
-      if (block.gasLimit < V1_DEPLOY_MAX_TX_GAS) {
-        return setError(
-          `This chain's blocks hold ${block.gasLimit.toLocaleString()} gas; the largest deploy step needs ${V1_DEPLOY_MAX_TX_GAS.toLocaleString()}.`,
-        );
-      }
       // The connected wallet is a contract on its own chain but there is none at that address here:
       // the refund would go to an address nobody may control on this chain. Say so before the key exists.
       const to = getAddress(refundTo);
@@ -283,6 +275,9 @@ function SetupForm({ onReady }: { onReady: (s: DeploySession) => void }) {
         })) as `0x${string}`;
         existingEas = { eas: getAddress(easAddress), schemaRegistry: getAddress(schemaRegistry) };
       }
+      // Priced on this chain before the key exists: a refusal asks for nothing.
+      const price = await checkDeployPrice(client, bundle, { chainId, existingEas, blockGasLimit: block.gasLimit });
+      if (!price.ok) return setError(price.message);
       const previous = customNetworkFor(chainId);
       if (
         previous &&
@@ -302,6 +297,7 @@ function SetupForm({ onReady }: { onReady: (s: DeploySession) => void }) {
           existingEas,
           demoContent: demo,
           refundTo: to,
+          routerGas: price.routerGas.toString(),
         }),
       );
     } catch (e) {
@@ -488,11 +484,9 @@ function Run({
     };
   }, [client, session.address, polling]);
 
-  const quote = gasPrice !== undefined ? fundingQuote(gasPrice, session.demoContent) : undefined;
-  const minimum =
-    gasPrice !== undefined
-      ? ((V1_DEPLOY_GAS_BUDGET + (session.demoContent ? V1_DEMO_CONTENT_GAS_BUDGET : 0n)) * gasPrice * 11n) / 10n
-      : undefined;
+  const budgets = scaledBudgets(session.routerGas === undefined ? undefined : BigInt(session.routerGas));
+  const quote = gasPrice !== undefined ? fundingQuote(gasPrice, session.demoContent, budgets) : undefined;
+  const minimum = gasPrice !== undefined ? fundingMinimum(gasPrice, session.demoContent, budgets) : undefined;
   const fmt = (v?: bigint) => (v === undefined ? "…" : `${formatUnits(v, decimals)} ${symbol}`);
 
   // The network is saved as soon as the deploy finishes, then again after the refund: the record
@@ -574,6 +568,32 @@ function Run({
     cancel.current = false;
     setPhase({ kind: "running", session });
     try {
+      // Priced again: the person may come back to a funded key after the chain's prices moved.
+      const block = await client.getBlock();
+      const price = await checkDeployPrice(client, bundle, {
+        chainId: session.chainId,
+        existingEas: session.existingEas,
+        blockGasLimit: block.gasLimit,
+      });
+      if (!price.ok) throw new DeployStopped("price", price.message);
+      if (session.routerGas !== price.routerGas.toString()) {
+        session.routerGas = price.routerGas.toString();
+        saveSession(session);
+      }
+      if (session.txs.length === 0) {
+        const [held, nowPrice] = await Promise.all([
+          client.getBalance({ address: session.address }),
+          client.getGasPrice(),
+        ]);
+        const need = fundingMinimum(nowPrice, session.demoContent, price.budgets);
+        if (held < need) {
+          const amount = (v: bigint) => `${formatUnits(v, decimals)} ${symbol}`;
+          throw new DeployStopped(
+            "price",
+            `The deploy now needs at least ${amount(need)} on the key, which holds ${amount(held)}. Nothing was sent. Send the difference, then resume.`,
+          );
+        }
+      }
       const record = await withKeyLock(session, () =>
         runSession(session, bundle, {
           log: m => setLog(l => [...l.slice(-200), m]),
@@ -599,7 +619,7 @@ function Run({
         setPhase({ kind: "stopped", session, message: short(e), unrecoverable: false });
       }
     }
-  }, [session, bundle, setPhase, refund, saveNetwork]);
+  }, [session, bundle, client, decimals, symbol, setPhase, refund, saveNetwork]);
 
   const doneRecord = phase.kind === "done" ? phase.record : undefined;
   const refundedNow = phase.kind === "done" && phase.refunded !== undefined && !phase.refundError;
@@ -769,7 +789,8 @@ function Run({
           )}
           <p className="text-sm">
             Send at least <strong>{fmt(quote)}</strong> to the deploy key, on {session.name} (chain {session.chainId})
-            only. Anything not spent comes back to <code className="break-all">{session.refundTo}</code>.
+            only. That is this chain&apos;s own estimate with room for fee swings; anything not spent comes back to{" "}
+            <code className="break-all">{session.refundTo}</code>.
             {extraFee &&
               " This chain also charges a data fee that the quote leaves out, so send a little more; a small part of it may stay on the key."}
           </p>

@@ -8,6 +8,8 @@
 import "./helpers/nextjsPaths";
 import { expect } from "chai";
 import * as fs from "fs";
+import { createServer } from "http";
+import type { AddressInfo } from "net";
 import * as path from "path";
 import { artifacts, ethers, network } from "hardhat";
 import {
@@ -17,6 +19,7 @@ import {
   custom,
   defineChain,
   getAddress,
+  http,
   parseEther,
   sha256,
   toFunctionSelector,
@@ -46,7 +49,16 @@ import { verifyDeployment } from "../../nextjs/lib/v1deploy/verify";
 
 // The whole renounced deploy, measured on this chain. The deploy page quotes funding from
 // V1_DEPLOY_GAS_BUDGET; this test fails if a real run needs more than it.
-import { V1_DEMO_CONTENT_GAS_BUDGET, V1_DEPLOY_GAS_BUDGET } from "../../nextjs/lib/v1deploy/budget";
+import {
+  V1_DEMO_CONTENT_GAS_BUDGET,
+  V1_DEPLOY_GAS_BUDGET,
+  V1_DEPLOY_MAX_TX_GAS,
+  V1_ROUTER_CREATION_GAS,
+  fundingMinimum,
+  fundingQuote,
+  scaledBudgets,
+} from "../../nextjs/lib/v1deploy/budget";
+import { PRICE_CHECK_DEPLOYER, checkDeployPrice } from "../../nextjs/lib/v1deploy/priceCheck";
 
 const chain = defineChain({
   id: 31337,
@@ -961,6 +973,117 @@ describe("V1 browser deploy (ADR-0072)", function () {
       const result = await verifyDeployment(c.publicClient as any, bundle, swapped);
       expect(result.codeOk).to.equal(false);
       expect(result.immutable).to.equal(false);
+    });
+  });
+
+  describe("price check (live estimate scales the budgets)", function () {
+    /** A JSON-RPC server over real HTTP; `answer` returns a result or throws a JSON-RPC error. */
+    async function rpcServer(answer: (method: string) => unknown, status = 200) {
+      const methods: string[] = [];
+      const server = createServer((req, res) => {
+        let body = "";
+        req.on("data", c => (body += c));
+        req.on("end", () => {
+          const { id, method } = JSON.parse(body);
+          methods.push(method);
+          res.writeHead(status, { "content-type": "application/json" });
+          if (status !== 200) return res.end("{}");
+          try {
+            res.end(JSON.stringify({ jsonrpc: "2.0", id, result: answer(method) }));
+          } catch (e) {
+            res.end(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32000, message: (e as Error).message } }));
+          }
+        });
+      });
+      await new Promise<void>(r => server.listen(0, "127.0.0.1", r));
+      const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+      const client = createPublicClient({ transport: http(url, { retryCount: 0 }) });
+      return { client, methods, close: () => new Promise(r => server.close(r)) };
+    }
+    const hex = (n: bigint) => `0x${n.toString(16)}`;
+
+    it("pins V1_ROUTER_CREATION_GAS to Hardhat's estimate of the planned router creation", async function () {
+      const plan = buildDeployPlan({ bundle, chainId: 31337, deployer: PRICE_CHECK_DEPLOYER, startNonce: 0 });
+      const router = plan.creations.find(c => c.id === "create:EFSRouter")!;
+      const gas = await clients().publicClient.estimateGas({ account: PRICE_CHECK_DEPLOYER, data: router.data });
+      const off = gas > V1_ROUTER_CREATION_GAS ? gas - V1_ROUTER_CREATION_GAS : V1_ROUTER_CREATION_GAS - gas;
+      expect(off * 100n <= V1_ROUTER_CREATION_GAS, `Hardhat estimates ${gas}`).to.equal(true);
+    });
+
+    it("scales every budget and the quote by a high live estimate", async function () {
+      const live = V1_ROUTER_CREATION_GAS * 7n;
+      const rpc = await rpcServer(m => (m === "eth_estimateGas" ? hex(live) : null));
+      try {
+        const price = await checkDeployPrice(rpc.client, bundle, { chainId: 31337, blockGasLimit: 200_000_000n });
+        expect(price.ok).to.equal(true);
+        if (!price.ok) return;
+        expect(price.routerGas).to.equal(live);
+        expect(price.budgets).to.deep.equal({
+          deploy: V1_DEPLOY_GAS_BUDGET * 7n,
+          demo: V1_DEMO_CONTENT_GAS_BUDGET * 7n,
+          maxTx: V1_DEPLOY_MAX_TX_GAS * 7n,
+        });
+        expect(fundingQuote(3n, true, price.budgets)).to.equal(fundingQuote(3n, true) * 7n);
+        expect(fundingMinimum(10n, false, price.budgets)).to.equal(fundingMinimum(10n, false) * 7n);
+        // It only estimates; nothing is signed or sent.
+        expect(rpc.methods).to.deep.equal(["eth_estimateGas"]);
+      } finally {
+        await rpc.close();
+      }
+    });
+
+    it("counts a ratio below 1 as 1", async function () {
+      expect(scaledBudgets(V1_ROUTER_CREATION_GAS / 2n)).to.deep.equal(scaledBudgets());
+      expect(scaledBudgets(V1_ROUTER_CREATION_GAS + 1n).deploy > V1_DEPLOY_GAS_BUDGET).to.equal(true);
+    });
+
+    it("refuses, asking for nothing, when the RPC won't estimate", async function () {
+      const rpc = await rpcServer(() => {
+        throw new Error("execution reverted");
+      });
+      try {
+        const price = await checkDeployPrice(rpc.client, bundle, { chainId: 31337, blockGasLimit: 200_000_000n });
+        expect(price.ok).to.equal(false);
+        if (price.ok) return;
+        expect(price.message).to.match(/couldn't estimate the deploy's gas/);
+        expect(price.message).to.match(/Nothing was sent/);
+        expect(rpc.methods).to.deep.equal(["eth_estimateGas"]);
+      } finally {
+        await rpc.close();
+      }
+    });
+
+    it("refuses when the RPC fails over HTTP or answers a zero estimate", async function () {
+      const down = await rpcServer(() => null, 503);
+      const zero = await rpcServer(() => "0x0");
+      try {
+        for (const rpc of [down, zero]) {
+          const price = await checkDeployPrice(rpc.client, bundle, { chainId: 31337, blockGasLimit: 200_000_000n });
+          expect(price.ok).to.equal(false);
+          if (!price.ok) expect(price.message).to.match(/couldn't estimate the deploy's gas/);
+        }
+      } finally {
+        await down.close();
+        await zero.close();
+      }
+    });
+
+    it("refuses when the scaled deploy doesn't fit the chain's blocks", async function () {
+      const live = 31_326_734n;
+      const rpc = await rpcServer(() => hex(live));
+      try {
+        // The router fits, the scaled bootstrap doesn't.
+        const scaledMax = scaledBudgets(live).maxTx;
+        const price = await checkDeployPrice(rpc.client, bundle, { chainId: 31337, blockGasLimit: scaledMax - 1n });
+        expect(price.ok).to.equal(false);
+        if (!price.ok) expect(price.message).to.match(/blocks hold .* gas; the largest deploy step needs about/);
+        const fits = await checkDeployPrice(rpc.client, bundle, { chainId: 31337, blockGasLimit: scaledMax });
+        expect(fits.ok).to.equal(true);
+        const tooSmall = await checkDeployPrice(rpc.client, bundle, { chainId: 31337, blockGasLimit: live - 1n });
+        expect(tooSmall.ok).to.equal(false);
+      } finally {
+        await rpc.close();
+      }
     });
   });
 });
