@@ -4,9 +4,11 @@
  * The key is made in this browser and kept in localStorage until its deploy is finished and the
  * balance refunded, so a closed tab or a crash can resume or refund instead of stranding the funds.
  * After the refund it is marked `refundedAt` and deleted only once that refund is
- * REFUND_SETTLE_BLOCKS deep and the balance still reads 0 (or no more than `allowedLeft`) (`settleSession` in browser.ts), so a
- * lagging node or a shallow reorg can't make it delete a key that still holds money. Nothing else
- * uses it, and after a renounced deploy it owns nothing.
+ * REFUND_SETTLE_BLOCKS deep, a day has passed on the chain since it (REFUND_KEEP_SECONDS), and the
+ * balance still reads 0 or no more than `allowedLeft` (`settleSession` in browser.ts). The depth
+ * covers a lagging node or a shallow reorg; the day covers money still on its way (a second
+ * transfer, an exchange withdrawal), which finds the key and can be refunded. Nothing else uses
+ * the key, and after a renounced deploy it owns nothing.
  *
  * localStorage is readable by any script on this origin. The key only ever holds the deploy's gas
  * money, so that is the accepted trade for crash recovery (ADR-0072 §Key handling).
@@ -43,6 +45,10 @@ export interface DeploySession {
 
 /** How deep a refund must be before its key may be deleted. */
 export const REFUND_SETTLE_BLOCKS = 3n;
+
+/** How long (chain time, seconds) a refunded key is kept in case more funds arrive. "Forget"
+ * drops it at once for whoever wants that. */
+export const REFUND_KEEP_SECONDS = 86_400n;
 
 export function newSession(fields: Omit<DeploySession, "privateKey" | "address" | "createdAt" | "txs">): DeploySession {
   const privateKey = generatePrivateKey();

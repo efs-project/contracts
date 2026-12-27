@@ -93,7 +93,7 @@ export function DeployPage() {
         <h1 className="text-2xl font-semibold">Deploy EFS v1</h1>
         <p className="opacity-70 text-sm">
           Deploys the v1 contracts and demo content to any EVM chain. A one-time key does the work, gives up every admin
-          right, sends back what&apos;s left and is deleted.
+          right and sends back what&apos;s left. The key is kept for a day in case more funds arrive, then deleted.
         </p>
       </div>
 
@@ -104,7 +104,7 @@ export function DeployPage() {
             <div key={s.address} className="flex flex-wrap items-center gap-2 text-sm">
               <span>
                 {s.name} (chain {s.chainId}) · key <code>{s.address.slice(0, 10)}…</code>
-                {s.refundedAt && " · refunded, deleted after a few blocks"}
+                {s.refundedAt && " · refunded, kept a day in case more funds arrive"}
               </span>
               <button
                 className="btn btn-xs btn-ghost"
@@ -527,7 +527,7 @@ function Run({
     };
   }, [client, bundle, doneRecord]);
 
-  // Delete the refunded key once its refund is a few blocks deep (session.ts).
+  // Delete the refunded key a day after its refund, once that is a few blocks deep (session.ts).
   useEffect(() => {
     if (!refundedNow || keyGone || keyFunded) return;
     let live = true;
@@ -558,7 +558,9 @@ function Run({
               : "."}
           {refundedNow &&
             ` ${fmt(phase.refunded)} went back to ${session.refundTo}. ${
-              keyGone ? "The deploy key is deleted." : "The deploy key is deleted once the refund is a few blocks deep."
+              keyGone
+                ? "The deploy key is deleted."
+                : "The deploy key is kept for a day in case more funds arrive, then deleted."
             }`}
         </div>
         {keyFunded && (
@@ -754,8 +756,8 @@ function KeyBackup({ session }: { session: DeploySession }) {
     <details className="text-xs opacity-70">
       <summary className="cursor-pointer">Key backup</summary>
       <p className="mt-1">
-        The key is kept in this browser until its refund has settled. If you clear this site&apos;s data first, any
-        funds on it are lost unless you saved it.
+        The key is kept in this browser until a day after its refund, in case more funds arrive, then deleted. If you
+        clear this site&apos;s data first, any funds on it are lost unless you saved it.
       </p>
       <button className="btn btn-xs mt-1" onClick={() => void navigator.clipboard.writeText(session.privateKey)}>
         Copy the private key
