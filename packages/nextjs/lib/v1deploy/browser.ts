@@ -7,8 +7,17 @@ import { demoContentSteps } from "./demo";
 import { type EngineContext, type RunProgress, type Step, buildSteps, refundAll, runSteps } from "./engine";
 import { type DeployPlan, buildDeployPlan } from "./plan";
 import { type V1DeploymentRecord, recordFromPlan } from "./record";
-import { type DeploySession, REFUND_SETTLE_BLOCKS, destroySession, saveSession } from "./session";
-import { type Chain, createPublicClient, createWalletClient, http } from "viem";
+import { type DeploySession, REFUND_SETTLE_BLOCKS, destroySession, listSessions, saveSession } from "./session";
+import {
+  type Chain,
+  type PublicClient,
+  type WalletClient,
+  createPublicClient,
+  createWalletClient,
+  encodeFunctionData,
+  http,
+  keccak256,
+} from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 
 export function sessionChain(s: DeploySession): Chain {
@@ -18,6 +27,57 @@ export function sessionChain(s: DeploySession): Chain {
     nativeCurrency: { name: s.currencySymbol, symbol: s.currencySymbol, decimals: 18 },
     rpcUrls: { default: { http: [s.rpcUrl] } },
   };
+}
+
+/**
+ * The wallet client, signing locally and recording each hash BEFORE it is broadcast, so a send that
+ * times out after reaching the node is still in the provenance list. A hash that never lands is
+ * pruned later ({@link pruneTxs}).
+ */
+function recordingWallet(wc: WalletClient, onSent: (hash: `0x${string}`) => void): WalletClient {
+  const sendTransaction = async (args: any) => {
+    const request = await wc.prepareTransactionRequest(args);
+    const serializedTransaction = await wc.signTransaction(request as any);
+    onSent(keccak256(serializedTransaction));
+    return wc.sendRawTransaction({ serializedTransaction });
+  };
+  const writeContract = async ({ abi, functionName, args, address, ...rest }: any) =>
+    sendTransaction({ ...rest, to: address, data: encodeFunctionData({ abi, functionName, args }) });
+  return { ...wc, sendTransaction, writeContract } as WalletClient;
+}
+
+/**
+ * Drop recorded hashes the chain doesn't have (signed but refused, or replaced), once nothing from
+ * the key is pending. A hash is kept unless the node positively says it doesn't know it.
+ */
+export async function pruneTxs(s: DeploySession, client: PublicClient): Promise<void> {
+  const [latest, pending] = await Promise.all([
+    client.getTransactionCount({ address: s.address, blockTag: "latest" }),
+    client.getTransactionCount({ address: s.address, blockTag: "pending" }),
+  ]);
+  if (latest !== pending || s.txs.length <= latest) return;
+  const known: `0x${string}`[] = [];
+  for (const hash of s.txs) {
+    const tx = await client
+      .getTransaction({ hash })
+      .catch((e: Error) => (e.name === "TransactionNotFoundError" ? null : "keep"));
+    if (tx !== null) known.push(hash);
+  }
+  s.txs = known;
+  saveSession(s);
+}
+
+/**
+ * Run `fn` holding this key's lock, so two tabs (or a double click) can't deploy or refund the same
+ * key at once. Throws if another holder has it.
+ */
+export async function withKeyLock<T>(address: string, fn: () => Promise<T>): Promise<T> {
+  const locks = typeof navigator !== "undefined" ? navigator.locks : undefined;
+  if (!locks) return fn();
+  return locks.request(`efs.v1.deployKey.${address.toLowerCase()}`, { ifAvailable: true }, async lock => {
+    if (!lock) throw new Error("This deploy key is busy in another tab or action. Wait for it to finish.");
+    return fn();
+  });
 }
 
 export function sessionContext(
@@ -34,7 +94,10 @@ export function sessionContext(
   const transport = http(s.rpcUrl, { timeout: 60_000, retryCount: 3 });
   const account = privateKeyToAccount(s.privateKey);
   const publicClient = createPublicClient({ chain, transport, pollingInterval: 2_000 });
-  const walletClient = createWalletClient({ chain, transport, account, pollingInterval: 2_000 });
+  const walletClient = recordingWallet(
+    createWalletClient({ chain, transport, account, pollingInterval: 2_000 }),
+    onSent,
+  );
   // A fresh key starts at nonce 0, so the plan is the same on every resume.
   const plan = buildDeployPlan({
     bundle,
@@ -61,6 +124,7 @@ export async function runSession(
   hooks: Pick<EngineContext, "log" | "isCancelled" | "onReceipt"> & { onProgress?: (p: RunProgress) => void },
 ): Promise<V1DeploymentRecord> {
   const { ctx, plan, steps } = sessionContext(s, bundle, hooks);
+  await pruneTxs(s, ctx.publicClient as PublicClient);
   await runSteps(ctx, steps, hooks.onProgress);
   s.deployed = true;
   saveSession(s);
@@ -70,9 +134,17 @@ export async function runSession(
 /** Send the key's balance home, and mark the session refunded (the key itself is kept, see below). */
 export async function refundSession(s: DeploySession, bundle: V1DeployBundle, to: `0x${string}`) {
   const { ctx } = sessionContext(s, bundle, { log: () => {} });
+  // A refund starts unmarked: a stale mark from an earlier refund must not let this one's leftover
+  // be deleted with the key.
+  s.refundedAt = undefined;
+  s.allowedLeft = undefined;
+  saveSession(s);
   const result = await refundAll(ctx, to);
-  // Nothing was on the key: count it refunded from now, so it settles like any other.
-  const block = result.block ?? (result.left === 0n ? await ctx.publicClient.getBlockNumber() : undefined);
+  if (result.hash && !s.deployed) s.retired = true;
+  await pruneTxs(s, ctx.publicClient as PublicClient);
+  // Nothing (or less than a transfer's fee) was on the key: count it refunded from now, so it settles.
+  const block =
+    result.block ?? (result.left <= result.allowedLeft ? await ctx.publicClient.getBlockNumber() : undefined);
   if (block !== undefined && result.left <= result.allowedLeft) {
     s.refundedAt = block.toString();
     s.allowedLeft = result.allowedLeft.toString();
@@ -90,6 +162,8 @@ export async function refundSession(s: DeploySession, bundle: V1DeployBundle, to
 export async function settleSession(s: DeploySession): Promise<"deleted" | "settling" | "funded"> {
   if (s.refundedAt === undefined) return "funded";
   const client = createPublicClient({ chain: sessionChain(s), transport: http(s.rpcUrl, { timeout: 20_000 }) });
+  // A restarted dev chain or a changed URL answers for another chain; never delete on its word.
+  if ((await client.getChainId()) !== s.chainId) return "settling";
   const head = await client.getBlockNumber();
   const balance = await client.getBalance({ address: s.address, blockNumber: head });
   if (balance > BigInt(s.allowedLeft ?? "0")) {
@@ -98,6 +172,9 @@ export async function settleSession(s: DeploySession): Promise<"deleted" | "sett
     return "funded";
   }
   if (head < BigInt(s.refundedAt) + REFUND_SETTLE_BLOCKS) return "settling";
+  // Another tab may have reopened the key since this read began; delete only the copy we checked.
+  const stored = listSessions().find(x => x.address === s.address);
+  if (!stored || stored.refundedAt !== s.refundedAt || stored.txs.length !== s.txs.length) return "settling";
   destroySession(s.address);
   return "deleted";
 }

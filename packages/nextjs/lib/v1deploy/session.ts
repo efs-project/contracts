@@ -35,8 +35,10 @@ export interface DeploySession {
   /** The block the refund landed in (decimal string). The key is kept until it has settled. */
   refundedAt?: string;
   /** What the refund may leave on the key (decimal wei): the unused part of an OP-Stack data-fee
-   * reserve, else 0. */
+   * reserve or of the refund's own gas, else 0. */
   allowedLeft?: string;
+  /** Refunded before the deploy finished: its nonces no longer fit the plan, so it can only refund. */
+  retired?: boolean;
 }
 
 /** How deep a refund must be before its key may be deleted. */

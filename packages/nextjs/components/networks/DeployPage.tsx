@@ -18,6 +18,7 @@ import {
   sessionContext,
   sessionRecord,
   settleSession,
+  withKeyLock,
 } from "~~/lib/v1deploy/browser";
 import {
   V1_DEMO_CONTENT_GAS_BUDGET,
@@ -32,7 +33,7 @@ import { CANCELLED, DeployStopped, type RunProgress, ownerRoles } from "~~/lib/v
 import type { V1DeploymentRecord } from "~~/lib/v1deploy/record";
 import { type DeploySession, listSessions, newSession, saveSession } from "~~/lib/v1deploy/session";
 import { type VerifyResult, verifyDeployment } from "~~/lib/v1deploy/verify";
-import { RESERVED_CHAIN_IDS, upsertCustomNetwork, validateRpcUrl } from "~~/utils/efs/customNetworks";
+import { RESERVED_CHAIN_IDS, customNetworkFor, upsertCustomNetwork, validateRpcUrl } from "~~/utils/efs/customNetworks";
 
 type Phase =
   | { kind: "setup" }
@@ -64,13 +65,22 @@ export function DeployPage() {
     setUnfinished(listSessions());
     // Refunded keys are deleted once their refund has settled (session.ts).
     let live = true;
-    void Promise.all(listSessions().map(s => (s.refundedAt ? settleSession(s).catch(() => "settling") : null))).then(
+    const settle = async (s: DeploySession) => {
+      // A tab closed between the refund and saving the network leaves the saved record one
+      // transaction short; bring it up to date before the key (and its list) goes.
+      const saved = customNetworkFor(s.chainId);
+      if (bundle && s.deployed && saved?.record.deployer === s.address) {
+        upsertCustomNetwork({ ...saved, record: sessionRecord(s, bundle) });
+      }
+      return settleSession(s).catch(() => "settling");
+    };
+    void Promise.all(listSessions().map(s => (s.refundedAt ? settle(s) : null))).then(
       () => live && setUnfinished(listSessions()),
     );
     return () => {
       live = false;
     };
-  }, [phase.kind]);
+  }, [phase.kind, bundle]);
 
   if (!mounted) return <div className="p-8" aria-busy="true" />;
 
@@ -87,7 +97,7 @@ export function DeployPage() {
         </p>
       </div>
 
-      {phase.kind === "setup" && unfinished.length > 0 && (
+      {!onPathGateway() && phase.kind === "setup" && unfinished.length > 0 && (
         <section className="space-y-2">
           <h2 className="font-semibold">Unfinished deploys</h2>
           {unfinished.map(s => (
@@ -96,16 +106,20 @@ export function DeployPage() {
                 {s.name} (chain {s.chainId}) · key <code>{s.address.slice(0, 10)}…</code>
                 {s.refundedAt && " · refunded, deleted after a few blocks"}
               </span>
-              <button
-                className="btn btn-xs"
-                onClick={() => {
-                  const live = listSessions().find(x => x.address === s.address);
-                  if (live) setPhase({ kind: "fund", session: live });
-                  else setUnfinished(listSessions());
-                }}
-              >
-                Open
-              </button>
+              {!s.refundedAt && (
+                <button
+                  className="btn btn-xs"
+                  onClick={() => {
+                    const live = listSessions().find(x => x.address === s.address);
+                    if (!live || live.refundedAt) setUnfinished(listSessions());
+                    else if (live.deployed && bundle)
+                      setPhase({ kind: "done", session: live, record: sessionRecord(live, bundle) });
+                    else setPhase({ kind: "fund", session: live });
+                  }}
+                >
+                  Open
+                </button>
+              )}
             </div>
           ))}
         </section>
@@ -121,7 +135,9 @@ export function DeployPage() {
       {bundle && phase.kind === "setup" && !onPathGateway() && (
         <SetupForm onReady={session => setPhase({ kind: "fund", session })} />
       )}
-      {bundle && phase.kind !== "setup" && <Run bundle={bundle} phase={phase} setPhase={setPhase} />}
+      {bundle && phase.kind !== "setup" && !onPathGateway() && (
+        <Run bundle={bundle} phase={phase} setPhase={setPhase} />
+      )}
     </div>
   );
 }
@@ -341,6 +357,7 @@ function Run({
   const [extraFee, setExtraFee] = useState(false);
   const [keyGone, setKeyGone] = useState(false);
   const [readback, setReadback] = useState<VerifyResult>();
+  const [readbackError, setReadbackError] = useState<string>();
   const mainnetName = knownMainnet(session.chainId);
 
   useEffect(() => {
@@ -381,25 +398,47 @@ function Run({
 
   // The network is saved as soon as the deploy finishes, then again after the refund: the record
   // lists every transaction the key sent, and the refund is one of them (provenance.ts).
+  const [saveError, setSaveError] = useState<string>();
+  const [busy, setBusy] = useState(false);
+  const [keyFunded, setKeyFunded] = useState(false);
+  // Leaving the page stops a run after its current step, instead of leaving it running unseen.
+  useEffect(
+    () => () => {
+      cancel.current = true;
+    },
+    [],
+  );
   const saveNetwork = useCallback(
-    (record: V1DeploymentRecord) =>
-      upsertCustomNetwork({
-        chainId: session.chainId,
-        name: session.name,
-        rpcUrl: session.rpcUrl,
-        currencySymbol: session.currencySymbol,
-        blockExplorerUrl: session.blockExplorerUrl,
-        record,
-        lenses: [record.deployer],
-      }),
+    (record: V1DeploymentRecord) => {
+      try {
+        upsertCustomNetwork({
+          chainId: session.chainId,
+          name: session.name,
+          rpcUrl: session.rpcUrl,
+          currencySymbol: session.currencySymbol,
+          blockExplorerUrl: session.blockExplorerUrl,
+          record,
+          lenses: [record.deployer],
+        });
+        setSaveError(undefined);
+      } catch (e) {
+        setSaveError(`Couldn't save the network in this browser (${short(e)}). Download the deployment to keep it.`);
+      }
+    },
     [session],
   );
 
   const refund = useCallback(
     async (record?: V1DeploymentRecord) => {
-      if (!session.refundTo) return;
+      const to = session.refundTo;
+      if (!to) return;
+      // A deployed key's record must list its refund, whichever view started it.
+      if (!record && session.deployed) record = sessionRecord(session, bundle);
+      setBusy(true);
+      setKeyFunded(false);
       try {
-        const { sent, left, refunded } = await refundSession(session, bundle, session.refundTo);
+        const { sent, left, refunded } = await withKeyLock(session.address, () => refundSession(session, bundle, to));
+        if (record) saveNetwork(sessionRecord(session, bundle));
         if (!refunded) {
           // Keep the key: deleting it now would lose what is still on it.
           const message = `${fmt(left)} is still on the deploy key (too little to cover the fee, or the fee rose). Try again later, or copy the key below.`;
@@ -415,12 +454,13 @@ function Run({
           return;
         }
         // The key is kept, marked refunded, until the refund has settled; the effect below then deletes it.
-        if (record) saveNetwork(sessionRecord(session, bundle));
         if (record) setPhase({ kind: "done", session, record: sessionRecord(session, bundle), refunded: sent });
         else setPhase({ kind: "setup" });
       } catch (e) {
         if (record) setPhase({ kind: "done", session, record, refundError: short(e) });
         else setPhase({ kind: "stopped", session, message: `The refund failed: ${short(e)}`, unrecoverable: true });
+      } finally {
+        setBusy(false);
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -431,12 +471,14 @@ function Run({
     cancel.current = false;
     setPhase({ kind: "running", session });
     try {
-      const record = await runSession(session, bundle, {
-        log: m => setLog(l => [...l.slice(-200), m]),
-        isCancelled: () => cancel.current,
-        onReceipt: r => setSpent(s => s + r.gasUsed * r.effectiveGasPrice),
-        onProgress: p => setProgress(prev => ({ ...prev, [p.stepId]: p.state })),
-      });
+      const record = await withKeyLock(session.address, () =>
+        runSession(session, bundle, {
+          log: m => setLog(l => [...l.slice(-200), m]),
+          isCancelled: () => cancel.current,
+          onReceipt: r => setSpent(s => s + r.gasUsed * r.effectiveGasPrice),
+          onProgress: p => setProgress(prev => ({ ...prev, [p.stepId]: p.state })),
+        }),
+      );
       saveNetwork(record);
       setPhase({ kind: "done", session, record });
       await refund(record);
@@ -463,9 +505,10 @@ function Run({
   useEffect(() => {
     if (!doneRecord) return;
     let live = true;
+    setReadbackError(undefined);
     void verifyDeployment(client as any, bundle, doneRecord)
       .then(r => live && setReadback(r))
-      .catch(() => {});
+      .catch(e => live && setReadbackError(short(e)));
     return () => {
       live = false;
     };
@@ -473,11 +516,12 @@ function Run({
 
   // Delete the refunded key once its refund is a few blocks deep (session.ts).
   useEffect(() => {
-    if (!refundedNow || keyGone) return;
+    if (!refundedNow || keyGone || keyFunded) return;
     let live = true;
     const tick = async () => {
       const state = await settleSession(session).catch(() => "settling" as const);
       if (live && state === "deleted") setKeyGone(true);
+      if (live && state === "funded") setKeyFunded(true);
     };
     void tick();
     const id = setInterval(tick, 5000);
@@ -485,7 +529,7 @@ function Run({
       live = false;
       clearInterval(id);
     };
-  }, [refundedNow, keyGone, session]);
+  }, [refundedNow, keyGone, keyFunded, session]);
 
   if (phase.kind === "done") {
     const json = JSON.stringify(phase.record, null, 2);
@@ -494,18 +538,29 @@ function Run({
       <section className="space-y-3">
         <div className="alert alert-success text-sm">
           EFS v1 is on {session.name}
-          {session.existingEas
-            ? ". Its contracts have no owners; the EAS it uses was already there, so this app can't vouch for it."
-            : ", and nobody can change it."}
+          {readback?.immutable
+            ? ", and nobody can change it."
+            : session.existingEas && readback?.owners.length === 0
+              ? ". Its contracts have no owners; the EAS it uses was already there, so this app can't vouch for it."
+              : "."}
           {refundedNow &&
             ` ${fmt(phase.refunded)} went back to ${session.refundTo}. ${
               keyGone ? "The deploy key is deleted." : "The deploy key is deleted once the refund is a few blocks deep."
             }`}
         </div>
+        {keyFunded && (
+          <div className="alert alert-warning text-sm">
+            More funds arrived on the deploy key after the refund.
+            <button className="btn btn-xs" disabled={busy} onClick={() => void refund(phase.record)}>
+              Refund again
+            </button>
+          </div>
+        )}
+        {saveError && <div className="alert alert-warning text-sm">{saveError}</div>}
         {phase.refundError && (
           <div className="alert alert-warning text-sm">
             The refund didn&apos;t go through: {phase.refundError}
-            <button className="btn btn-xs" onClick={() => void refund(phase.record)}>
+            <button className="btn btn-xs" disabled={busy} onClick={() => void refund(phase.record)}>
               Try again
             </button>
           </div>
@@ -514,28 +569,36 @@ function Run({
           <a className="btn btn-sm btn-primary" href={`/#${session.chainId}/`}>
             Open it
           </a>
-          <button className="btn btn-sm" onClick={() => void navigator.clipboard.writeText(json)}>
-            Copy deployment
-          </button>
-          <a
-            className="btn btn-sm"
-            download={`efs-v1-${session.chainId}.json`}
-            href={`data:application/json,${encodeURIComponent(json)}`}
-          >
-            Download
-          </a>
+          {(refundedNow || keyGone) && (
+            <>
+              <button className="btn btn-sm" onClick={() => void navigator.clipboard.writeText(json)}>
+                Copy deployment
+              </button>
+              <a
+                className="btn btn-sm"
+                download={`efs-v1-${session.chainId}.json`}
+                href={`data:application/json,${encodeURIComponent(json)}`}
+              >
+                Download
+              </a>
+            </>
+          )}
         </div>
         <p className="text-xs opacity-60">
-          Share the deployment JSON so others can add this network on their Networks page.
+          {refundedNow || keyGone
+            ? "Share the deployment JSON so others can add this network on their Networks page."
+            : "The deployment JSON is ready to share once the refund is done: it lists the refund too."}
         </p>
         <details className="text-sm">
           <summary className="cursor-pointer">
             Owner roles{" "}
-            {readback === undefined
-              ? "(reading…)"
-              : readback.owners.length === 0
-                ? "· all 11 renounced"
-                : `· ${readback.owners.length} still held`}
+            {readbackError
+              ? `(couldn't read them: ${readbackError})`
+              : readback === undefined
+                ? "(reading…)"
+                : readback.owners.length === 0
+                  ? "· all 11 renounced"
+                  : `· ${readback.owners.length} still held`}
           </summary>
           <ul className="mt-2 space-y-0.5 text-xs">
             {ownerRoles(plan).map(r => (
@@ -550,12 +613,16 @@ function Run({
             the fix is a new deploy on another chain.
           </p>
         </details>
+        {!keyGone && <KeyBackup session={session} />}
       </section>
     );
   }
 
   const running = phase.kind === "running";
-  const funded = balance !== undefined && minimum !== undefined && balance >= minimum;
+  // A resumed deploy needs only what its remaining steps cost; if that runs out, it stops and can
+  // resume again after a top-up, so any balance may try.
+  const resuming = session.txs.length > 0;
+  const funded = balance !== undefined && minimum !== undefined && (resuming ? balance > 0n : balance >= minimum);
   const doneCount = steps.filter(s => progress[s.id] === "done" || progress[s.id] === "skipped").length;
 
   return (
@@ -616,8 +683,11 @@ function Run({
       )}
 
       <div className="flex flex-wrap gap-2">
-        {phase.kind === "fund" && (
-          <button className="btn btn-sm btn-primary" disabled={!funded} onClick={() => void deploy()}>
+        {phase.kind === "fund" && session.retired && (
+          <p className="text-sm w-full">This key was refunded before its deploy finished, so it can only refund.</p>
+        )}
+        {phase.kind === "fund" && !session.retired && (
+          <button className="btn btn-sm btn-primary" disabled={!funded || busy} onClick={() => void deploy()}>
             {!funded ? "Waiting for funds…" : session.txs.length > 0 ? "Resume" : "Deploy"}
           </button>
         )}
@@ -632,7 +702,19 @@ function Run({
           </button>
         )}
         {(phase.kind === "fund" || phase.kind === "stopped") && (
-          <button className="btn btn-sm" disabled={!balance} onClick={() => void refund()}>
+          <button
+            className="btn btn-sm"
+            disabled={!balance || busy}
+            onClick={() => {
+              const midDeploy = session.txs.length > 0 && !session.deployed && !session.retired;
+              if (
+                midDeploy &&
+                !window.confirm("Refunding now ends this deploy: the key can't finish it afterwards. Refund anyway?")
+              )
+                return;
+              void refund();
+            }}
+          >
             Refund
           </button>
         )}
@@ -649,16 +731,22 @@ function Run({
         )}
       </div>
 
-      <details className="text-xs opacity-70">
-        <summary className="cursor-pointer">Key backup</summary>
-        <p className="mt-1">
-          The key is kept in this browser until the refund. If you clear this site&apos;s data first, any funds on it
-          are lost unless you saved it.
-        </p>
-        <button className="btn btn-xs mt-1" onClick={() => void navigator.clipboard.writeText(session.privateKey)}>
-          Copy the private key
-        </button>
-      </details>
+      <KeyBackup session={session} />
     </section>
+  );
+}
+
+function KeyBackup({ session }: { session: DeploySession }) {
+  return (
+    <details className="text-xs opacity-70">
+      <summary className="cursor-pointer">Key backup</summary>
+      <p className="mt-1">
+        The key is kept in this browser until its refund has settled. If you clear this site&apos;s data first, any
+        funds on it are lost unless you saved it.
+      </p>
+      <button className="btn btn-xs mt-1" onClick={() => void navigator.clipboard.writeText(session.privateKey)}>
+        Copy the private key
+      </button>
+    </details>
   );
 }

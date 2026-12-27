@@ -167,7 +167,23 @@ export default function ExplorerClient() {
   // See the matching note at `defaultLensesForContainer` in utils/efs/containers.ts.
   // A network added in Settings → Networks (ADR-0072) adds one default lens: the deploy key that
   // wrote its demo content, after the EFS content account and before SystemAccount.
-  const customLenses = useMemo(() => customNetworkFor(targetNetwork.id)?.lenses, [targetNetwork.id]);
+  // The lens holds only while the key has sent nothing beyond its recorded deploy: a key someone
+  // kept could otherwise post under it later. Until that one read answers, the lens is left out.
+  const customNetwork = useMemo(() => customNetworkFor(targetNetwork.id), [targetNetwork.id]);
+  const [customLenses, setCustomLenses] = useState<string[]>();
+  useEffect(() => {
+    setCustomLenses(undefined);
+    const n = customNetwork;
+    if (!n?.lenses.length || !publicClient || n.record.txs === undefined) return;
+    let live = true;
+    void publicClient
+      .getTransactionCount({ address: n.record.deployer })
+      .then(count => live && count === n.record.txs!.length && setCustomLenses(n.lenses))
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [customNetwork, publicClient]);
   const systemLenses = useMemo(() => {
     const out: string[] = [EFS_CONTENT_LENS, ...(customLenses ?? [])];
     if (systemAccountAddress) out.push(systemAccountAddress);

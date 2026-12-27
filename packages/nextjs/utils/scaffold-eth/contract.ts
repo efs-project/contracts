@@ -62,8 +62,12 @@ const deepMergeContracts = <L extends Record<PropertyKey, any>, E extends Record
 const contractsData = deepMergeContracts(deployedContractsData, externalContractsData);
 
 // Networks added in Settings → Networks (ADR-0072): their recorded addresses with this build's ABIs
-// (the local block is deployed from this same source tree). Built-in chain ids are refused on save.
-{
+// (the local block is deployed from this same source tree). Built-in chain ids are refused on load.
+// A build whose local block lacks a contract adds no runtime networks rather than fail to start.
+if (
+  RECORD_CONTRACTS.every(name => (deployedContractsData as Record<number, any>)[31337]?.[name]?.abi) &&
+  ["EAS", "SchemaRegistry"].every(name => (externalContractsData as Record<number, any>)[31337]?.[name]?.abi)
+) {
   const local = (deployedContractsData as Record<number, Record<string, { abi: Abi }>>)[31337];
   const external = (externalContractsData as Record<number, Record<string, { abi: Abi }>>)[31337];
   for (const n of loadCustomNetworks()) {

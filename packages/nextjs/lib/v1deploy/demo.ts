@@ -65,7 +65,18 @@ export const DEMO_FILES: readonly DemoFile[] = [
   { folder: "images", name: "efs-logo.svg", contentType: "image/svg+xml", fetchPath: "/logo.svg" },
 ];
 
+/** The inline (`data:`) limit. A larger file would deploy storage contracts the plan can't prove. */
+const DEMO_MAX_BYTES = 4096;
+
 async function bytesOf(f: DemoFile): Promise<Uint8Array> {
+  const bytes = await readBytes(f);
+  if (bytes.length > DEMO_MAX_BYTES) {
+    throw new Error(`Demo file ${f.name} is ${bytes.length} bytes; demo files must fit inline (${DEMO_MAX_BYTES}).`);
+  }
+  return bytes;
+}
+
+async function readBytes(f: DemoFile): Promise<Uint8Array> {
   if (f.text !== undefined) return new TextEncoder().encode(f.text);
   const res = await fetch(f.fetchPath!, { cache: "no-store" });
   if (!res.ok) throw new Error(`Couldn't load ${f.fetchPath} (${res.status}).`);

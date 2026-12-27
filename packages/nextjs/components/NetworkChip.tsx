@@ -42,10 +42,10 @@
 import { useEffect, useState } from "react";
 import { useAccount } from "wagmi";
 import { CheckIcon, DocumentDuplicateIcon, ExclamationTriangleIcon, GlobeAltIcon } from "@heroicons/react/24/outline";
-import { contracts } from "~~/utils/scaffold-eth/contract";
 import { useTargetNetwork } from "~~/hooks/scaffold-eth";
 // Local | Devnet | Sepolia inference is shared (NetworkSwitcher + explorer unreachable state use it too).
 import { type NetworkFlavor, inferNetworkFlavor, networkLabel } from "~~/utils/scaffold-eth";
+import { contracts } from "~~/utils/scaffold-eth/contract";
 
 // Build-time constants baked by next.config.js.
 const GIT_SHA: string = process.env.NEXT_PUBLIC_GIT_SHA ?? "";

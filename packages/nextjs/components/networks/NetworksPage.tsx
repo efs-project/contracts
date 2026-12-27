@@ -14,6 +14,7 @@ import { parseRecord } from "~~/lib/v1deploy/record";
 import { type VerifyResult, verifyDeployment } from "~~/lib/v1deploy/verify";
 import {
   type CustomNetwork,
+  customNetworkFor,
   exportCustomNetwork,
   loadCustomNetworks,
   removeCustomNetwork,
@@ -337,6 +338,12 @@ function AddNetworkForm() {
           <button
             className="btn btn-sm btn-primary"
             onClick={() => {
+              const existing = customNetworkFor(pending.network.chainId);
+              if (
+                existing &&
+                !window.confirm(`Replace the saved network "${existing.name}" (chain ${existing.chainId})?`)
+              )
+                return;
               upsertCustomNetwork(pending.network);
               window.location.reload();
             }}

@@ -106,6 +106,45 @@ describe("V1 browser deploy (ADR-0072)", function () {
     bundle = (await buildV1DeployBundle()) as unknown as V1DeployBundle;
   });
 
+  describe("networks kept in the browser", () => {
+    it("never replace a chain this build ships, whatever is stored", async () => {
+      const store: Record<string, string> = {};
+      const g = globalThis as { window?: unknown };
+      const before = g.window;
+      g.window = {
+        localStorage: { getItem: (k: string) => store[k] ?? null, setItem: (k: string, v: string) => (store[k] = v) },
+      };
+      try {
+        const nets = await import("../../nextjs/utils/efs/customNetworks");
+        const deployed = (await import("../../nextjs/contracts/deployedContracts")).default;
+        const external = (await import("../../nextjs/contracts/externalContracts")).default;
+        const shipped = new Set([...Object.keys(deployed), ...Object.keys(external)].map(Number));
+        expect([...shipped].filter(id => !nets.RESERVED_CHAIN_IDS.has(id))).to.deep.equal([]);
+
+        const deployer = privateKeyToAccount(generatePrivateKey()).address;
+        const entry = (chainId: number) => ({
+          chainId,
+          name: "x",
+          rpcUrl: "http://127.0.0.1:8612",
+          currencySymbol: "ETH",
+          record: recordFromPlan(buildDeployPlan({ bundle, chainId, deployer, startNonce: 0 }), {
+            ownership: "renounce",
+            demoContent: false,
+          }),
+        });
+        // The control: the same entry on a free chain id loads.
+        store[nets.CUSTOM_NETWORKS_KEY] = JSON.stringify([entry(777123)]);
+        expect(nets.loadCustomNetworks().map(n => n.chainId)).to.deep.equal([777123]);
+        store[nets.CUSTOM_NETWORKS_KEY] = JSON.stringify([...nets.RESERVED_CHAIN_IDS].map(entry));
+        expect(nets.loadCustomNetworks()).to.deep.equal([]);
+        store[nets.CUSTOM_NETWORKS_KEY] = "{not json";
+        expect(nets.loadCustomNetworks()).to.deep.equal([]);
+      } finally {
+        g.window = before;
+      }
+    });
+  });
+
   describe("copies the browser keeps", () => {
     it("the committed code bundle is current", async () => {
       const fresh = serializeBundle(await buildV1DeployBundle());

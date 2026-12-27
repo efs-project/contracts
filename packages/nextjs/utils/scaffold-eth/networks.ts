@@ -1,6 +1,7 @@
 import { DEVNET_CHAIN_ID } from "./networkLabel";
 import * as chains from "viem/chains";
 import scaffoldConfig from "~~/scaffold.config";
+import { customNetworkFor } from "~~/utils/efs/customNetworks";
 
 type ChainAttributes = {
   // color | [lightThemeColor, darkThemeColor]
@@ -64,6 +65,8 @@ function hasExplicitRpcOverride(chainRpcUrls: readonly string[]): boolean {
  */
 export function getPreferredRpcUrls(chain: chains.Chain): readonly string[] {
   const chainRpcUrls = chain.rpcUrls.default.http;
+  // A network added on the Networks page is read through the RPC its owner typed, and only that.
+  if (customNetworkFor(chain.id)) return chainRpcUrls;
   const alchemyUrl = getAlchemyHttpUrl(chain.id);
   const ordered = hasExplicitRpcOverride(chainRpcUrls) ? [...chainRpcUrls, alchemyUrl] : [alchemyUrl, ...chainRpcUrls];
   return [...new Set(ordered.filter((url): url is string => !!url))];

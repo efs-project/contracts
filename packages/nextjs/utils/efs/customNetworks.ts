@@ -111,17 +111,35 @@ export function loadCustomNetworks(): CustomNetwork[] {
   return out;
 }
 
-export function saveCustomNetworks(networks: CustomNetwork[]): void {
-  window.localStorage.setItem(CUSTOM_NETWORKS_KEY, JSON.stringify(networks));
+/**
+ * Every stored entry as it is, valid today or not. Writers keep the ones they don't touch, so a
+ * stricter rule in a later build never erases a saved network (which may hold the only copy of a
+ * deploy's transaction list).
+ */
+function storedEntries(): unknown[] {
+  try {
+    const raw = JSON.parse(window.localStorage.getItem(CUSTOM_NETWORKS_KEY) ?? "[]");
+    return Array.isArray(raw) ? raw : [];
+  } catch {
+    return [];
+  }
 }
+
+const entryChainId = (e: unknown) => (e && typeof e === "object" ? (e as { chainId?: unknown }).chainId : undefined);
 
 /** Add or replace (by chain id) one network. */
 export function upsertCustomNetwork(network: CustomNetwork): void {
-  saveCustomNetworks([...loadCustomNetworks().filter(n => n.chainId !== network.chainId), network]);
+  window.localStorage.setItem(
+    CUSTOM_NETWORKS_KEY,
+    JSON.stringify([...storedEntries().filter(e => entryChainId(e) !== network.chainId), network]),
+  );
 }
 
 export function removeCustomNetwork(chainId: number): void {
-  saveCustomNetworks(loadCustomNetworks().filter(n => n.chainId !== chainId));
+  window.localStorage.setItem(
+    CUSTOM_NETWORKS_KEY,
+    JSON.stringify(storedEntries().filter(e => entryChainId(e) !== chainId)),
+  );
 }
 
 export function toViemChain(n: CustomNetwork): Chain {

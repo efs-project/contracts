@@ -449,6 +449,9 @@ export async function runSteps(
   for (let i = 0; i < steps.length; i++) {
     const step = steps[i];
     if (ctx.isCancelled?.()) throw new Error(CANCELLED);
+    // A transaction still pending from before a reload must land first, or done() would read its
+    // contract as missing and the send would find the nonce already used.
+    await waitForIdleNonce(ctx, step.id);
     if (await step.done(ctx)) {
       onProgress?.({ stepId: step.id, index: i, total: steps.length, state: "skipped" });
       continue;
@@ -474,28 +477,34 @@ export async function hasOpDataFee(client: PublicClient): Promise<boolean> {
  * exactly gas × price. `left` is the balance read back afterwards.
  *
  * On a chain with an OP-Stack data fee the transfer also pays that fee, which can't be priced
- * exactly in advance, so the refund keeps back twice the oracle's estimate (a second try keeps
- * back 2% of the balance). What the data fee doesn't use stays on the key; `allowedLeft` says how
- * much may be left that way. Elsewhere `allowedLeft` is 0.
+ * exactly in advance, so the refund keeps back twice the oracle's estimate (a second try, four
+ * times). What the data fee doesn't use stays on the key; `allowedLeft` is that reserve. Elsewhere
+ * a node that refuses the exact amount gets a second try keeping back 2%, which adds nothing to
+ * `allowedLeft`: what that try leaves is real money, so the key is kept. `allowedLeft` also covers
+ * the refund's own unused gas when its limit is above 21000 (see below).
  */
 export async function refundAll(
   ctx: EngineContext,
   to: Address,
 ): Promise<{ sent: bigint; hash?: Hex; block?: bigint; left: bigint; allowedLeft: bigint }> {
   const account = ctx.walletClient.account;
-  await waitForIdleNonce(ctx, "refund");
+  const nonce = await waitForIdleNonce(ctx, "refund");
   const balance = await ctx.publicClient.getBalance({ address: account.address });
   const left = () => ctx.publicClient.getBalance({ address: account.address });
   if (balance === 0n) return { sent: 0n, left: 0n, allowedLeft: 0n };
-  // A plain transfer to an address with no code costs exactly 21000, and an exact limit leaves no
-  // unused-gas dust (some nodes estimate 21001). A contract recipient gets its estimate.
+  // A plain transfer to an address with no code costs exactly 21000 on most chains, and an exact
+  // limit leaves no unused-gas dust (some nodes estimate 21001). Where the node asks for more
+  // (Arbitrum adds its L1 cost as gas; a contract recipient runs code), the estimate is used, and
+  // the gas it doesn't burn comes back to the key: up to (limit − 21000) × price may stay there.
   const targetCode = await ctx.publicClient.getCode({ address: to });
-  const gas =
-    !targetCode || targetCode === "0x" ? 21_000n : await ctx.publicClient.estimateGas({ account, to, value: 1n });
+  const estimate = await ctx.publicClient.estimateGas({ account, to, value: 1n });
+  const codeless = !targetCode || targetCode === "0x";
+  const gas = codeless && estimate <= 21_100n ? 21_000n : estimate;
   const gasPrice = await ctx.publicClient.getGasPrice();
   const price = gasPrice * 2n;
   const fees = (await supports1559(ctx)) ? { maxFeePerGas: price, maxPriorityFeePerGas: price } : { gasPrice: price };
   let keepBacks = [0n, balance / 50n];
+  let reserves = [0n, 0n];
   if (await hasOpDataFee(ctx.publicClient)) {
     // The chain object here names no oracle, so pass the predeploy's address explicitly.
     const dataFee = await estimateL1Fee(
@@ -510,13 +519,16 @@ export async function refundAll(
         ...fees,
       } as any,
     );
-    keepBacks = [dataFee * 2n, dataFee * 4n > balance / 50n ? dataFee * 4n : balance / 50n];
+    keepBacks = [dataFee * 2n, dataFee * 4n];
+    reserves = keepBacks;
   }
-  for (const keepBack of keepBacks) {
+  for (const [i, keepBack] of keepBacks.entries()) {
     const value = balance - gas * price - keepBack;
-    if (value <= 0n) return { sent: 0n, left: await left(), allowedLeft: 0n };
+    // Less than a transfer's fee: sending it would cost more than it returns, so it may stay.
+    if (value <= 0n) return { sent: 0n, left: await left(), allowedLeft: balance };
+    let hash: Hex;
     try {
-      const hash = await ctx.walletClient.sendTransaction({
+      hash = await ctx.walletClient.sendTransaction({
         account,
         chain: ctx.walletClient.chain,
         to,
@@ -524,13 +536,26 @@ export async function refundAll(
         gas,
         ...fees,
       });
-      ctx.onSent?.(hash);
-      const receipt = await ctx.publicClient.waitForTransactionReceipt({ hash, timeout: 300_000 });
-      if (receipt.status !== "success") throw new Error(`refund ${hash} reverted`);
-      return { sent: value, hash, block: receipt.blockNumber, left: await left(), allowedLeft: keepBack };
     } catch (e) {
-      if (keepBack === keepBacks[keepBacks.length - 1]) throw e;
+      // Retry only a send the node refused. If the nonce moved, the first one went out after all,
+      // and a second would sit behind it unpayable.
+      const pending = await ctx.publicClient.getTransactionCount({ address: account.address, blockTag: "pending" });
+      if (i === keepBacks.length - 1 || pending !== nonce) throw e;
+      continue;
     }
+    ctx.onSent?.(hash);
+    const receipt = await ctx.publicClient.waitForTransactionReceipt({ hash, timeout: 300_000 });
+    if (receipt.status !== "success") throw new Error(`refund ${hash} reverted`);
+    // Read the balance at the refund's own block, so a node that lags behind it can't report the
+    // refunded money as still there.
+    const after = await ctx.publicClient.getBalance({ address: account.address, blockNumber: receipt.blockNumber });
+    return {
+      sent: value,
+      hash,
+      block: receipt.blockNumber,
+      left: after,
+      allowedLeft: reserves[i] + (gas - 21_000n) * price,
+    };
   }
   return { sent: 0n, left: await left(), allowedLeft: 0n };
 }
